@@ -1,0 +1,982 @@
+"""
+V3 Sequence BPTT + Multi-Round Closed-Loop DAgger Trainer & ONNX Exporter.
+
+Supports:
+  - Model A: V3NeuralPhysicsPolicy (78-dim GRU-256 + L(t) 4-plate state + ONNX differentiable ballistics + residual + P(hit))
+  - Model B: V3PureNeural4PlatePolicy (same backbone + P(hit), pure-neural 4-plate multi-head + selector)
+  - Strictly adheres to ADR-016: 100% 0.5-5.0m Stage5 4x4 uniform sampling with full DR.
+  - Never touches locked v2s2 or 1175 fallback artifacts.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import yaml
+
+from sim.auto_aim_env import RMAutoAimEnv
+from train.eval_deterministic import EvalCell, build_eval_env
+from train.v3_losses import (
+    compute_model_a_loss,
+    compute_model_b_loss,
+    compute_replay_hit_prob,
+    extract_step_gt_labels,
+)
+from train.v3_networks import (
+    ONNXDeployV3Actor,
+    V3NeuralPhysicsPolicy,
+    V3PureNeural4PlatePolicy,
+)
+from verify.diagnose_v3_ceiling import compute_oracle_lead_lookahead, stratified_metrics
+
+
+def build_uniform_stage5_env(
+    robot_cfg: dict,
+    train_cfg: dict,
+    num_envs: int,
+    seq_len: int,
+    device: torch.device,
+    dist_range: tuple[float, float] = (0.5, 5.0),
+    far_guard_frac: float = 0.0,
+    far_guard_range: tuple[float, float] = (5.0, 7.5),
+    ego_move_frac: float = 0.50,
+    spin_move_tgt_frac: float = 0.25,
+) -> RMAutoAimEnv:
+    """Create Stage5 full-DR env on 0.5-5.0m (+ optional approved far-guard, ego_move & Spin+Strafe emphasis)."""
+    env = RMAutoAimEnv(robot_cfg, train_cfg, num_envs=num_envs, device=device, force_stage=4)
+    env.max_ep_steps = seq_len + 10
+    env.max_fov_lost_steps = 10**9  # Unbroken full-length trajectories for sequence BPTT
+
+    def uniform_params(n: int):
+        if abs(float(ego_move_frac) - 0.50) < 1e-4 and abs(float(spin_move_tgt_frac) - 0.25) < 1e-4:
+            # Exact balanced 4x4 coverage across all 16 cells
+            cell_ids = torch.arange(n, device=device) % 16
+            perm = torch.randperm(n, device=device)
+            cell_ids = cell_ids[perm]
+            ego_m = cell_ids // 4
+            tgt_m = cell_ids % 4
+        else:
+            p_mv = min(max(float(ego_move_frac), 0.2), 0.8)
+            p_st = 0.5 * (1.0 - p_mv)
+            p_em = 0.5 * p_mv
+            e_probs = torch.tensor([p_st, p_st, p_em, p_em], device=device)
+            ego_m = torch.multinomial(e_probs, n, replacement=True)
+            p_sm = min(max(float(spin_move_tgt_frac), 0.15), 0.45)
+            p_oth = (1.0 - p_sm) / 3.0
+            t_probs = torch.tensor([p_oth, p_oth, p_oth, p_sm], device=device)
+            tgt_m = torch.multinomial(t_probs, n, replacement=True)
+        return {
+            "ego_modes": ego_m,
+            "tgt_modes": tgt_m,
+            "dist_range": (float(dist_range[0]), float(dist_range[1])),
+            "ego_v_max": 2.5,
+            "ego_w_max": 12.0,
+            "tgt_v_max": 3.0,
+            "tgt_w_max": 12.0,
+            "dr_scale": 1.0,
+            "dist_far_frac": float(far_guard_frac),
+            "dist_far_range": (float(far_guard_range[0]), float(far_guard_range[1])),
+        }
+
+    env.curriculum.sample_reset_params = uniform_params
+    return env
+
+
+@torch.no_grad()
+def collect_trajectories(
+    env: RMAutoAimEnv,
+    seq_len: int,
+    num_batches: int,
+    policy: V3NeuralPhysicsPolicy | V3PureNeural4PlatePolicy | None,
+    beta_lookahead: float,
+    dt_slew: float,
+    k_mc_fire: int,
+    oracle_mix: float,
+    aim_noise_std: float,
+    sharp_turn_frac: float = 0.0,
+    mode_switch_frac: float = 0.0,
+    use_plate_hyst: bool = False,
+    use_front_gate: bool = False,
+    use_tgt_acc_only: bool = False,
+    dt_acc_max: float = 0.25,
+    use_replay_phit: bool = False,
+) -> dict[str, torch.Tensor]:
+    """
+    Collect full unbroken trajectories of shape [T, N_total, ...] stored on CPU RAM.
+    When policy is None (Round 0), runs noisy Oracle Lead + diverse fire timings.
+    When policy is provided (DAgger Round >= 1), runs closed-loop policy on (1 - oracle_mix) envs
+    and noisy Oracle on oracle_mix envs.
+    """
+    if policy is not None:
+        policy.eval()
+    dev = env.device
+    N = env.N
+
+    all_obs = []
+    all_gt: dict[str, list[torch.Tensor]] = {}
+
+    for _b in range(num_batches):
+        obs, _ = env.reset_all()
+        h = policy.init_hidden(N, dev) if policy is not None else None
+
+        # V3.3 sharp-turn curriculum: shorten velocity-change intervals & inject ~180 deg reversals
+        sharp_mask = (
+            (torch.rand(N, device=dev) < sharp_turn_frac)
+            if sharp_turn_frac > 0.0
+            else torch.zeros(N, dtype=torch.bool, device=dev)
+        )
+        if sharp_mask.any():
+            n_sh = int(sharp_mask.sum().item())
+            env.arena.tgt_vel_change_t[sharp_mask] = 0.35 + 0.60 * torch.rand(n_sh, device=dev)
+
+        # V3.4 M3 mid-episode mode-switching curriculum: abrupt Static <-> Spin <-> Strafe <-> Spin+Strafe
+        if mode_switch_frac > 0.0 and seq_len >= 120:
+            do_sw = torch.rand(N, device=dev) < mode_switch_frac
+            sw_lo = min(80, max(30, seq_len // 4))
+            sw_hi = min(220, max(sw_lo + 10, (seq_len * 3) // 4))
+            switch_step = torch.where(
+                do_sw,
+                torch.randint(sw_lo, sw_hi, (N,), device=dev),
+                torch.full((N,), 10**9, dtype=torch.long, device=dev),
+            )
+        else:
+            switch_step = torch.full((N,), 10**9, dtype=torch.long, device=dev)
+
+        # Per-env rollout mode (fixed across each episode for clean temporal trajectories)
+        use_oracle = (
+            torch.ones(N, dtype=torch.bool, device=dev)
+            if policy is None
+            else (torch.rand(N, device=dev) < oracle_mix)
+        )
+        # Half of policy envs run exact clean closed-loop (unbiased P(hit) calibration),
+        # half run light exploration noise for DAgger recovery robustness.
+        # Oracle envs include broader aim perturbations (up to 3x) so Round 0 sees wide off-axis offsets!
+        has_noise = use_oracle | (torch.rand(N, device=dev) < 0.5)
+        noise_scale = torch.where(
+            use_oracle,
+            torch.where(torch.rand(N, device=dev) < 0.50, aim_noise_std * 3.0, aim_noise_std),
+            torch.where(has_noise, aim_noise_std * 0.5, 0.0),
+        ).unsqueeze(-1)
+        # Slow random aim bias on 25% of Oracle envs so R0 covers sustained off-center tracking (e.g. +/-8 deg)
+        oracle_bias = torch.where(
+            (use_oracle & (torch.rand(N, device=dev) < 0.25)).unsqueeze(-1),
+            (torch.rand((N, 2), device=dev) * 2.0 - 1.0) * 0.25,
+            torch.zeros((N, 2), device=dev),
+        )
+        # Diverse fire threshold per oracle env so fire_ready / cooldown / prev_action states are rich
+        oracle_fire_tau = torch.where(
+            torch.rand(N, device=dev) < 0.5,
+            torch.zeros(N, device=dev),
+            0.20 + 0.55 * torch.rand(N, device=dev),
+        )
+
+        ep_obs = []
+        ep_gt: dict[str, list[torch.Tensor]] = {}
+        if use_replay_phit:
+            tr_d_muz, tr_piv, tr_ev, tr_ap, tr_an = [], [], [], [], []
+            zero_dt_n = torch.zeros(N, device=dev)
+
+        for _t in range(seq_len):
+            # V3.4 M3: apply mid-episode target mode switch cleanly before GT snapshot & step
+            if mode_switch_frac > 0.0:
+                sw_now = switch_step == _t
+                if sw_now.any():
+                    sidx = sw_now.nonzero(as_tuple=False).squeeze(-1)
+                    ns = sidx.numel()
+                    old_m = env.arena.tgt_mode[sidx]
+                    new_m = (old_m + torch.randint(1, 4, (ns,), device=dev)) % 4
+                    env.arena.tgt_mode[sidx] = new_m
+
+                    has_sp = (new_m == 1) | (new_m == 3)
+                    has_mv = (new_m == 2) | (new_m == 3)
+
+                    sign_s = torch.where(torch.rand(ns, device=dev) < 0.5, 1.0, -1.0)
+                    use_var = (torch.rand(ns, device=dev) < 0.45).float()
+                    amp = use_var * (1.5 + 3.0 * torch.rand(ns, device=dev))
+                    w_cap = torch.clamp(12.0 - amp, min=3.0)
+                    w0_mag = 3.0 + (w_cap - 3.0) * torch.rand(ns, device=dev)
+                    w0 = torch.where(has_sp, sign_s * w0_mag, torch.zeros(ns, device=dev))
+                    amp = torch.where(has_sp, amp, torch.zeros(ns, device=dev))
+                    freq = 0.35 + 0.65 * torch.rand(ns, device=dev)
+                    phase = 2.0 * math.pi * torch.rand(ns, device=dev)
+
+                    env.arena.tgt_spin_w0[sidx] = w0
+                    env.arena.tgt_spin_amp[sidx] = amp
+                    env.arena.tgt_spin_freq[sidx] = freq
+                    env.arena.tgt_spin_phase[sidx] = phase
+                    w_inst = torch.where(
+                        has_sp,
+                        torch.clamp(
+                            w0 + amp * torch.sin(2.0 * math.pi * freq * env.arena.sim_time[sidx] + phase),
+                            -12.0,
+                            12.0,
+                        ),
+                        torch.zeros(ns, device=dev),
+                    )
+                    env.arena.tgt_yaw_vel[sidx] = w_inst
+
+                    # Trigger immediate move command or brake cleanly to zero
+                    env.arena.tgt_vel_change_t[sidx] = torch.where(
+                        has_mv, torch.zeros(ns, device=dev), torch.full((ns,), 10.0, device=dev)
+                    )
+                    env.arena.tgt_vel_cmd[sidx] = torch.where(
+                        has_mv.unsqueeze(-1), env.arena.tgt_vel_cmd[sidx], torch.zeros((ns, 2), device=dev)
+                    )
+
+            gt = extract_step_gt_labels(
+                env,
+                beta_lookahead=beta_lookahead,
+                dt_slew=dt_slew,
+                k_mc_fire=k_mc_fire,
+                use_plate_hyst=use_plate_hyst,
+                use_front_gate=use_front_gate,
+                use_tgt_acc_only=use_tgt_acc_only,
+                dt_acc_max=dt_acc_max,
+                skip_mc_fire=use_replay_phit,
+            )
+            if use_replay_phit:
+                R_wb_t = env.gimbal.get_rotmat_world(env.arena.ego_roll_tilt)
+                tr_d_muz.append(R_wb_t[:, :, 0].clone())
+                tr_piv.append(env.arena.get_ego_pitch_pivot_world().clone())
+                tr_ev.append(env.arena.ego_vel.clone())
+                ap0_w, an0_w, _ = env.arena.predict_armors_at(zero_dt_n)
+                tr_ap.append(ap0_w.clone())
+                tr_an.append(an0_w.clone())
+            ep_obs.append(obs.detach().cpu())
+            gt["fire_mask"] = torch.ones(N, device=dev) if policy is None else (~use_oracle).float()
+            gt["mode_sw_mask"] = ((_t >= switch_step) & (_t < switch_step + 50)).float()
+            for k, v in gt.items():
+                ep_gt.setdefault(k, []).append(v.detach().cpu())
+
+            # Compute action
+            oracle_aim = compute_oracle_lead_lookahead(env, beta=beta_lookahead, dt_slew=dt_slew)
+            if use_replay_phit:
+                ang_o = torch.sqrt(gt["best_dyaw"] ** 2 + gt["best_dpitch"] ** 2)
+                oracle_fire = torch.where(
+                    ang_o < (0.04 + 0.08 * oracle_fire_tau),
+                    torch.ones(N, device=dev),
+                    -torch.ones(N, device=dev),
+                ).unsqueeze(-1)
+            else:
+                oracle_fire = torch.where(
+                    gt["p_hit_mc"] >= oracle_fire_tau,
+                    torch.ones(N, device=dev),
+                    -torch.ones(N, device=dev),
+                ).unsqueeze(-1)
+            oracle_act = torch.cat([oracle_aim, oracle_fire], dim=-1)
+
+            if policy is not None:
+                pol_act, _est, h = policy.actor_step(obs, h)
+                act = torch.where(use_oracle.unsqueeze(-1), oracle_act, pol_act)
+            else:
+                act = oracle_act
+
+            if aim_noise_std > 0.0:
+                eps = torch.randn((N, 2), device=dev) * noise_scale + oracle_bias
+                act = act.clone()
+                act[:, :2] = torch.clamp(act[:, :2] + eps, -1.0, 1.0)
+
+            if sharp_turn_frac > 0.0:
+                prev_t_chg = env.arena.tgt_vel_change_t.clone()
+                prev_v = env.arena.tgt_vel[:, :2].clone()
+
+            obs, _, _, _, _ = env.step(act)
+
+            if sharp_turn_frac > 0.0:
+                just_chg = sharp_mask & (env.arena.tgt_vel_change_t > prev_t_chg + 0.1)
+                if just_chg.any():
+                    idx = just_chg.nonzero(as_tuple=False).squeeze(-1)
+                    env.arena.tgt_vel_change_t[idx] = 0.35 + 0.60 * torch.rand(idx.numel(), device=dev)
+                    # Inject true ~180 deg strafe reversals on 50% of safe-distance sharp turns
+                    rel_xy = env.arena.tgt_pos[idx, :2] - env.arena.ego_pos[idx, :2]
+                    d_now = torch.linalg.norm(rel_xy, dim=-1)
+                    v_sp = torch.linalg.norm(prev_v[idx], dim=-1)
+                    do_rev = (torch.rand(idx.numel(), device=dev) < 0.5) & (d_now > 1.2) & (d_now < 6.8) & (v_sp > 0.6)
+                    if do_rev.any():
+                        ridx = idx[do_rev]
+                        v_dir = -prev_v[ridx] / torch.clamp(torch.linalg.norm(prev_v[ridx], dim=-1, keepdim=True), min=1e-4)
+                        new_sp = 1.5 + 1.5 * torch.rand((ridx.numel(), 1), device=dev)
+                        env.arena.tgt_vel_cmd[ridx] = v_dir * new_sp
+
+        all_obs.append(torch.stack(ep_obs, dim=0))  # [T, N, 78]
+        stacked_gt = {k: torch.stack(vlist, dim=0) for k, vlist in ep_gt.items()}
+        if use_replay_phit:
+            p_hit_rep, valid_h = compute_replay_hit_prob(
+                torch.stack(tr_d_muz, dim=0),
+                torch.stack(tr_piv, dim=0),
+                torch.stack(tr_ev, dim=0),
+                torch.stack(tr_ap, dim=0),
+                torch.stack(tr_an, dim=0),
+                armor_w=env.arena.tgt_armor_w,
+                armor_h=env.arena.tgt_armor_h,
+                k_drag=env.k_drag,
+                fire_delay_s=env.fire_delay_s,
+                dt=env.dt,
+                k_samples=k_mc_fire,
+                jitter_fire_delay_s=0.004,
+                spread_std_rad=math.radians(0.14),
+                v_min=env.ballistics.v_min,
+                v_max=env.ballistics.v_max,
+                muzzle_fwd_m=env.ballistics.muzzle_fwd_m,
+                g=env.ballistics.g,
+                horizon_steps=min(45, max(10, seq_len // 3)),
+            )
+            stacked_gt["p_hit_mc"] = p_hit_rep.detach().cpu()
+            stacked_gt["fire_mask"] = stacked_gt["fire_mask"] * valid_h.detach().cpu()
+        for k, vten in stacked_gt.items():
+            all_gt.setdefault(k, []).append(vten)
+
+    dataset = {"obs": torch.cat(all_obs, dim=1)}  # [T, N_total, 78]
+    for k, vlist in all_gt.items():
+        dataset[k] = torch.cat(vlist, dim=1)
+    return dataset
+
+
+def merge_replay(
+    old_ds: dict[str, torch.Tensor] | None,
+    new_ds: dict[str, torch.Tensor],
+    keep_old_frac: float = 0.30,
+) -> dict[str, torch.Tensor]:
+    if old_ds is None or keep_old_frac <= 0.0:
+        return new_ds
+    n_new = new_ds["obs"].shape[1]
+    n_old_avail = old_ds["obs"].shape[1]
+    n_keep = min(n_old_avail, max(1, int(round(n_new * keep_old_frac / max(1.0 - keep_old_frac, 0.1)))))
+    perm = torch.randperm(n_old_avail)[:n_keep]
+    merged = {}
+    for k in new_ds:
+        old_slice = old_ds[k][:, perm]
+        if k == "fire_mask":
+            # Keep FireProbHead calibrated on the newest round's closed-loop distribution
+            old_slice = torch.zeros_like(old_slice)
+        merged[k] = torch.cat([old_slice, new_ds[k]], dim=1)
+    return merged
+
+
+def train_epochs(
+    policy: V3NeuralPhysicsPolicy | V3PureNeural4PlatePolicy,
+    dataset: dict[str, torch.Tensor],
+    epochs: int,
+    batch_seqs: int,
+    lr: float,
+    weight_decay: float,
+    warmup_steps: int,
+    chunk_len: int,
+    device: torch.device,
+    val_frac: float = 0.10,
+) -> dict[str, float]:
+    n_total = dataset["obs"].shape[1]
+    T = dataset["obs"].shape[0]
+    perm = torch.randperm(n_total)
+    n_val = max(1, int(round(n_total * val_frac)))
+    val_idx = perm[:n_val]
+    tr_idx = perm[n_val:]
+
+    opt = torch.optim.AdamW(policy.parameters(), lr=lr, weight_decay=weight_decay)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1), eta_min=lr * 0.05)
+
+    loss_fn = compute_model_a_loss if isinstance(policy, V3NeuralPhysicsPolicy) else compute_model_b_loss
+
+    def run_batch(idx: torch.Tensor, is_train: bool) -> dict[str, float]:
+        obs_b = dataset["obs"][:, idx].to(device, non_blocking=True)
+        gt_b = {k: v[:, idx].to(device, non_blocking=True) for k, v in dataset.items() if k != "obs"}
+        B = obs_b.shape[1]
+        h = policy.init_hidden(B, device)
+
+        c_len = T if chunk_len <= 0 else chunk_len
+        metrics_acc: dict[str, float] = {}
+        n_chunks = 0
+
+        for t0 in range(0, T, c_len):
+            t1 = min(T, t0 + c_len)
+            sub_obs = obs_b[t0:t1]
+            sub_gt = {k: v[t0:t1] for k, v in gt_b.items()}
+            valid_m = torch.ones((t1 - t0, B), device=device)
+            if t0 < warmup_steps:
+                w_end = min(t1 - t0, warmup_steps - t0)
+                valid_m[:w_end] = 0.0
+
+            if is_train:
+                opt.zero_grad(set_to_none=True)
+                out = policy.forward_sequence(sub_obs, h)
+                loss, m = loss_fn(policy, out, sub_gt, valid_m)
+                loss.backward()
+                nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
+                opt.step()
+            else:
+                with torch.no_grad():
+                    out = policy.forward_sequence(sub_obs, h)
+                    _loss, m = loss_fn(policy, out, sub_gt, valid_m)
+
+            h = out["h_out"].detach()
+            for mk, mv in m.items():
+                metrics_acc[mk] = metrics_acc.get(mk, 0.0) + mv
+            n_chunks += 1
+
+        return {k: v / max(n_chunks, 1) for k, v in metrics_acc.items()}
+
+    best_val = float("inf")
+    best_sd = None
+    last_val_m: dict[str, float] = {}
+
+    for ep in range(1, epochs + 1):
+        policy.train()
+        tr_perm = tr_idx[torch.randperm(tr_idx.numel())]
+        tr_m_list = []
+        for s in range(0, tr_perm.numel(), batch_seqs):
+            b_idx = tr_perm[s : s + batch_seqs]
+            if b_idx.numel() < 2:
+                continue
+            tr_m_list.append(run_batch(b_idx, is_train=True))
+        sched.step()
+
+        policy.eval()
+        val_m_list = []
+        for s in range(0, val_idx.numel(), batch_seqs):
+            val_m_list.append(run_batch(val_idx[s : s + batch_seqs], is_train=False))
+
+        tr_m = {k: float(np.mean([x[k] for x in tr_m_list])) for k in tr_m_list[0]}
+        val_m = {k: float(np.mean([x[k] for x in val_m_list])) for k in val_m_list[0]}
+        last_val_m = val_m
+
+        if val_m["total"] < best_val:
+            best_val = val_m["total"]
+            best_sd = {k: v.detach().cpu().clone() for k, v in policy.state_dict().items()}
+
+        if ep == 1 or ep % max(1, epochs // 5) == 0 or ep == epochs:
+            extra = (
+                f"physYaw={val_m['phys_yaw_rmse_deg']:.2f}deg"
+                if "phys_yaw_rmse_deg" in val_m
+                else f"selAcc={val_m['sel_acc']*100:.1f}%"
+            )
+            print(
+                f"  Epoch {ep:3d}/{epochs} | tr={tr_m['total']:.3f} val={val_m['total']:.3f} | "
+                f"yaw={val_m['final_yaw_rmse_deg']:.2f}deg pitch={val_m['final_pitch_rmse_deg']:.2f}deg | "
+                f"{extra} | fireMAE={val_m['fire_prob_mae']:.3f} | lr={sched.get_last_lr()[0]:.1e}",
+                flush=True,
+            )
+
+    if best_sd is not None:
+        policy.load_state_dict(best_sd)
+    return last_val_m
+
+
+@torch.no_grad()
+def eval_v3_stage5(
+    policy: V3NeuralPhysicsPolicy | V3PureNeural4PlatePolicy,
+    robot_cfg: dict,
+    train_cfg: dict,
+    device: torch.device,
+    taus: list[float],
+    seeds: list[int],
+    episodes: int = 1,
+    ep_sec: float = 3.0,
+    num_envs: int = 16,
+    dist_range: tuple[float, float] = (0.5, 5.0),
+) -> dict[str, dict[str, float]]:
+    """Fast batched GPU Stage5 stratified eval across multiple P(hit) thresholds tau."""
+    policy.eval()
+    orig_tau = float(policy.fire_tau.item())
+    total_envs = 16 * episodes * num_envs
+    out = {}
+
+    for tau in taus:
+        policy.set_fire_tau(tau)
+        seed_stats = []
+        for seed in seeds:
+            torch.manual_seed(seed)
+            np.random.seed(seed)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(seed)
+            env = RMAutoAimEnv(robot_cfg, train_cfg, num_envs=total_envs, device=device, force_stage=4)
+            steps_n = int(round(ep_sec / env.dt))
+            env.max_ep_steps = steps_n + 5
+            env.max_fov_lost_steps = 10**9
+
+            cell_ids = torch.arange(total_envs, device=device) // (episodes * num_envs)
+            ego_modes = cell_ids // 4
+            tgt_modes = cell_ids % 4
+
+            def batched_params(n: int):
+                return {
+                    "ego_modes": ego_modes[:n],
+                    "tgt_modes": tgt_modes[:n],
+                    "dist_range": (float(dist_range[0]), float(dist_range[1])),
+                    "ego_v_max": 2.5,
+                    "ego_w_max": 12.0,
+                    "tgt_v_max": 3.0,
+                    "tgt_w_max": 12.0,
+                    "dr_scale": 1.0,
+                    "dist_far_frac": 0.0,
+                }
+
+            env.curriculum.sample_reset_params = batched_params
+            obs, _ = env.reset_all()
+            h = policy.init_hidden(total_envs, device)
+            for _t in range(steps_n):
+                act, _est, h = policy.actor_step(obs, h)
+                obs, _, _, _, _ = env.step(act)
+
+            results: list[EvalCell] = []
+            for em in range(4):
+                for tm in range(4):
+                    m = (ego_modes == em) & (tgt_modes == tm)
+                    hits = float(env.ep_hits[m].sum().item())
+                    shots = float(env.ep_shots[m].sum().item())
+                    steps = float(env.ep_step[m].sum().item())
+                    err_sum = float(env.ep_ang_err_sum[m].sum().item())
+                    results.append(
+                        EvalCell(
+                            ego_mode=em,
+                            tgt_mode=tm,
+                            hits=hits,
+                            shots=shots,
+                            steps=steps,
+                            hit_rate=hits / max(shots, 1.0),
+                            hps=hits / max(ep_sec * num_envs * episodes, 1e-6),
+                            sps=shots / max(ep_sec * num_envs * episodes, 1e-6),
+                            err_deg=math.degrees(err_sum / max(steps, 1.0)),
+                        )
+                    )
+            seed_stats.append(stratified_metrics(results, ep_sec, num_envs, episodes))
+        out[f"tau_{tau:.2f}"] = {k: float(np.mean([s[k] for s in seed_stats])) for k in seed_stats[0]}
+
+    policy.set_fire_tau(orig_tau)
+    return out
+
+
+def export_v3_onnx(
+    policy: V3NeuralPhysicsPolicy | V3PureNeural4PlatePolicy,
+    onnx_path: str | Path,
+) -> float:
+    """Export single-step V3 ONNX model and verify exact recurrent parity against PyTorch."""
+    import onnx
+    import onnxruntime as ort
+
+    onnx_path = Path(onnx_path)
+    onnx_path.parent.mkdir(parents=True, exist_ok=True)
+
+    orig_dev = next(policy.parameters()).device
+    policy_cpu = policy.to("cpu").eval()
+    wrapper = ONNXDeployV3Actor(policy_cpu).eval()
+
+    dummy_obs = torch.randn(1, policy_cpu.obs_dim, dtype=torch.float32)
+    dummy_obs[:, 60:63] = torch.tensor([[0.0, 0.0, -1.0]])
+    dummy_h = torch.zeros(1, 1, policy_cpu.flat_hidden, dtype=torch.float32)
+
+    torch.onnx.export(
+        wrapper,
+        (dummy_obs, dummy_h),
+        str(onnx_path),
+        input_names=["obs", "h_in"],
+        output_names=["action_mean", "est_pred", "h_out"],
+        opset_version=17,
+        do_constant_folding=True,
+        dynamo=False,
+    )
+    model = onnx.load(str(onnx_path))
+    onnx.checker.check_model(model)
+
+    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    h_pt = torch.zeros(1, 1, policy_cpu.flat_hidden, dtype=torch.float32)
+    h_ort = np.zeros((1, 1, policy_cpu.flat_hidden), dtype=np.float32)
+    max_diff = 0.0
+    for step_i in range(10):
+        obs_t = torch.randn(1, policy_cpu.obs_dim, dtype=torch.float32) * 0.2
+        # Realistic rotating plate1 + is_new_frame so vis_diff, omega_vis & gyro rotation branches are exercised
+        obs_t[0, 8:11] = torch.tensor([0.45 + 0.01 * step_i, 0.02 * step_i, 0.0], dtype=torch.float32)
+        ang_n = 0.12 * step_i
+        n1 = torch.tensor([-math.cos(ang_n), -math.sin(ang_n), 0.0], dtype=torch.float32)
+        obs_t[0, 11:14] = n1 / torch.linalg.norm(n1)
+        obs_t[0, 17] = 1.0
+        # Realistic adjacent Plate 2 on alternating steps so V3.6 dual_geom branch is exercised
+        if step_i % 2 == 0:
+            n2 = torch.tensor([math.sin(ang_n), -math.cos(ang_n), 0.0], dtype=torch.float32)
+            obs_t[0, 26:29] = obs_t[0, 8:11] + torch.tensor([0.025, -0.030, -0.005], dtype=torch.float32)
+            obs_t[0, 29:32] = n2 / torch.linalg.norm(n2)
+            obs_t[0, 35] = 1.0
+        obs_t[0, 54] = 1.0 if (step_i % 2 == 0) else 0.0
+        # Keep g_body unit length with valid elev in [-10, +45] deg
+        elev = float(np.random.uniform(-0.15, 0.6))
+        roll = float(np.random.uniform(-0.08, 0.08))
+        obs_t[0, 60] = -math.sin(elev)
+        obs_t[0, 61] = -math.cos(elev) * math.sin(roll)
+        obs_t[0, 62] = -math.cos(elev) * math.cos(roll)
+        # Realistic specific-force IMU accel so V3.5 a_imu_L branch is exercised
+        obs_t[0, 66:69] = (-obs_t[0, 60:63] * 9.81 + torch.tensor([0.8, -0.5, 0.0])) * 0.1
+        with torch.no_grad():
+            a_pt, e_pt, h_pt = wrapper(obs_t, h_pt)
+        a_ort, e_ort, h_ort = sess.run(None, {"obs": obs_t.numpy(), "h_in": h_ort})
+        max_diff = max(
+            max_diff,
+            float(np.max(np.abs(a_pt.numpy() - a_ort))),
+            float(np.max(np.abs(e_pt.numpy() - e_ort))),
+            float(np.max(np.abs(h_pt.numpy() - h_ort))),
+        )
+
+    policy.to(orig_dev)
+    return max_diff
+
+
+def save_v3_checkpoint(
+    policy: V3NeuralPhysicsPolicy | V3PureNeural4PlatePolicy,
+    ckpt_path: str | Path,
+    meta: dict,
+) -> None:
+    ckpt_path = Path(ckpt_path)
+    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "model_type": policy.model_type,
+        "obs_dim": policy.obs_dim,
+        "gru_hidden": policy.gru_hidden,
+        "num_layers": policy.num_layers,
+        "act_scale_yaw": policy.act_scale_yaw,
+        "act_scale_pitch": policy.act_scale_pitch,
+        "fire_tau": float(policy.fire_tau.item()),
+        "use_level_geo": policy.use_level_geo,
+    }
+    if isinstance(policy, V3NeuralPhysicsPolicy):
+        cfg.update(
+            {
+                "res_max_yaw_rad": policy.res_max_yaw_rad,
+                "res_max_pitch_rad": policy.res_max_pitch_rad,
+                "use_third_order_spin": policy.use_third_order_spin,
+                "beta_lookahead": policy.beta_lookahead,
+                "dt_slew": policy.dt_slew,
+                "fire_tau_d0": float(policy.fire_tau_d0.item()),
+                "fire_tau_slope": float(policy.fire_tau_slope.item()),
+                "fire_tau_min": float(policy.fire_tau_min.item()),
+                "fire_tau_spin_boost": float(policy.fire_tau_spin_boost.item()),
+                "use_vis_diff": policy.use_vis_diff,
+                "use_omega_vis": policy.use_omega_vis,
+                "use_plate_hyst": policy.use_plate_hyst,
+                "use_imu_accel_L": policy.use_imu_accel_L,
+                "use_front_gate": policy.use_front_gate,
+                "use_kin_prior": policy.use_kin_prior,
+                "use_uncertainty": policy.use_uncertainty,
+                "use_dual_geom": policy.use_dual_geom,
+                "use_geom_anchor": policy.use_geom_anchor,
+                "dt_acc_max": policy.dt_acc_max,
+            }
+        )
+    torch.save({"v3_cfg": cfg, "state_dict": policy.state_dict(), "meta": meta}, str(ckpt_path))
+
+
+def load_v3_checkpoint(ckpt_path: str | Path, device: torch.device):
+    ckpt = torch.load(str(ckpt_path), map_location=device, weights_only=False)
+    cfg = dict(ckpt["v3_cfg"])
+    mtype = cfg.pop("model_type")
+    if mtype == "model_a_neural_physics":
+        policy = V3NeuralPhysicsPolicy(**cfg).to(device)
+    elif mtype == "model_b_pure_neural_4plate":
+        policy = V3PureNeural4PlatePolicy(**cfg).to(device)
+    else:
+        raise ValueError(f"Unknown v3 model_type: {mtype}")
+    incompatible = policy.load_state_dict(ckpt["state_dict"], strict=False)
+    allowed_missing = {"fire_tau_d0", "fire_tau_slope", "fire_tau_min", "fire_tau_spin_boost"}
+    bad_missing = set(incompatible.missing_keys) - allowed_missing
+    if bad_missing or incompatible.unexpected_keys:
+        raise RuntimeError(
+            f"Checkpoint state_dict mismatch: missing={sorted(bad_missing)}, unexpected={incompatible.unexpected_keys}"
+        )
+    policy.eval()
+    return policy, ckpt
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Train V3 Model A (Neural-Physics) or Model B (Pure-Neural 4-Plate)")
+    p.add_argument("--model_type", choices=["model_a", "model_b"], default="model_a")
+    p.add_argument("--robot_cfg", default="configs/robot_config.yaml")
+    p.add_argument("--train_cfg", default="configs/train_config.yaml")
+    p.add_argument("--out_dir", required=True)
+    p.add_argument("--gru_hidden", type=int, default=256)
+    p.add_argument("--num_layers", type=int, default=2)
+    p.add_argument("--third_order_spin", type=int, default=1, help="1=3rd order (w,w',w''), 0=2nd order (w,w')")
+    p.add_argument("--beta_lookahead", type=float, default=0.0)
+    p.add_argument("--dt_slew", type=float, default=0.03)
+    p.add_argument("--fire_tau", type=float, default=0.50)
+    p.add_argument("--fire_tau_d0", type=float, default=3.5)
+    p.add_argument("--fire_tau_slope", type=float, default=0.0, help="V3.3 distance-adaptive tau slope (0.065)")
+    p.add_argument("--fire_tau_min", type=float, default=0.20)
+    p.add_argument("--fire_tau_spin_boost", type=float, default=0.0, help="V3.6 G3 spin-adaptive threshold boost (+0.07)")
+    p.add_argument("--use_vis_diff", type=int, default=0, help="1=enable V3.3 gyro-compensated vis_diff cache")
+    p.add_argument("--use_omega_vis", type=int, default=0, help="1=enable V3.4 M2 gyro-compensated omega_vis")
+    p.add_argument("--use_plate_hyst", type=int, default=0, help="1=enable V3.4 M1 low-speed 45-deg plate hysteresis")
+    p.add_argument("--use_imu_accel_L", type=int, default=0, help="1=enable V3.5 M1 gravity-subtracted level-frame IMU accel")
+    p.add_argument("--use_front_gate", type=int, default=0, help="1=enable V3.5 M3 frontality-gated plate hysteresis")
+    p.add_argument("--use_kin_prior", type=int, default=0, help="1=enable V3.5 M5 zero-param physical predict-innovation pre-filter")
+    p.add_argument("--use_uncertainty", type=int, default=0, help="1=enable V3.5 M5 detached-mean heteroscedastic uncertainty head")
+    p.add_argument("--use_dual_geom", type=int, default=0, help="1=enable V3.6 G1 exact dual-plate rectangular geometry observer")
+    p.add_argument("--use_geom_anchor", type=int, default=0, help="1=enable V3.6 G2 self-consistent C2 center anchor")
+    p.add_argument("--use_tgt_acc_only", type=int, default=0, help="1=enable V3.5 M1 pure target-only ballistic acceleration GT")
+    p.add_argument("--dt_acc_max", type=float, default=0.25, help="Max horizon for quadratic target accel extrapolation (0.16 in V3.5)")
+    p.add_argument("--use_replay_phit", type=int, default=0, help="1=enable V3.5 M2 closed-loop trajectory-replay Monte Carlo P(hit)")
+    p.add_argument("--ego_move_frac", type=float, default=0.50, help="V3.5 M4 fraction of envs in E:Move + E:Spin+Move (0.60)")
+    p.add_argument("--spin_move_tgt_frac", type=float, default=0.25, help="V3.6 fraction of envs with tgt_mode==Spin+Move (0.30)")
+    p.add_argument("--sharp_turn_frac", type=float, default=0.0, help="Fraction of envs with dense sharp turns")
+    p.add_argument("--mode_switch_frac", type=float, default=0.0, help="V3.4 M3 fraction of envs with mid-episode mode switch")
+    p.add_argument("--seq_len", type=int, default=400, help="Trajectory length in steps (400 = 4.0s)")
+    p.add_argument("--num_envs", type=int, default=512, help="Parallel collection envs")
+    p.add_argument("--collect_batches", type=int, default=4, help="Batches per round -> num_envs * batches trajectories")
+    p.add_argument("--k_mc_fire", type=int, default=8, help="Monte Carlo samples for P(hit) label")
+    p.add_argument("--dagger_rounds", type=int, default=3, help="Number of DAgger rounds after Round 0")
+    p.add_argument("--epochs_r0", type=int, default=35)
+    p.add_argument("--epochs_dagger", type=int, default=20)
+    p.add_argument("--batch_seqs", type=int, default=64)
+    p.add_argument("--chunk_len", type=int, default=0, help="0=full sequence BPTT, >0=TBPTT chunk length")
+    p.add_argument("--lr", type=float, default=1.0e-3)
+    p.add_argument("--weight_decay", type=float, default=1.0e-4)
+    p.add_argument("--aim_noise", type=float, default=0.04)
+    p.add_argument("--oracle_mix", type=float, default=0.20)
+    p.add_argument("--far_guard_frac", type=float, default=0.0, help="Optional approved 5.0-far_guard_hi fraction")
+    p.add_argument("--far_guard_hi", type=float, default=7.5, help="Upper distance bound for far-guard sampling")
+    p.add_argument("--resume", default="", help="Optional V3 .pt checkpoint to resume closed-loop DAgger fine-tuning")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--device", default="cuda")
+    args = p.parse_args()
+
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+
+    with open(args.robot_cfg, encoding="utf-8") as f:
+        robot_cfg = yaml.safe_load(f)
+    with open(args.train_cfg, encoding="utf-8") as f:
+        train_cfg = yaml.safe_load(f)
+
+    device = torch.device(args.device if torch.cuda.is_available() else "cpu")
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    env_cfg = train_cfg["env"]
+    act_sy = float(env_cfg["action_scale_yaw_rad"])
+    act_sp = float(env_cfg["action_scale_pitch_rad"])
+
+    if args.resume:
+        policy, _ckpt = load_v3_checkpoint(args.resume, device)
+        if isinstance(policy, V3NeuralPhysicsPolicy) and args.fire_tau_slope > 0.0:
+            policy.set_adaptive_fire_tau(args.fire_tau, args.fire_tau_d0, args.fire_tau_slope, args.fire_tau_min)
+        print(f"[V3 Resume] Loaded {args.resume} | fire_tau={float(policy.fire_tau.item()):.2f}", flush=True)
+    elif args.model_type == "model_a":
+        policy = V3NeuralPhysicsPolicy(
+            obs_dim=78,
+            gru_hidden=args.gru_hidden,
+            num_layers=args.num_layers,
+            act_scale_yaw=act_sy,
+            act_scale_pitch=act_sp,
+            use_third_order_spin=bool(args.third_order_spin),
+            beta_lookahead=args.beta_lookahead,
+            dt_slew=args.dt_slew,
+            fire_tau=args.fire_tau,
+            fire_tau_d0=args.fire_tau_d0,
+            fire_tau_slope=args.fire_tau_slope,
+            fire_tau_min=args.fire_tau_min,
+            fire_tau_spin_boost=args.fire_tau_spin_boost,
+            use_vis_diff=bool(args.use_vis_diff),
+            use_omega_vis=bool(args.use_omega_vis),
+            use_plate_hyst=bool(args.use_plate_hyst),
+            use_imu_accel_L=bool(args.use_imu_accel_L),
+            use_front_gate=bool(args.use_front_gate),
+            use_kin_prior=bool(args.use_kin_prior),
+            use_uncertainty=bool(args.use_uncertainty),
+            use_dual_geom=bool(args.use_dual_geom),
+            use_geom_anchor=bool(args.use_geom_anchor),
+            dt_acc_max=float(args.dt_acc_max),
+        ).to(device)
+    else:
+        policy = V3PureNeural4PlatePolicy(
+            obs_dim=78,
+            gru_hidden=args.gru_hidden,
+            num_layers=args.num_layers,
+            act_scale_yaw=act_sy,
+            act_scale_pitch=act_sp,
+            fire_tau=args.fire_tau,
+        ).to(device)
+
+    n_params = sum(param.numel() for param in policy.parameters())
+    print(
+        f"[V3 Train] type={policy.model_type} | layers={policy.num_layers} H={policy.gru_hidden} flat_h={policy.flat_hidden} | "
+        f"vis_diff={getattr(policy, 'use_vis_diff', False)} omega_vis={getattr(policy, 'use_omega_vis', False)} "
+        f"plate_hyst={getattr(policy, 'use_plate_hyst', False)} front_gate={getattr(policy, 'use_front_gate', False)} | "
+        f"imu_acc={getattr(policy, 'use_imu_accel_L', False)} kin_prior={getattr(policy, 'use_kin_prior', False)} "
+        f"unc={getattr(policy, 'use_uncertainty', False)} dual_geom={getattr(policy, 'use_dual_geom', False)} "
+        f"geom_anc={getattr(policy, 'use_geom_anchor', False)} tgt_acc_only={bool(args.use_tgt_acc_only)} "
+        f"replay_phit={bool(args.use_replay_phit)} ego_mv={args.ego_move_frac:.2f} sm_tgt={args.spin_move_tgt_frac:.2f} | "
+        f"tau_slope={args.fire_tau_slope:.3f} spin_boost={args.fire_tau_spin_boost:.3f} | "
+        f"sharp_turn={args.sharp_turn_frac:.2f} mode_sw={args.mode_switch_frac:.2f} | "
+        f"far_guard={args.far_guard_frac:.2f} (5.0-{args.far_guard_hi:.1f}m) | "
+        f"params={n_params:,} | dev={device}",
+        flush=True,
+    )
+
+    env = build_uniform_stage5_env(
+        robot_cfg,
+        train_cfg,
+        num_envs=args.num_envs,
+        seq_len=args.seq_len,
+        device=device,
+        dist_range=(0.5, 5.0),
+        far_guard_frac=args.far_guard_frac,
+        far_guard_range=(5.0, args.far_guard_hi),
+        ego_move_frac=args.ego_move_frac,
+        spin_move_tgt_frac=args.spin_move_tgt_frac,
+    )
+
+    replay_ds = None
+    history = []
+
+    start_round = 1 if args.resume else 0
+    for r in range(start_round, args.dagger_rounds + 1):
+        t0 = time.time()
+        print(f"\n=== Round {r}/{args.dagger_rounds} ({'Oracle Cold-Start' if r == 0 else 'Closed-Loop DAgger'}) ===", flush=True)
+        new_ds = collect_trajectories(
+            env,
+            seq_len=args.seq_len,
+            num_batches=args.collect_batches,
+            policy=None if r == 0 else policy,
+            beta_lookahead=args.beta_lookahead,
+            dt_slew=args.dt_slew,
+            k_mc_fire=args.k_mc_fire,
+            oracle_mix=1.0 if r == 0 else args.oracle_mix,
+            aim_noise_std=args.aim_noise,
+            sharp_turn_frac=args.sharp_turn_frac,
+            mode_switch_frac=args.mode_switch_frac,
+            use_plate_hyst=bool(args.use_plate_hyst),
+            use_front_gate=bool(args.use_front_gate),
+            use_tgt_acc_only=bool(args.use_tgt_acc_only),
+            dt_acc_max=float(args.dt_acc_max),
+            use_replay_phit=bool(args.use_replay_phit),
+        )
+        n_traj = new_ds["obs"].shape[1]
+        print(f"[Collect R{r}] {n_traj} trajs x {args.seq_len} steps ({n_traj*args.seq_len:,} frames) in {time.time()-t0:.1f}s", flush=True)
+
+        if r == 0:
+            # Fit obs normalizer once on Round 0 and keep fixed across all DAgger rounds
+            policy.obs_norm.update(new_ds["obs"].reshape(-1, 78).to(device))
+            replay_ds = new_ds
+        elif replay_ds is None:
+            replay_ds = new_ds
+        else:
+            replay_ds = merge_replay(replay_ds, new_ds, keep_old_frac=0.30)
+
+        ep_n = args.epochs_r0 if r == 0 else args.epochs_dagger
+        lr_r = args.lr if (r == 0 or args.resume) else args.lr * (0.5 ** min(r, 2))
+        if args.resume and r > start_round:
+            lr_r = args.lr * (0.5 ** (r - start_round))
+        val_m = train_epochs(
+            policy,
+            replay_ds,
+            epochs=ep_n,
+            batch_seqs=args.batch_seqs,
+            lr=lr_r,
+            weight_decay=args.weight_decay,
+            warmup_steps=15,
+            chunk_len=args.chunk_len,
+            device=device,
+        )
+
+        # Quick Stage5 0.5-5.0m stratified eval across Pareto fire thresholds
+        eval_res = eval_v3_stage5(
+            policy,
+            robot_cfg,
+            train_cfg,
+            device=device,
+            taus=[0.30, 0.40, 0.45, 0.50, 0.60],
+            seeds=[1234],
+            episodes=2,
+        )
+        print(f"[Eval R{r} Stage5 0.5-5m seed1234x2]", flush=True)
+        for tk, m in eval_res.items():
+            print(
+                f"  {tk} | AllHit={m['all_hit']*100:5.2f}% AllHPS={m['all_hps']:5.2f} "
+                f"NonSpHPS={m['nonspin_hps']:5.2f} SpOnly={m['spinonly_hit']*100:5.2f}% "
+                f"SpMove={m['spinmove_hit']*100:5.2f}% MinSpHPS={m['min_spin_cell_hps']:4.2f} Err={m['all_err']:4.2f}deg",
+                flush=True,
+            )
+
+        # Select best working point satisfying user's frozen stratified HPS rule with MuJoCo safety margin:
+        # NonSpHPS >= 14.50 and MinSpHPS >= 4.20 (leaves >1.0/s margin above 3.0/s on MuJoCo) -> maximize AllHit
+        best_tau = args.fire_tau
+        best_hit = -1.0
+        for tk, m in eval_res.items():
+            t_val = float(tk.split("_")[1])
+            if m["min_spin_cell_hps"] >= 4.2 and m["nonspin_hps"] >= 14.5 and m["all_hit"] > best_hit:
+                best_hit = m["all_hit"]
+                best_tau = t_val
+        policy.set_fire_tau(best_tau)
+
+        ckpt_path = out_dir / f"v3_r{r}.pt"
+        save_v3_checkpoint(policy, ckpt_path, meta={"round": r, "val": val_m, "eval_seed1234": eval_res, "selected_tau": best_tau})
+        history.append({"round": r, "val": val_m, "eval_seed1234": eval_res, "selected_tau": best_tau})
+
+    # Export final ONNX & run full 3x3 unified Stage5 evaluation
+    final_pt = out_dir / "v3_final.pt"
+    final_onnx = out_dir / "v3_final.onnx"
+    save_v3_checkpoint(policy, final_pt, meta={"history": history})
+    max_diff = export_v3_onnx(policy, final_onnx)
+    print(f"\n[ONNX] Exported {final_onnx} | recurrent 10-step max_abs_diff={max_diff:.2e}", flush=True)
+
+    full_3x3 = eval_v3_stage5(
+        policy,
+        robot_cfg,
+        train_cfg,
+        device=device,
+        taus=[0.40, 0.50, 0.60, 0.65, 0.70, 0.75],
+        seeds=[1234, 5678, 9012],
+        episodes=3,
+        dist_range=(0.5, 5.0),
+    )
+    print("\n=== Final Unified Stage5 0.5-5.0m (3 seeds x 3 ep) Pareto Table ===", flush=True)
+    for tk, m in full_3x3.items():
+        print(
+            f"  {tk} | AllHit={m['all_hit']*100:5.2f}% AllHPS={m['all_hps']:5.2f} "
+            f"NonSpHPS={m['nonspin_hps']:5.2f} SpOnly={m['spinonly_hit']*100:5.2f}% "
+            f"SpMove={m['spinmove_hit']*100:5.2f}% MinSpHPS={m['min_spin_cell_hps']:4.2f} Err={m['all_err']:4.2f}deg",
+            flush=True,
+        )
+
+    far_5_8m = eval_v3_stage5(
+        policy,
+        robot_cfg,
+        train_cfg,
+        device=device,
+        taus=[float(policy.fire_tau.item())],
+        seeds=[1234, 5678, 9012],
+        episodes=2,
+        dist_range=(5.0, 8.0),
+    )
+    print("\n=== Final Stage5 5.0-8.0m Far-Range (3 seeds x 2 ep) Check ===", flush=True)
+    for tk, m in far_5_8m.items():
+        print(
+            f"  {tk} | AllHit={m['all_hit']*100:5.2f}% AllHPS={m['all_hps']:5.2f} "
+            f"NonSpHPS={m['nonspin_hps']:5.2f} SpOnly={m['spinonly_hit']*100:5.2f}% "
+            f"SpMove={m['spinmove_hit']*100:5.2f}% MinSpHPS={m['min_spin_cell_hps']:4.2f} Err={m['all_err']:4.2f}deg",
+            flush=True,
+        )
+
+    summary_path = out_dir / "v3_summary.json"
+    summary_path.write_text(
+        json.dumps(
+            {
+                "args": vars(args),
+                "onnx_max_abs_diff": max_diff,
+                "history": history,
+                "full_3x3_pareto": full_3x3,
+                "far_5_8m": far_5_8m,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    print(f"[Saved] {summary_path}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

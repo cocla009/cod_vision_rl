@@ -1,0 +1,149 @@
+# ==============================================================================
+# RoboMaster RL Auto-Aim 机器人物理与感知配置文件
+# 自动解析自 URDF: 果冻布丁总装配.urdf (SolidWorks Export)
+# ==============================================================================
+
+robot:
+  name: "果冻布丁总装配"
+  urdf_source: "/home/cocla009/文档/xwechat_files/wxid_25lmop5edk2v22_d005/msg/file/2026-12/urdf"
+  total_mass_kg: 16.4041
+  # URDF 原始 base_link 为 SolidWorks Y-Up，仿真统一转换到标准 Z-Up 惯性系：
+  # R_zup = Rx(+90 deg): base_X -> world_X, base_Y -> world_Z (UP), base_Z -> -world_Y
+  wheel_bottom_z_in_base_zup_m: -0.0776
+  base_origin_height_above_ground_m: 0.0776
+
+# ------------------------------------------------------------------------------
+# 关节拓扑与符号约定 (标准 Z-Up 仿真内部统一为: +yaw=逆时针向左, +pitch=抬头向上)
+# 注意：原 URDF 中 yaw_joint (+q) 为顺时针向右，pich_joint (+q) 为低头向下，
+# 仿真器与 MuJoCo 验收层需严格做符号映射！
+# ------------------------------------------------------------------------------
+joints:
+  yaw:
+    urdf_joint_name: "yaw_joint"
+    type: "continuous"                # 已修正原 URDF 错误的 revolute [0, 1] 限位
+    urdf_sign_to_std_ccw: -1          # std_yaw = -urdf_yaw_joint
+    origin_height_above_ground_m: 0.0947
+    # 聚合动力学 (yaw_link + pich_link + link_1 + camera_link + speed_link)
+    total_mass_kg: 5.4371
+    inertia_zz_kgm2: 0.107470
+    com_in_yaw_frame_m: [0.0180, 0.0050, -0.1150]
+
+  pitch:
+    urdf_joint_name: "pich_joint"     # 注意原 URDF 拼写为 pich_joint
+    type: "revolute"
+    urdf_sign_to_std_elev_up: -1      # std_pitch_elev_up = -urdf_pich_joint
+    # 相对 yaw_joint 原点的偏置 (在 yaw 朝前、Z-Up 坐标系: +X=前, +Y=左, +Z=上)
+    offset_from_yaw_pivot_m: [0.0322, 0.0350, 0.1928]
+    origin_height_above_ground_m: 0.2876
+    # 聚合动力学 (pich_link + link_1 + camera_link + speed_link)
+    total_mass_kg: 1.3575
+    inertia_yy_kgm2: 0.015606
+    # 在 pich_link 局部系 (+X=枪口前向, +Y=左, +Z=上)
+    com_in_pitch_frame_m: [0.0451, 0.0262, 0.0074]
+    static_gravity_torque_at_zero_nm: 0.6008
+
+    # --------------------------------------------------------------------------
+    # 3D 网格碰撞 + 17mm 弹丸全 360° 净空扫描结果 (标准仰角: +仰 / -俯)
+    # 1) 下俯限位原因:
+    #    - 机械: n_2006三摩擦发射 在 elev ≈ -11°~-12° 逼近 拨盘底部壁面1 (<1.2mm)
+    #    - 弹道/机械: 在 yaw ∈ [15°, 40°] 扇区，底盘角落橙色 裁判系统主控模块 (高 235.2mm)
+    #      在 elev = -10°~-11° 处同时阻挡 SM01 测速模块与 17mm 弹丸射线；
+    #      其余 330° 扇区弹道可安全下压至 -19°~-31°。
+    # 2) 上仰限位原因:
+    #    - 刚体网格扫描至 +52° 仍距 大pich连杆1 约 9.8mm 无硬碰；
+    #      考虑 折叠pich弹链 与线束弯曲余量，建议实战软限位取 +40° (硬限位 +45°)。
+    # --------------------------------------------------------------------------
+    limits_std_elev_deg:
+      # 已确认选项 A：全 360° 统一保守绝对安全限位 (绝不撞拨盘壁面、绝不自击橙色主控模块)
+      mode: "option_a_global_safe"
+      hard_min_deg: -10.0
+      soft_min_deg: -9.5
+      hard_max_deg: 45.0
+      soft_max_deg: 40.0
+      # 备查：橙色裁判主控模块所在 yaw 扇区 (12°~42°) 与非主控扇区弹道极限 (-18.5°)
+      yaw_dependent_mainctrl_sector_deg: [12.0, 42.0]
+      non_mainctrl_sector_min_deg: -18.5
+
+# ------------------------------------------------------------------------------
+# 传感器与枪口精确外参 (均在 pich_link 局部系: +X=前, +Y=左, +Z=上, 原点=pich_joint)
+# ------------------------------------------------------------------------------
+frames_in_pitch_link:
+  # link_1 = 配件_主控板C (云台 IMU，位于枪管中心线后方 45.5mm)
+  imu:
+    urdf_link: "link_1"
+    position_m: [-0.0455, 0.0351, 0.0031]
+    # 实车仿真需计入此杠杆臂产生的切向/向心加速度: a_imu = a_pivot + α×r + ω×(ω×r)
+
+  # speed_link = 测速模块 SM01 (枪口出口，严格位于 yaw 中心线上 y=+0.0350m)
+  muzzle:
+    urdf_link: "speed_link"
+    barrel_center_yz_m: [0.0350, 0.0000]  # 来自 CAD 中 n_17小弹丸 质心验证
+    exit_position_m: [0.2360, 0.0350, 0.0000]
+    firing_axis: [1.0, 0.0, 0.0]
+
+  # camera_link = 海康 MV-CS016-10UC + 6mm 镜头
+  camera:
+    urdf_link: "camera_link"
+    lens_front_position_m: [0.1898, -0.0170, -0.0097]
+    optical_center_approx_m: [0.1650, -0.0174, -0.0097]
+    # 相对枪管中心线偏置: 偏右 52.4mm (Δy=-0.0524m), 偏下 9.7mm (Δz=-0.0097m)
+    offset_from_barrel_center_m: [-0.0710, -0.0524, -0.0097]
+    optical_axis: [1.0, 0.0, 0.0]
+
+# ------------------------------------------------------------------------------
+# 相机光学内参 (海康 MV-CS016-10UC, IMX273 全局快门, 6mm 镜头, 无 ROI)
+# ------------------------------------------------------------------------------
+camera_intrinsics:
+  model: "HIKROBOT MV-CS016-10UC"
+  width_px: 1440
+  height_px: 1080
+  pixel_pitch_um: 3.45
+  lens_focal_mm: 6.0
+  fx_nominal_px: 1739.13
+  fy_nominal_px: 1739.13
+  cx_nominal_px: 720.0
+  cy_nominal_px: 540.0
+  hfov_deg: 45.0
+  vfov_deg: 34.5
+  max_fps: 249.1
+  global_shutter: true
+
+# ------------------------------------------------------------------------------
+# 执行器参数: 达妙 DM4310 v1.1 (24V, 10:1 行星减速)
+# ------------------------------------------------------------------------------
+actuator_dm4310:
+  supply_voltage_v: 24.0
+  gear_ratio: 10.0
+  rated_torque_nm: 3.0
+  peak_torque_nm: 7.0
+  rated_speed_rads: 12.5664   # 120 rpm
+  no_load_speed_rads: 20.9440 # 200 rpm
+  mcu_pid_hz: 1000.0
+
+# ------------------------------------------------------------------------------
+# 己方全向轮底盘与火控参数
+# ------------------------------------------------------------------------------
+chassis_ego:
+  type: "omni"
+  max_linear_vel_ms: 2.5
+  max_linear_acc_ms2: 2.0
+  max_spin_rads: 12.0
+  spin_ramp_time_s: 0.5
+  max_spin_acc_rads2: 24.0
+  variable_spin_sinusoidal: true
+  power_cap_coupling: false
+
+ballistics:
+  caliber_mm: 17.0
+  bullet_speed_min_ms: 24.0
+  bullet_speed_max_ms: 25.0
+  max_fire_rate_hz: 20.0
+  min_fire_interval_s: 0.050
+  air_drag_k_nominal: 0.019   # 17mm 塑料弹丸典型空气阻力系数 (训练域随机化 ±25%)
+
+arena:
+  flat_z_m: 0.0
+  highland_z_range_m: [0.20, 0.40]
+  target_distance_range_m: [0.5, 8.0]
+  target_spin_range_rads: [0.0, 12.0]
+  target_linear_vel_range_ms: [0.0, 3.0]

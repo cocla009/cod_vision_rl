@@ -1,0 +1,14 @@
+{
+  "protocol": "Stage5 0.5-5.0m, seeds=[1234, 5678, 9012], 3 episodes/cell x 16 envs x 3.0s, K=8 MC P(hit)",
+  "results": {
+    "v2s2_official_json":    {"all_hit": 0.5618, "all_hps": 11.08, "nonspin_hps": 14.43, "spinonly_hit": 0.4331, "spinmove_hit": 0.3533, "min_spin_cell_hps": 6.36,  "all_err": 3.77},
+    "oracle_b0.00_spray":    {"all_hit": 0.7526, "all_hps": 15.05, "nonspin_hps": 18.07, "spinonly_hit": 0.6244, "spinmove_hit": 0.5789, "min_spin_cell_hps": 10.91, "all_err": 2.12},
+    "oracle_b0.25_spray":    {"all_hit": 0.7580, "all_hps": 15.16, "nonspin_hps": 18.08, "spinonly_hit": 0.6350, "spinmove_hit": 0.5891, "min_spin_cell_hps": 11.14, "all_err": 2.03},
+    "oracle_b0.45_spray":    {"all_hit": 0.7622, "all_hps": 15.24, "nonspin_hps": 18.07, "spinonly_hit": 0.6455, "spinmove_hit": 0.5958, "min_spin_cell_hps": 11.31, "all_err": 1.95},
+    "oracle_b0.00_tau0.35":  {"all_hit": 0.9462, "all_hps": 16.02, "nonspin_hps": 18.39, "spinonly_hit": 0.9245, "spinmove_hit": 0.8898, "min_spin_cell_hps": 12.81, "all_err": 2.12},
+    "oracle_b0.00_tau0.50":  {"all_hit": 0.9570, "all_hps": 16.05, "nonspin_hps": 18.40, "spinonly_hit": 0.9397, "spinmove_hit": 0.9120, "min_spin_cell_hps": 12.86, "all_err": 2.12},
+    "oracle_b0.00_tau0.65":  {"all_hit": 0.9740, "all_hps": 15.97, "nonspin_hps": 18.33, "spinonly_hit": 0.9679, "spinmove_hit": 0.9482, "min_spin_cell_hps": 12.64, "all_err": 2.12},
+    "oracle_b0.25_tau0.50":  {"all_hit": 0.9569, "all_hps": 16.13, "nonspin_hps": 18.40, "spinonly_hit": 0.9397, "spinmove_hit": 0.9125, "min_spin_cell_hps": 12.92, "all_err": 2.03},
+    "oracle_b0.25_tau0.65":  {"all_hit": 0.9737, "all_hps": 16.06, "nonspin_hps": 18.33, "spinonly_hit": 0.9666, "spinmove_hit": 0.9479, "min_spin_cell_hps": 12.80, "all_err": 2.03}
+  }
+}

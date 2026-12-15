@@ -1,0 +1,1 @@
+run_id,shot_id,ts_ns,model_role,model_sha256,scenario,distance_m,target_mode,target_speed_mps,target_spin_rads,fire_cmd,referee_hit,hit_source,bullet_speed_mps,tof_ms,est_spin_rads,est_lead_yaw,est_lead_pitch,static_atten,action_yaw,action_pitch,action_fire,pitch_deg,yaw_deg,vision_age_ms,infer_us,fallback,hit_offset_cm,notes

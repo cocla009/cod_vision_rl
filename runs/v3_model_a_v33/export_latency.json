@@ -1,0 +1,15 @@
+{
+  "onnx_path": "/home/cocla009/.gemini/antigravity-cli/brain/b10c6190-28e8-4e0e-8967-23ee83c4fd23/scratch/v3_runs/v33_final/v3_final.onnx",
+  "sha256": "4637a14007a15f2fdbb51b32db73f8bebdbf4f713c7b3fc4935192e74098943c",
+  "size_bytes": 5064068,
+  "onnx_10step_max_abs_diff": 1.9371509552001953e-06,
+  "ort_1t_mean_ms": 0.3435842689796118,
+  "ort_1t_p95_ms": 0.37325729954318376,
+  "ort_1t_p99_ms": 0.39464247034629807,
+  "adaptive_tau": {
+    "tau_near": 0.68,
+    "d0": 4.2,
+    "slope": 0.12,
+    "tau_min": 0.24
+  }
+}

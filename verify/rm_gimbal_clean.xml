@@ -1,0 +1,61 @@
+<mujoco model="rm_infantry_gimbal_sim2sim">
+  <compiler angle="radian" coordinate="local" inertiafromgeom="false" balanceinertia="true"/>
+  <option timestep="0.001" gravity="0 0 -9.81" integrator="implicitfast"/>
+
+  <worldbody>
+    <light pos="0 0 6" dir="0 0 -1"/>
+    <geom name="ground" type="plane" size="20 20 0.1" rgba="0.85 0.85 0.85 1" contype="0" conaffinity="0"/>
+
+    <!-- Ego chassis driven kinematically via slide/hinge joints for exact omni-wheel + spin trajectories -->
+    <body name="ego_chassis" pos="0 0 0">
+      <joint name="ego_x" type="slide" axis="1 0 0" damping="0"/>
+      <joint name="ego_y" type="slide" axis="0 1 0" damping="0"/>
+      <joint name="ego_z" type="slide" axis="0 0 1" damping="0"/>
+      <joint name="ego_yaw" type="hinge" axis="0 0 1" damping="0"/>
+      <inertial pos="0 0 0.08" mass="10.97" diaginertia="0.22 0.22 0.34"/>
+      <geom name="chassis_box" type="box" size="0.24 0.24 0.07" pos="0 0 0.08" rgba="0.25 0.28 0.32 0.8" contype="0" conaffinity="0"/>
+      <!-- Orange Referee Main Controller visual marker on chassis corner -->
+      <geom name="main_ctrl_dome" type="sphere" size="0.045" pos="0.187 0.188 0.19" rgba="1.0 0.45 0.0 0.9" contype="0" conaffinity="0"/>
+
+      <!-- Gimbal Yaw Assembly (unlimited continuous rotation around +Z) -->
+      <body name="yaw_link" pos="0 0 0.0947">
+        <joint name="yaw_joint" type="hinge" axis="0 0 1" limited="false" damping="0.03" frictionloss="0.10"/>
+        <inertial pos="0 0 0.09" mass="4.0796" diaginertia="0.069970 0.038254 0.091864"/>
+        <geom name="yaw_turret" type="cylinder" size="0.10 0.08" pos="0 0 0.09" rgba="0.2 0.4 0.7 0.85" contype="0" conaffinity="0"/>
+
+        <!-- Gimbal Pitch Assembly (Option A: [-10.0, +45.0] deg, +angle = UP via axis="0 -1 0") -->
+        <body name="pitch_link" pos="0 0 0.1929">
+          <joint name="pitch_joint" type="hinge" axis="0 -1 0" limited="true" range="-0.174533 0.785398" damping="0.015" frictionloss="0.05"/>
+          <inertial pos="0.0451 -0.0088 0.0074" mass="1.3575" diaginertia="0.005 0.015606 0.012"/>
+          <geom name="barrel" type="capsule" fromto="-0.05 0 0 0.236 0 0" size="0.012" rgba="0.85 0.2 0.2 1" contype="0" conaffinity="0"/>
+          <geom name="cam_box" type="box" size="0.03 0.015 0.015" pos="0.1650 -0.0524 -0.0097" rgba="0.1 0.8 0.2 1" contype="0" conaffinity="0"/>
+          <geom name="imu_box" type="box" size="0.02 0.025 0.006" pos="-0.0455 0.0001 0.0031" rgba="0.9 0.85 0.1 1" contype="0" conaffinity="0"/>
+
+          <!-- Exact URDF sensor & muzzle sites -->
+          <site name="imu_site" pos="-0.0455 0.0001 0.0031" size="0.005"/>
+          <site name="camera_site" pos="0.1650 -0.0524 -0.0097" size="0.005"/>
+          <site name="muzzle_site" pos="0.2360 0.0000 0.0000" size="0.005"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <!-- Stiff kinematic-tracking actuators on ego_chassis so it supports gravity (IMU accel reads exact +9.81!) & resists turret recoil -->
+    <position name="drive_x" joint="ego_x" kp="20000" kv="800"/>
+    <position name="drive_y" joint="ego_y" kp="20000" kv="800"/>
+    <position name="drive_z" joint="ego_z" kp="20000" kv="800"/>
+    <position name="drive_yaw" joint="ego_yaw" kp="4000" kv="120"/>
+    <!-- DM4310 v1.1 Peak Torque = 7.0 N*m (torque-speed envelope enforced in controller loop) -->
+    <motor name="dm4310_yaw" joint="yaw_joint" gear="1" ctrllimited="true" ctrlrange="-7.00 7.00"/>
+    <motor name="dm4310_pitch" joint="pitch_joint" gear="1" ctrllimited="true" ctrlrange="-7.00 7.00"/>
+  </actuator>
+
+  <sensor>
+    <gyro name="imu_gyro" site="imu_site"/>
+    <accelerometer name="imu_accel" site="imu_site"/>
+    <framequat name="imu_quat" objtype="site" objname="imu_site"/>
+    <jointpos name="enc_yaw" joint="yaw_joint"/>
+    <jointpos name="enc_pitch" joint="pitch_joint"/>
+  </sensor>
+</mujoco>
