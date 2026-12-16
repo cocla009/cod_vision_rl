@@ -141,8 +141,8 @@ camera:
   corner_order: "TL,TR,BR,BL"
   extrapolate_lightbar_to_full_armor: true
   capture:                              # 海康 MVS 采集参数
-    exposure_us: 2000.0                 # 实车按场地光照微调（推荐 1000~4000 us 抑运动模糊）
-    gain_db: 12.0
+    exposure_us: 8000.0                 # 实车按场地光照微调（推荐 1000~4000 us 抑运动模糊）
+    gain_db: 0.0
     auto_exposure: false
     trigger_mode: "continuous"          # "continuous" | "hardware_line0"
 

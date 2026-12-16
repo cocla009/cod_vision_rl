@@ -726,6 +726,30 @@ src/telemetry/blackbox_logger.cpp.s:
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/real_telemetry.dir/build.make CMakeFiles/real_telemetry.dir/src/telemetry/blackbox_logger.cpp.s
 .PHONY : src/telemetry/blackbox_logger.cpp.s
 
+src/telemetry/rerun_bridge.o: src/telemetry/rerun_bridge.cpp.o
+.PHONY : src/telemetry/rerun_bridge.o
+
+# target to build an object file
+src/telemetry/rerun_bridge.cpp.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/real_telemetry.dir/build.make CMakeFiles/real_telemetry.dir/src/telemetry/rerun_bridge.cpp.o
+.PHONY : src/telemetry/rerun_bridge.cpp.o
+
+src/telemetry/rerun_bridge.i: src/telemetry/rerun_bridge.cpp.i
+.PHONY : src/telemetry/rerun_bridge.i
+
+# target to preprocess a source file
+src/telemetry/rerun_bridge.cpp.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/real_telemetry.dir/build.make CMakeFiles/real_telemetry.dir/src/telemetry/rerun_bridge.cpp.i
+.PHONY : src/telemetry/rerun_bridge.cpp.i
+
+src/telemetry/rerun_bridge.s: src/telemetry/rerun_bridge.cpp.s
+.PHONY : src/telemetry/rerun_bridge.s
+
+# target to generate assembly for a file
+src/telemetry/rerun_bridge.cpp.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/real_telemetry.dir/build.make CMakeFiles/real_telemetry.dir/src/telemetry/rerun_bridge.cpp.s
+.PHONY : src/telemetry/rerun_bridge.cpp.s
+
 src/vision/armor_solver.o: src/vision/armor_solver.cpp.o
 .PHONY : src/vision/armor_solver.o
 
@@ -1425,6 +1449,9 @@ help:
 	@echo "... src/telemetry/blackbox_logger.o"
 	@echo "... src/telemetry/blackbox_logger.i"
 	@echo "... src/telemetry/blackbox_logger.s"
+	@echo "... src/telemetry/rerun_bridge.o"
+	@echo "... src/telemetry/rerun_bridge.i"
+	@echo "... src/telemetry/rerun_bridge.s"
 	@echo "... src/vision/armor_solver.o"
 	@echo "... src/vision/armor_solver.i"
 	@echo "... src/vision/armor_solver.s"

@@ -3,6 +3,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -303,12 +304,46 @@ std::vector<cv::Point3f> make_object_points(int cols, int rows, double square_m)
 }
 
 bool detect_chessboard(const cv::Mat& bgr, const cv::Size& board_size,
-                       std::vector<cv::Point2f>& corners) {
+                       std::vector<cv::Point2f>& corners, bool fast_live_mode = false) {
   cv::Mat gray;
   cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
-  const int flags = cv::CALIB_CB_ADAPTIVE_THRESH | cv::CALIB_CB_NORMALIZE_IMAGE;
-  const bool found = cv::findChessboardCorners(gray, board_size, corners, flags);
-  if (!found) return false;
+  const int flags_fast = cv::CALIB_CB_ADAPTIVE_THRESH | cv::CALIB_CB_NORMALIZE_IMAGE |
+                         cv::CALIB_CB_FAST_CHECK;
+  const int flags_fallback = cv::CALIB_CB_ADAPTIVE_THRESH | cv::CALIB_CB_NORMALIZE_IMAGE;
+  bool found = false;
+  if (fast_live_mode) {
+    cv::Mat detect_gray;
+    double scale = 1.0;
+    if (gray.cols > 640) {
+      scale = 640.0 / static_cast<double>(gray.cols);
+      cv::resize(gray, detect_gray, cv::Size(), scale, scale, cv::INTER_AREA);
+    } else {
+      detect_gray = gray;
+    }
+    found = cv::findChessboardCorners(detect_gray, board_size, corners, flags_fast);
+    if (!found ||
+        corners.size() !=
+            static_cast<std::size_t>(board_size.width * board_size.height)) {
+      return false;
+    }
+    if (scale < 1.0) {
+      const float inv_scale = static_cast<float>(1.0 / scale);
+      for (auto& p : corners) {
+        p.x *= inv_scale;
+        p.y *= inv_scale;
+      }
+    }
+  } else {
+    found = cv::findChessboardCorners(gray, board_size, corners, flags_fast);
+    if (!found) {
+      found = cv::findChessboardCorners(gray, board_size, corners, flags_fallback);
+    }
+    if (!found ||
+        corners.size() !=
+            static_cast<std::size_t>(board_size.width * board_size.height)) {
+      return false;
+    }
+  }
   cv::cornerSubPix(gray, corners, cv::Size(11, 11), cv::Size(-1, -1),
                    cv::TermCriteria(cv::TermCriteria::EPS + cv::TermCriteria::MAX_ITER,
                                     30, 0.001));
@@ -584,6 +619,16 @@ int run_calibrate(const Options& opts, const CalibConfig& cfg) {
 }
 
 int run_capture(const Options& opts, const CalibConfig& cfg) {
+  const char* display_env = std::getenv("DISPLAY");
+  const char* wayland_env = std::getenv("WAYLAND_DISPLAY");
+  const bool has_display =
+      (display_env != nullptr && display_env[0] != '\0') ||
+      (wayland_env != nullptr && wayland_env[0] != '\0');
+  if (!has_display) {
+    std::cerr << "[ERROR] DISPLAY / WAYLAND_DISPLAY is not set. Run on a desktop session or "
+                 "enable X11 forwarding (ssh -X).\n";
+    return 1;
+  }
   std::error_code ec;
   const std::filesystem::path data_dir(opts.data_dir);
   std::filesystem::create_directories(data_dir, ec);
@@ -616,6 +661,21 @@ int run_capture(const Options& opts, const CalibConfig& cfg) {
               << opts.data_dir << "\n";
   }
 
+  const std::string device =
+      opts.device_set ? opts.device : cfg.runtime.comms.device;
+  const int baud = opts.baud_set ? opts.baud : cfg.runtime.comms.baudrate;
+  std::cout << "[INFO] Opening serial device (" << device << " @ " << baud << " baud)...\n"
+            << std::flush;
+  real_comms::SerialTransport serial(device, baud);
+  if (!serial.open()) {
+    std::cerr << "[ERROR] failed to open serial device " << device << " @ " << baud
+              << " baud\n";
+    return 1;
+  }
+  std::cout << "[INFO] Serial opened successfully.\n" << std::flush;
+
+  std::cout << "[INFO] Opening camera (source=" << opts.source << ")...\n"
+            << std::flush;
   std::unique_ptr<real_vision::CameraDriver> hik_camera;
   cv::VideoCapture cap;
   if (opts.source == "hik") {
@@ -623,46 +683,38 @@ int run_capture(const Options& opts, const CalibConfig& cfg) {
     if (!hik_camera->open(cfg.vision)) {
       std::cerr << "[ERROR] HIK camera open failed (ENABLE_HIK_CAMERA=OFF or device "
                    "unavailable). Use --source v4l2 or --source video.\n";
+      serial.close();
       return 1;
     }
   } else if (opts.source == "v4l2") {
     cap.open(opts.camera_id);
     if (!cap.isOpened()) {
       std::cerr << "[ERROR] failed to open V4L2 camera id=" << opts.camera_id << "\n";
+      serial.close();
       return 1;
     }
   } else if (opts.source == "video") {
     if (opts.video_path.empty()) {
       std::cerr << "[ERROR] --source video requires --video <path>\n";
+      serial.close();
       return 1;
     }
     cap.open(opts.video_path);
     if (!cap.isOpened()) {
       std::cerr << "[ERROR] failed to open video file: " << opts.video_path << "\n";
+      serial.close();
       return 1;
     }
   } else {
     std::cerr << "[ERROR] invalid --source: " << opts.source
               << " (expected hik|v4l2|video)\n";
+    serial.close();
     return 1;
   }
-
-  const std::string device =
-      opts.device_set ? opts.device : cfg.runtime.comms.device;
-  const int baud = opts.baud_set ? opts.baud : cfg.runtime.comms.baudrate;
-  real_comms::SerialTransport serial(device, baud);
-  if (!serial.open()) {
-    std::cerr << "[ERROR] failed to open serial device " << device << " @ " << baud
-              << " baud\n";
-    if (hik_camera) {
-      hik_camera->close();
-    } else {
-      cap.release();
-    }
-    return 1;
-  }
+  std::cout << "[INFO] Camera opened successfully.\n" << std::flush;
 
   const std::string window_name = "REAL Hand-Eye Calibration";
+  std::cout << "[INFO] Creating GUI window...\n" << std::flush;
   try {
     cv::namedWindow(window_name, cv::WINDOW_NORMAL);
   } catch (const cv::Exception& e) {
@@ -675,6 +727,8 @@ int run_capture(const Options& opts, const CalibConfig& cfg) {
     }
     return 1;
   }
+  std::cout << "[INFO] Grabbing frames (press S to save, C to calibrate, Q/ESC to quit)...\n"
+            << std::flush;
 
   StreamParser parser;
   McuToHostPayload latest{};
@@ -705,6 +759,8 @@ int run_capture(const Options& opts, const CalibConfig& cfg) {
   std::string status_banner = "Ready - find chessboard";
   bool run_calibration_after_loop = false;
   bool frame_failure = false;
+  bool first_frame_logged = false;
+  int consecutive_failures = 0;
   for (;;) {
     cv::Mat raw_bgr;
     bool grabbed = false;
@@ -715,12 +771,32 @@ int run_capture(const Options& opts, const CalibConfig& cfg) {
       grabbed = cap.read(raw_bgr);
     }
     if (!grabbed || raw_bgr.empty()) {
-      if (opts.source != "video") frame_failure = true;
-      break;
+      if (opts.source == "video") break;
+      ++consecutive_failures;
+      const int timeout_key_raw = cv::waitKey(10);
+      const int timeout_key =
+          (timeout_key_raw >= 0) ? (timeout_key_raw & 0xFF) : -1;
+      if (timeout_key == 'q' || timeout_key == 'Q' || timeout_key == 27) {
+        break;
+      }
+      if (consecutive_failures >= 5) {
+        std::cerr << "[ERROR] Failed to grab frame (5 consecutive timeouts)\n";
+        frame_failure = true;
+        break;
+      }
+      continue;
+    }
+    consecutive_failures = 0;
+    if (!first_frame_logged) {
+      std::cout << "[INFO] First frame received: " << raw_bgr.cols << "x" << raw_bgr.rows
+                << "\n"
+                << std::flush;
+      first_frame_logged = true;
     }
 
     std::vector<cv::Point2f> corners;
-    const bool board_found = detect_chessboard(raw_bgr, board_size, corners);
+    const bool board_found =
+        detect_chessboard(raw_bgr, board_size, corners, /*fast_live_mode=*/true);
     drain_serial();
     const int64_t now_ns = steady_now_ns();
     const double age_ms =

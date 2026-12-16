@@ -2,6 +2,7 @@
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <iomanip>
@@ -341,6 +342,16 @@ int run_calibrate(const Options& opts, const real_aim::CalibConfig& cfg, bool ha
 }
 
 int run_capture(const Options& opts, const real_aim::CalibConfig& cfg, bool has_config) {
+  const char* display_env = std::getenv("DISPLAY");
+  const char* wayland_env = std::getenv("WAYLAND_DISPLAY");
+  const bool has_display =
+      (display_env != nullptr && display_env[0] != '\0') ||
+      (wayland_env != nullptr && wayland_env[0] != '\0');
+  if (!has_display) {
+    std::cerr << "[ERROR] DISPLAY / WAYLAND_DISPLAY is not set. Run on a desktop session or "
+                 "enable X11 forwarding (ssh -X).\n";
+    return 1;
+  }
   std::error_code ec;
   const std::filesystem::path images_dir(opts.images_dir);
   std::filesystem::create_directories(images_dir, ec);
@@ -374,6 +385,8 @@ int run_capture(const Options& opts, const real_aim::CalibConfig& cfg, bool has_
               << opts.images_dir << "\n";
   }
 
+  std::cout << "[INFO] Opening camera (source=" << opts.source << ")...\n"
+            << std::flush;
   std::unique_ptr<real_vision::CameraDriver> hik_camera;
   cv::VideoCapture cap;
   if (opts.source == "hik") {
@@ -408,14 +421,18 @@ int run_capture(const Options& opts, const real_aim::CalibConfig& cfg, bool has_
               << " (expected hik|v4l2|video)\n";
     return 1;
   }
+  std::cout << "[INFO] Camera opened successfully.\n" << std::flush;
 
   const std::string window_name = "REAL Camera Calibration";
+  std::cout << "[INFO] Creating GUI window...\n" << std::flush;
   try {
     cv::namedWindow(window_name, cv::WINDOW_NORMAL);
   } catch (const cv::Exception& e) {
     std::cerr << "[ERROR] cannot create GUI window: " << e.what() << "\n";
     return 1;
   }
+  std::cout << "[INFO] Grabbing frames (press S to save, C to calibrate, Q/ESC to quit)...\n"
+            << std::flush;
 
   auto allocate_output_path = [&]() {
     for (;;) {
@@ -428,6 +445,8 @@ int run_capture(const Options& opts, const real_aim::CalibConfig& cfg, bool has_
   std::string status_banner = "Ready - find chessboard";
   bool run_calibration_after_loop = false;
   bool frame_failure = false;
+  bool first_frame_logged = false;
+  int consecutive_failures = 0;
   for (;;) {
     cv::Mat raw_bgr;
     bool grabbed = false;
@@ -438,11 +457,31 @@ int run_capture(const Options& opts, const real_aim::CalibConfig& cfg, bool has_
       grabbed = cap.read(raw_bgr);
     }
     if (!grabbed || raw_bgr.empty()) {
-      if (opts.source != "video") frame_failure = true;
-      break;
+      if (opts.source == "video") break;
+      ++consecutive_failures;
+      const int timeout_key_raw = cv::waitKey(10);
+      const int timeout_key =
+          (timeout_key_raw >= 0) ? (timeout_key_raw & 0xFF) : -1;
+      if (timeout_key == 'q' || timeout_key == 'Q' || timeout_key == 27) {
+        break;
+      }
+      if (consecutive_failures >= 5) {
+        std::cerr << "[ERROR] Failed to grab frame (5 consecutive timeouts)\n";
+        frame_failure = true;
+        break;
+      }
+      continue;
+    }
+    consecutive_failures = 0;
+    if (!first_frame_logged) {
+      std::cout << "[INFO] First frame received: " << raw_bgr.cols << "x" << raw_bgr.rows
+                << "\n"
+                << std::flush;
+      first_frame_logged = true;
     }
 
-    const FrameQualityResult q = evaluate_chessboard_frame(raw_bgr, board_size, history);
+    const FrameQualityResult q =
+        evaluate_chessboard_frame(raw_bgr, board_size, history, /*fast_live_mode=*/true);
     cv::Mat vis_bgr = raw_bgr.clone();
     draw_capture_hud(vis_bgr, q, saved_count, opts.target_count, grid_counts, status_banner);
     cv::imshow(window_name, vis_bgr);

@@ -69,6 +69,33 @@ VisionPacket VisionPipeline::get_latest_packet() const {
   return latest_packet_;
 }
 
+void VisionPipeline::set_debug_capture_enabled(bool enabled) {
+  debug_capture_enabled_.store(enabled, std::memory_order_relaxed);
+}
+
+bool VisionPipeline::get_latest_debug_snapshot(VisionDebugSnapshot& out) const {
+  std::lock_guard<std::mutex> lock(debug_mutex_);
+  if (!has_debug_snapshot_) return false;
+  out = latest_debug_snapshot_;
+  if (!latest_debug_snapshot_.raw_bgr.empty()) {
+    out.raw_bgr = latest_debug_snapshot_.raw_bgr.clone();
+  }
+  return true;
+}
+
+void VisionPipeline::store_debug_snapshot(const cv::Mat& bgr,
+                                          const VisionFrameDebug& debug) {
+  if (!debug_capture_enabled_.load(std::memory_order_relaxed)) return;
+  VisionDebugSnapshot snapshot;
+  snapshot.frame_seq = debug.packet.frame_seq;
+  snapshot.exposure_ts_ns = debug.packet.exposure_ts_ns;
+  if (!bgr.empty()) snapshot.raw_bgr = bgr.clone();
+  snapshot.debug = debug;
+  std::lock_guard<std::mutex> lock(debug_mutex_);
+  latest_debug_snapshot_ = std::move(snapshot);
+  has_debug_snapshot_ = true;
+}
+
 bool VisionPipeline::start() {
   if (running_.load()) {
     return true;
@@ -103,7 +130,12 @@ void VisionPipeline::capture_loop() {
       g = g_body_;
     }
     try {
-      process_frame(frame, ts_ns, g);
+      if (debug_capture_enabled_.load(std::memory_order_relaxed)) {
+        const VisionFrameDebug dbg = process_frame_debug(frame, ts_ns, g);
+        store_debug_snapshot(frame, dbg);
+      } else {
+        process_frame(frame, ts_ns, g);
+      }
     } catch (...) {
       // Keep the capture thread alive on unexpected vision errors.
     }
@@ -188,7 +220,11 @@ VisionFrameDebug VisionPipeline::process_frame_debug(const cv::Mat& bgr, int64_t
 
 VisionPacket VisionPipeline::process_frame(const cv::Mat& bgr, int64_t exposure_ts_ns,
                                            const Eigen::Vector3f& g_body) {
-  return process_frame_debug(bgr, exposure_ts_ns, g_body).packet;
+  const VisionFrameDebug dbg = process_frame_debug(bgr, exposure_ts_ns, g_body);
+  if (debug_capture_enabled_.load(std::memory_order_relaxed)) {
+    store_debug_snapshot(bgr, dbg);
+  }
+  return dbg.packet;
 }
 
 VisionPacket VisionPipeline::process_detections(std::vector<Armor> detections, int64_t exposure_ts_ns,

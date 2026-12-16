@@ -9,11 +9,15 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <Eigen/Dense>
+#include <opencv2/core.hpp>
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include "common/calib_config.hpp"
 #include "common/types.hpp"
@@ -23,6 +27,7 @@
 #include "control/safety_guard.hpp"
 #include "policy/policy_runner.hpp"
 #include "telemetry/blackbox_logger.hpp"
+#include "telemetry/rerun_bridge.hpp"
 #include "vision/vision_pipeline.hpp"
 
 namespace {
@@ -42,7 +47,134 @@ int64_t monotonic_now_ns() {
 void print_usage(const char* prog) {
   std::cout << "Usage: " << prog
             << " [--config <path>] [--no-camera] [--dry-run] [--steps <N>]"
-               " [--session-tag <tag>]\n";
+               " [--session-tag <tag>] [--rerun-addr <host:port>]"
+               " [--rerun-img-hz <0..60>]\n";
+}
+
+bool parse_host_port(const std::string& text, std::string& host, uint16_t& port) {
+  const std::size_t colon = text.rfind(':');
+  if (colon == std::string::npos || colon == 0 || colon + 1 >= text.size()) {
+    return false;
+  }
+  host = text.substr(0, colon);
+  const std::string port_text = text.substr(colon + 1);
+  for (unsigned char c : port_text) {
+    if (c < '0' || c > '9') return false;
+  }
+  try {
+    const unsigned long value = std::stoul(port_text);
+    if (value == 0 || value > 65535UL) return false;
+    port = static_cast<uint16_t>(value);
+  } catch (const std::exception&) {
+    return false;
+  }
+  return !host.empty();
+}
+
+std::string armor_name_string(real_aim::ArmorName name) {
+  switch (name) {
+    case real_aim::ArmorName::ONE: return "1";
+    case real_aim::ArmorName::TWO: return "2";
+    case real_aim::ArmorName::THREE: return "3";
+    case real_aim::ArmorName::FOUR: return "4";
+    case real_aim::ArmorName::FIVE: return "5";
+    case real_aim::ArmorName::SENTRY: return "SENTRY";
+    case real_aim::ArmorName::OUTPOST: return "OUTPOST";
+    case real_aim::ArmorName::BASE: return "BASE";
+    case real_aim::ArmorName::NOT_ARMOR:
+    default: return "NONE";
+  }
+}
+
+std::string color_string(real_aim::Color color) {
+  switch (color) {
+    case real_aim::Color::RED: return "RED";
+    case real_aim::Color::BLUE: return "BLUE";
+    case real_aim::Color::EXTINGUISH: return "EXTINGUISH";
+    case real_aim::Color::PURPLE: return "PURPLE";
+  }
+  return "UNKNOWN";
+}
+
+cv::Mat draw_detected_overlay(const cv::Mat& raw_small,
+                              const real_vision::VisionDebugSnapshot& snap,
+                              const real_aim::VisionConfig& vision_cfg) {
+  cv::Mat out = raw_small.clone();
+  if (out.empty()) return out;
+  const double sx = snap.raw_bgr.empty()
+                        ? 1.0
+                        : static_cast<double>(out.cols) /
+                              static_cast<double>(snap.raw_bgr.cols);
+  const double sy = snap.raw_bgr.empty()
+                        ? 1.0
+                        : static_cast<double>(out.rows) /
+                              static_cast<double>(snap.raw_bgr.rows);
+  const auto& intr = vision_cfg.camera.intrinsics;
+  for (std::size_t i = 0; i < snap.debug.armors.size(); ++i) {
+    const real_vision::Armor& a = snap.debug.armors[i];
+    const int slot = (i < snap.debug.slot_indices.size()) ? snap.debug.slot_indices[i] : -1;
+    cv::Scalar col(160, 160, 160);
+    if (slot == 0) {
+      col = cv::Scalar(60, 255, 60);
+    } else if (slot == 1) {
+      col = cv::Scalar(60, 220, 255);
+    } else if (slot == 2) {
+      col = cv::Scalar(255, 120, 60);
+    }
+    std::vector<cv::Point> lb_poly;
+    lb_poly.reserve(4);
+    for (std::size_t k = 0; k < 4; ++k) {
+      const cv::Point2f& p = a.lightbar_pts_px[k];
+      if (!std::isfinite(p.x) || !std::isfinite(p.y)) continue;
+      const cv::Point sp(static_cast<int>(std::lround(p.x * sx)),
+                         static_cast<int>(std::lround(p.y * sy)));
+      lb_poly.push_back(sp);
+      cv::circle(out, sp, 3, col, -1, cv::LINE_AA);
+    }
+    if (lb_poly.size() == 4) {
+      cv::polylines(out, lb_poly, true, col, 1, cv::LINE_AA);
+    }
+    if (a.pnp_valid) {
+      std::vector<cv::Point> full_poly;
+      full_poly.reserve(4);
+      for (int k = 0; k < 4; ++k) {
+        const float nx = a.corners_norm[static_cast<std::size_t>(2 * k)];
+        const float ny = a.corners_norm[static_cast<std::size_t>(2 * k + 1)];
+        const double px = static_cast<double>(intr.fx) * nx + intr.cx;
+        const double py = static_cast<double>(intr.fy) * ny + intr.cy;
+        full_poly.emplace_back(static_cast<int>(std::lround(px * sx)),
+                               static_cast<int>(std::lround(py * sy)));
+      }
+      if (full_poly.size() == 4) {
+        cv::polylines(out, full_poly, true, col, 2, cv::LINE_AA);
+      }
+    }
+    if (!a.lightbar_pts_px.empty() && std::isfinite(a.lightbar_pts_px[0].x) &&
+        std::isfinite(a.lightbar_pts_px[0].y)) {
+      std::ostringstream oss;
+      oss << std::fixed << std::setprecision(2)
+          << (slot >= 0 ? ("SLOT " + std::to_string(slot)) : std::string("cand"))
+          << " ID=" << armor_name_string(a.name) << " " << color_string(a.color)
+          << " conf=" << a.confidence;
+      if (a.pnp_valid) {
+        oss << " p=(" << a.p_body_m.x() << "," << a.p_body_m.y() << ","
+            << a.p_body_m.z() << ")";
+      }
+      const int tx = static_cast<int>(std::lround(a.lightbar_pts_px[0].x * sx)) + 5;
+      const int ty = std::max(14, static_cast<int>(
+          std::lround(a.lightbar_pts_px[0].y * sy)) - 6);
+      cv::putText(out, oss.str(), cv::Point(tx, ty), cv::FONT_HERSHEY_SIMPLEX, 0.42,
+                  col, 1, cv::LINE_AA);
+    }
+  }
+  const auto& pkt = snap.debug.packet;
+  std::ostringstream hdr;
+  hdr << "frame=" << pkt.frame_seq << " target=" << (pkt.has_valid_target ? 1 : 0)
+      << " locked=" << armor_name_string(pkt.locked_id)
+      << " backend=" << (snap.debug.used_traditional_backend ? "traditional" : "yolo");
+  cv::putText(out, hdr.str(), cv::Point(10, 22), cv::FONT_HERSHEY_SIMPLEX, 0.55,
+              cv::Scalar(240, 240, 240), 1, cv::LINE_AA);
+  return out;
 }
 
 // Synthetic MCU stream used only by --dry-run: no serial port or camera is
@@ -125,6 +257,8 @@ struct Options {
   bool dry_run = false;
   uint64_t steps = 0;
   std::string session_tag;
+  std::string rerun_addr;
+  double rerun_img_hz = 15.0;
   bool show_help = false;
 };
 
@@ -169,6 +303,32 @@ bool parse_args(int argc, char** argv, Options& opts) {
         return false;
       }
       opts.session_tag = argv[++i];
+    } else if (arg == "--rerun-addr") {
+      if (i + 1 >= argc) {
+        std::cerr << "Missing value for --rerun-addr\n";
+        return false;
+      }
+      opts.rerun_addr = argv[++i];
+    } else if (arg == "--rerun-img-hz") {
+      if (i + 1 >= argc) {
+        std::cerr << "Missing value for --rerun-img-hz\n";
+        return false;
+      }
+      const std::string value = argv[++i];
+      try {
+        std::size_t consumed = 0;
+        const double hz = std::stod(value, &consumed);
+        if (consumed != value.size() || !std::isfinite(hz) || hz < 0.0 ||
+            hz > 60.0) {
+          std::cerr << "Invalid --rerun-img-hz value (expected 0..60): " << value
+                    << "\n";
+          return false;
+        }
+        opts.rerun_img_hz = hz;
+      } catch (const std::exception&) {
+        std::cerr << "Invalid --rerun-img-hz value: " << value << "\n";
+        return false;
+      }
     } else if (arg == "--help" || arg == "-h") {
       opts.show_help = true;
       return true;
@@ -192,6 +352,14 @@ int main(int argc, char** argv) {
     print_usage(argv[0]);
     return 0;
   }
+  std::string rerun_host;
+  uint16_t rerun_port = 0;
+  const bool rerun_requested = !opts.rerun_addr.empty();
+  if (rerun_requested && !parse_host_port(opts.rerun_addr, rerun_host, rerun_port)) {
+    std::cerr << "[ERROR] invalid --rerun-addr: " << opts.rerun_addr
+              << " (expected host:port)\n";
+    return 2;
+  }
 
   real_aim::CalibConfig cfg;
   try {
@@ -213,31 +381,59 @@ int main(int argc, char** argv) {
     comms = std::make_unique<real_comms::CommsManager>(cfg);
   }
 
+  std::cout << "=== real_aim_app ===\n";
+  std::cout << "config: " << opts.config_path << "\n";
+  std::cout << "mode: " << (opts.dry_run ? "dry-run" : "real")
+            << " steps: " << opts.steps
+            << " session_tag: " << (opts.session_tag.empty() ? "(none)" : opts.session_tag)
+            << "\n";
+  std::cout << "serial: device=" << cfg.runtime.comms.device
+            << " baud=" << cfg.runtime.comms.baudrate << "\n";
+  std::cout << "model: " << cfg.meta.active_model << "\n";
+  std::cout.flush();
+
   real_vision::VisionPipeline vision(cfg.vision);
   real_policy::PolicyRunner policy(cfg);
+  std::cout << "[INFO] initializing policy..." << std::endl;
   std::string policy_error;
   if (!policy.initialize(&policy_error)) {
     std::cerr << "Policy initialization failed: " << policy_error << "\n";
     return 1;
   }
+  std::cout << "[INFO] policy ready" << std::endl;
   real_control::SafetyGuard guard(cfg);
   real_telemetry::BlackBoxLogger blackbox(cfg);
 
+  std::cout << "[INFO] starting comms manager..." << std::endl;
   if (!comms->start()) {
     std::cerr << "CommsManager failed to start\n";
     return 1;
   }
-  if (!opts.dry_run && !opts.no_camera) {
+  std::cout << "[INFO] comms manager started (background RX/reconnect active)" << std::endl;
+  const bool camera_enabled = (!opts.dry_run && !opts.no_camera);
+  if (camera_enabled) {
+    std::cout << "[INFO] starting camera..." << std::endl;
     if (!vision.start()) {
       std::cerr << "[real_aim_app] WARN: camera start failed; continuing with latest vision packet\n";
+    } else {
+      std::cout << "[INFO] camera started" << std::endl;
     }
+  } else if (opts.dry_run) {
+    std::cout << "[INFO] camera disabled in dry-run mode" << std::endl;
+  } else {
+    std::cout << "[INFO] camera disabled (--no-camera)" << std::endl;
   }
+  std::cout << "[INFO] starting blackbox logger..." << std::endl;
   if (!blackbox.start(opts.session_tag)) {
     std::cerr << "BlackBoxLogger failed to start\n";
     vision.stop();
     comms->stop();
     return 1;
   }
+  const std::string blackbox_path = blackbox.active_file_path();
+  std::cout << "[INFO] blackbox logger started: "
+            << (blackbox_path.empty() ? "(disabled)" : blackbox_path) << std::endl;
+  std::cout << "[INFO] entering 100 Hz main loop (Ctrl+C to stop)..." << std::endl;
 
   const int64_t period_ns =
       static_cast<int64_t>(std::llround(cfg.timing.policy_period_ms * 1e6));
@@ -249,7 +445,81 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  real_telemetry::RerunBridge rerun_bridge;
+  bool rerun_active = false;
+  if (rerun_requested) {
+    if (rerun_bridge.start(rerun_host, rerun_port)) {
+      rerun_active = true;
+      std::cout << "[INFO] rerun bridge started -> " << rerun_host << ":"
+                << rerun_port << std::endl;
+    } else {
+      std::cout << "[WARN] Rerun bridge start failed (" << opts.rerun_addr
+                << "); continuing without Rerun streaming" << std::endl;
+    }
+  }
+  std::atomic<bool> rerun_img_stop{false};
+  std::thread rerun_img_thread;
+  if (rerun_active && camera_enabled && opts.rerun_img_hz > 0.0) {
+    vision.set_debug_capture_enabled(true);
+    rerun_img_thread = std::thread([&]() {
+      const int64_t min_period_ns =
+          static_cast<int64_t>(1e9 / opts.rerun_img_hz);
+      int64_t next_allowed_ns = 0;
+      uint64_t last_sent_seq = 0;
+      const std::vector<int> jpeg_params = {cv::IMWRITE_JPEG_QUALITY, 75};
+      while (!rerun_img_stop.load(std::memory_order_relaxed)) {
+        const int64_t now_ns = monotonic_now_ns();
+        if (now_ns < next_allowed_ns) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+          continue;
+        }
+        real_vision::VisionDebugSnapshot snap;
+        if (!vision.get_latest_debug_snapshot(snap) || snap.raw_bgr.empty() ||
+            snap.frame_seq == 0 || snap.frame_seq == last_sent_seq) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+          continue;
+        }
+        last_sent_seq = snap.frame_seq;
+        next_allowed_ns = now_ns + min_period_ns;
+        cv::Mat raw_small;
+        if (snap.raw_bgr.cols > 720) {
+          const double scale = 720.0 / static_cast<double>(snap.raw_bgr.cols);
+          const cv::Size resized_size(
+              std::max(1, static_cast<int>(std::lround(snap.raw_bgr.cols * scale))),
+              std::max(1, static_cast<int>(std::lround(snap.raw_bgr.rows * scale))));
+          cv::resize(snap.raw_bgr, raw_small, resized_size, 0.0, 0.0, cv::INTER_AREA);
+        } else {
+          raw_small = snap.raw_bgr;
+        }
+        std::vector<uchar> raw_jpg;
+        if (cv::imencode(".jpg", raw_small, raw_jpg, jpeg_params)) {
+          rerun_bridge.push_image_jpeg(
+              real_telemetry::kRerunChanRawImage, snap.exposure_ts_ns,
+              std::vector<uint8_t>(raw_jpg.begin(), raw_jpg.end()));
+        }
+        const cv::Mat det_small = draw_detected_overlay(raw_small, snap, cfg.vision);
+        std::vector<uchar> det_jpg;
+        if (cv::imencode(".jpg", det_small, det_jpg, jpeg_params)) {
+          rerun_bridge.push_image_jpeg(
+              real_telemetry::kRerunChanDetectedImage, snap.exposure_ts_ns,
+              std::vector<uint8_t>(det_jpg.begin(), det_jpg.end()));
+        }
+      }
+    });
+    std::cout << "[INFO] rerun image thread started at " << opts.rerun_img_hz
+              << " Hz" << std::endl;
+  }
+
   uint64_t ticks = 0;
+  bool logged_state_valid = false;
+  bool logged_first_vision_frame = false;
+  bool logged_first_target = false;
+  bool warned_no_mcu = false;
+  bool warned_no_vision = false;
+  uint64_t last_vision_frame_seq = 0;
+  bool last_vision_target_valid = false;
+  const int64_t loop_start_ns = monotonic_now_ns();
+  int64_t next_status_ns = loop_start_ns + 1'000'000'000LL;
   auto next_tick = std::chrono::steady_clock::now();
   while (g_running != 0 && (opts.steps == 0 || ticks < opts.steps)) {
     const int64_t now_ns = monotonic_now_ns();
@@ -258,6 +528,8 @@ int main(int argc, char** argv) {
     vision.update_g_body(Eigen::Vector3f(state.g_body[0], state.g_body[1], state.g_body[2]));
     vision.set_enemy_color(state.enemy_color);
     const real_aim::VisionPacket vis = vision.get_latest_packet();
+    last_vision_frame_seq = vis.frame_seq;
+    last_vision_target_valid = vis.has_valid_target;
 
     const real_aim::PolicyOutput out = policy.step(vis, state, now_ns);
     const real_aim::GimbalCommand cmd = guard.compute_command(out, state, vis, now_ns);
@@ -273,6 +545,95 @@ int main(int argc, char** argv) {
     frame.policy_output = out;
     frame.gimbal_command = cmd;
     (void)blackbox.record(frame);
+    if (rerun_active) {
+      rerun_bridge.push_frame(frame);
+    }
+
+    if (state.valid && !logged_state_valid) {
+      std::ostringstream oss;
+      oss << std::fixed << std::setprecision(3)
+          << "[INFO] MCU state valid: rx_frames_ok=" << comms->get_stats().rx_frames_ok
+          << " yaw_deg=" << state.yaw_imu_rad * 180.0 / 3.14159265358979323846
+          << " pitch_deg=" << state.pitch_imu_rad * 180.0 / 3.14159265358979323846;
+      std::cout << oss.str() << std::endl;
+      logged_state_valid = true;
+    }
+    if (vis.frame_seq > 0 && !logged_first_vision_frame) {
+      std::ostringstream oss;
+      oss << "[INFO] first vision frame processed: frame_seq=" << vis.frame_seq
+          << " target=" << (vis.has_valid_target ? 1 : 0);
+      std::cout << oss.str() << std::endl;
+      logged_first_vision_frame = true;
+    }
+    if (vis.has_valid_target && !logged_first_target) {
+      const double div = cfg.vision.pnp_pos_div_m;
+      const auto& p = vis.plates[0].pnp_pos_norm;
+      std::ostringstream oss;
+      oss << std::fixed << std::setprecision(3)
+          << "[INFO] first vision target acquired: frame_seq=" << vis.frame_seq
+          << " id=" << static_cast<int>(vis.locked_id) << " p_body=["
+          << static_cast<double>(p[0]) * div << ", "
+          << static_cast<double>(p[1]) * div << ", "
+          << static_cast<double>(p[2]) * div << "] m";
+      std::cout << oss.str() << std::endl;
+      logged_first_target = true;
+    }
+
+    if (now_ns >= next_status_ns) {
+      next_status_ns += 1'000'000'000LL;
+      if (next_status_ns <= now_ns) next_status_ns = now_ns + 1'000'000'000LL;
+      const real_comms::CommsStats cs_now = comms->get_stats();
+      int valid_plates = 0;
+      for (const auto& plate : vis.plates) {
+        if (plate.is_valid()) ++valid_plates;
+      }
+      const double elapsed_s =
+          static_cast<double>(now_ns - loop_start_ns) / 1e9;
+      const double vis_age_ms =
+          (vis.exposure_ts_ns > 0 && now_ns >= vis.exposure_ts_ns)
+              ? static_cast<double>(now_ns - vis.exposure_ts_ns) / 1e6
+              : -1.0;
+      std::ostringstream oss;
+      oss << std::fixed << std::setprecision(2)
+          << "[STATUS] t=" << elapsed_s << "s ticks=" << ticks
+          << " | mcu valid=" << (state.valid ? 1 : 0)
+          << " aim=" << (state.aim_enabled ? 1 : 0) << " rx=" << cs_now.rx_frames_ok
+          << " eof=" << cs_now.rx_eof_errors << " reconn=" << cs_now.reconnect_count
+          << " | tx=" << cs_now.tx_frames_sent << " tx_err=" << cs_now.tx_errors
+          << " | imu yaw_deg=" << state.yaw_imu_rad * 180.0 / 3.14159265358979323846
+          << " pitch_deg=" << state.pitch_imu_rad * 180.0 / 3.14159265358979323846
+          << " | vision frames=" << vis.frame_seq << " age_ms=" << vis_age_ms
+          << " target=" << (vis.has_valid_target ? 1 : 0) << " plates=" << valid_plates;
+      if (vis.has_valid_target) {
+        const double div = cfg.vision.pnp_pos_div_m;
+        const auto& p = vis.plates[0].pnp_pos_norm;
+        oss << std::setprecision(3) << " id=" << static_cast<int>(vis.locked_id)
+            << " p_body=[" << static_cast<double>(p[0]) * div << ", "
+            << static_cast<double>(p[1]) * div << ", "
+            << static_cast<double>(p[2]) * div << "]";
+      }
+      oss << std::setprecision(3) << " | act=[" << out.action_mean[0] << ", "
+          << out.action_mean[1] << ", " << out.action_mean[2] << "]"
+          << " | policy infer_ms=" << out.infer_ms
+          << " fire_ready=" << (out.fire_ready ? 1 : 0)
+          << " | cmd active=" << (cmd.control_active ? 1 : 0)
+          << " fire=" << (cmd.fire ? 1 : 0) << " yaw=" << cmd.yaw_cmd_rad
+          << " pitch=" << cmd.pitch_cmd_rad;
+      std::cout << oss.str() << std::endl;
+      if (!warned_no_mcu && elapsed_s >= 3.0 && cs_now.rx_frames_ok == 0) {
+        std::cout << "[WARN] no valid MCU frames after 3.0s (device="
+                  << cfg.runtime.comms.device << " baud=" << cfg.runtime.comms.baudrate
+                  << "); check serial connection/baud/device path" << std::endl;
+        warned_no_mcu = true;
+      }
+      if (camera_enabled && !warned_no_vision && elapsed_s >= 3.0 &&
+          vis.frame_seq == 0) {
+        std::cout << "[WARN] no vision frames processed after 3.0s; check camera "
+                     "connection/permissions"
+                  << std::endl;
+        warned_no_vision = true;
+      }
+    }
 
     ++ticks;
     next_tick += std::chrono::nanoseconds(period_ns);
@@ -291,8 +652,16 @@ int main(int argc, char** argv) {
   release.fire = false;
   (void)comms->send_command(release);
 
+  if (rerun_img_thread.joinable()) {
+    rerun_img_stop.store(true, std::memory_order_relaxed);
+    rerun_img_thread.join();
+  }
   blackbox.stop();
   vision.stop();
+  if (rerun_active) {
+    rerun_bridge.stop();
+    rerun_active = false;
+  }
   comms->stop();
 
   const real_telemetry::TelemetryStats ts = blackbox.get_stats();
@@ -312,5 +681,13 @@ int main(int argc, char** argv) {
             << " rx_eof_errors=" << cs.rx_eof_errors
             << " tx_frames_sent=" << cs.tx_frames_sent << " tx_errors=" << cs.tx_errors
             << " reconnect_count=" << cs.reconnect_count << "\n";
+  std::cout << "vision: frames=" << last_vision_frame_seq
+            << " target_valid=" << (last_vision_target_valid ? 1 : 0) << "\n";
+  const real_telemetry::RerunBridgeStats rs = rerun_bridge.stats();
+  std::cout << "rerun: frames_sent=" << rs.frames_sent
+            << " images_sent=" << rs.images_sent
+            << " dropped=" << rs.dropped_packets
+            << " udp_packets=" << rs.udp_packets_sent
+            << " send_errors=" << rs.send_errors << "\n";
   return 0;
 }

@@ -9,10 +9,17 @@
 #include <string>
 #include <vector>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
 #include "common/calib_config.hpp"
 #include "common/types.hpp"
 #include "telemetry/blackbox_format.hpp"
 #include "telemetry/blackbox_logger.hpp"
+#include "telemetry/rerun_bridge.hpp"
 
 namespace {
 
@@ -226,6 +233,121 @@ bool test_disabled_silent_mode(const CalibConfig& base) {
   return true;
 }
 
+bool test_rerun_bridge_udp_loopback(const CalibConfig&) {
+  const int recv_fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+  CHECK(recv_fd >= 0);
+  sockaddr_in bind_addr{};
+  bind_addr.sin_family = AF_INET;
+  bind_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  bind_addr.sin_port = 0;
+  CHECK(::bind(recv_fd, reinterpret_cast<sockaddr*>(&bind_addr), sizeof(bind_addr)) == 0);
+  socklen_t addr_len = sizeof(bind_addr);
+  CHECK(::getsockname(recv_fd, reinterpret_cast<sockaddr*>(&bind_addr), &addr_len) == 0);
+  const uint16_t port = ntohs(bind_addr.sin_port);
+  CHECK(port != 0);
+  timeval tv{};
+  tv.tv_sec = 2;
+  tv.tv_usec = 0;
+  CHECK(::setsockopt(recv_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
+
+  real_telemetry::RerunBridge bridge;
+  CHECK(bridge.start("127.0.0.1", port));
+  CHECK(bridge.is_running());
+
+  real_aim::BlackBoxFrame frame{};
+  frame.now_ns = 123456789LL;
+  frame.vision.frame_seq = 7;
+  frame.vision.exposure_ts_ns = 123000000LL;
+  frame.vision.plates[0].valid = 1.0f;
+  frame.vision.plates[0].pnp_pos_norm[0] = 0.25f;
+  frame.vision.has_valid_target = true;
+  frame.robot_state.valid = true;
+  frame.robot_state.yaw_imu_rad = 0.25f;
+  frame.robot_state.pitch_imu_rad = -0.1f;
+  frame.policy_output.action_mean = {{0.1f, -0.2f, 0.3f}};
+  frame.policy_output.est_pred[0] = 0.25f;
+  frame.policy_output.infer_ms = 1.5f;
+  frame.gimbal_command.control_active = true;
+  frame.gimbal_command.yaw_cmd_rad = 0.2f;
+  frame.gimbal_command.fire = true;
+
+  std::vector<uint8_t> jpeg(3000);
+  for (std::size_t i = 0; i < jpeg.size(); ++i) {
+    jpeg[i] = static_cast<uint8_t>((i * 7 + 3) & 0xFF);
+  }
+  const int64_t img_ts = 987654321LL;
+  bridge.push_frame(frame);
+  bridge.push_image_jpeg(real_telemetry::kRerunChanDetectedImage, img_ts, jpeg);
+
+  bool got_frame = false;
+  real_aim::BlackBoxFrame got{};
+  std::array<std::vector<uint8_t>, 3> img_chunks{};
+  int img_chunks_received = 0;
+  uint32_t img_seq = 0;
+  uint32_t frame_seq_id = 0;
+  int packets = 0;
+  while (packets < 4) {
+    std::array<uint8_t, 2048> buf{};
+    const ssize_t n = ::recvfrom(recv_fd, buf.data(), buf.size(), 0, nullptr, nullptr);
+    if (n < 0) break;
+    CHECK(n >= static_cast<ssize_t>(sizeof(real_telemetry::RerunPacketHeader)));
+    real_telemetry::RerunPacketHeader hdr{};
+    std::memcpy(&hdr, buf.data(), sizeof(hdr));
+    CHECK(std::memcmp(hdr.magic, "RLRR", 4) == 0);
+    CHECK(hdr.payload_len <= real_telemetry::kRerunMaxChunkPayload);
+    CHECK(static_cast<std::size_t>(n) == sizeof(hdr) + hdr.payload_len);
+    CHECK(hdr.total_chunks >= 1 && hdr.chunk_idx < hdr.total_chunks);
+    ++packets;
+    if (hdr.msg_type == real_telemetry::kRerunMsgBlackBoxFrame) {
+      CHECK(hdr.channel == 0);
+      CHECK(hdr.total_chunks == 1 && hdr.chunk_idx == 0);
+      CHECK(hdr.payload_len == sizeof(real_aim::BlackBoxFrame));
+      CHECK(hdr.ts_ns == frame.now_ns);
+      std::memcpy(&got, buf.data() + sizeof(hdr), sizeof(got));
+      frame_seq_id = hdr.seq_id;
+      got_frame = true;
+    } else if (hdr.msg_type == real_telemetry::kRerunMsgJpegImage) {
+      CHECK(hdr.channel == real_telemetry::kRerunChanDetectedImage);
+      CHECK(hdr.ts_ns == img_ts);
+      CHECK(hdr.total_chunks == 3);
+      if (img_chunks_received == 0) {
+        img_seq = hdr.seq_id;
+      } else {
+        CHECK(hdr.seq_id == img_seq);
+      }
+      CHECK(hdr.chunk_idx < img_chunks.size());
+      img_chunks[hdr.chunk_idx].assign(buf.begin() + sizeof(hdr),
+                                       buf.begin() + sizeof(hdr) + hdr.payload_len);
+      ++img_chunks_received;
+    } else {
+      CHECK(false);
+    }
+  }
+  bridge.stop();
+  ::close(recv_fd);
+  CHECK(!bridge.is_running());
+  CHECK(got_frame);
+  CHECK(packets == 4);
+  CHECK(img_chunks_received == 3);
+  CHECK(frame_seq_id != img_seq);
+  CHECK(std::memcmp(&got, &frame, sizeof(frame)) == 0);
+  std::vector<uint8_t> reassembled;
+  reassembled.reserve(3000);
+  for (const auto& chunk : img_chunks) {
+    reassembled.insert(reassembled.end(), chunk.begin(), chunk.end());
+  }
+  CHECK(reassembled.size() == 3000);
+  CHECK(reassembled == jpeg);
+
+  const real_telemetry::RerunBridgeStats stats = bridge.stats();
+  CHECK(stats.frames_sent == 1);
+  CHECK(stats.images_sent == 1);
+  CHECK(stats.udp_packets_sent == 4);
+  CHECK(stats.dropped_packets == 0);
+  CHECK(stats.send_errors == 0);
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -246,6 +368,7 @@ int main(int argc, char** argv) {
       {"async_write_readback", test_async_write_and_readback},
       {"ring_overflow_stats", test_ring_overflow_and_stats},
       {"disabled_silent", test_disabled_silent_mode},
+      {"rerun_bridge_loopback", test_rerun_bridge_udp_loopback},
   };
   int passed = 0;
   int total = 0;

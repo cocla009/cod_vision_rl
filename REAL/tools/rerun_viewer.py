@@ -1,0 +1,672 @@
+#!/usr/bin/env python3
+"""Real-time UDP receiver / offline .bbx viewer for the REAL Rerun debugging system.
+
+The binary black-box decoder uses only the Python standard library so that
+`--verify-bbx` works even when neither `rerun-sdk` nor `numpy` is installed.
+`rerun` (and optionally `numpy`) is imported lazily only for viewer modes.
+"""
+
+import argparse
+import collections
+import math
+import os
+import socket
+import struct
+import sys
+import time
+
+# ---------------------------------------------------------------------------
+# Exact x86_64 GCC / C++17 BlackBoxFrame binary layout (verified with
+# sizeof/offsetof):
+#   BlackBoxFileHeader = 64 B
+#   PlateObs18         = 72 B  (18 x float)
+#   VisionPacket       = 272 B (8 + 8 + 3*72 + 4 + 12 + 1 + 7 pad + 8 + 1 + 7 pad)
+#   RobotState         = 80 B
+#   PolicyOutput       = 84 B
+#   GimbalCommand      = 16 B
+#   BlackBoxFrame      = 464 B (8 + 272 + 80 + 84 + 16 + 4 tail pad)
+# ---------------------------------------------------------------------------
+HEADER_STRUCT = struct.Struct("<8sIIq40s")
+PLATE_STRUCT = struct.Struct("<18f")
+VISION_HEAD_STRUCT = struct.Struct("<Qq")
+VISION_TAIL_STRUCT = struct.Struct("<f3fB7xQB7x")
+ROBOT_STRUCT = struct.Struct("<qB3x16fBB2x")
+POLICY_STRUCT = struct.Struct("<18ffB3xi")
+GIMBAL_STRUCT = struct.Struct("<B3xffB3x")
+RERUN_HEADER_STRUCT = struct.Struct("<4sBBHHHIq")
+
+FRAME_SIZE = 464
+HEADER_SIZE = 64
+assert HEADER_STRUCT.size == HEADER_SIZE
+assert PLATE_STRUCT.size == 72
+assert VISION_HEAD_STRUCT.size + 3 * PLATE_STRUCT.size + VISION_TAIL_STRUCT.size == 272
+assert ROBOT_STRUCT.size == 80
+assert POLICY_STRUCT.size == 84
+assert GIMBAL_STRUCT.size == 16
+assert 8 + 272 + 80 + 84 + 16 + 4 == FRAME_SIZE
+assert RERUN_HEADER_STRUCT.size == 24
+
+VISION_OFFSET = 8
+PLATES_OFFSET = VISION_OFFSET + VISION_HEAD_STRUCT.size
+VISION_TAIL_OFFSET = PLATES_OFFSET + 3 * PLATE_STRUCT.size
+ROBOT_OFFSET = VISION_OFFSET + 272
+POLICY_OFFSET = ROBOT_OFFSET + 80
+GIMBAL_OFFSET = POLICY_OFFSET + 84
+
+
+def decode_header(data):
+    if len(data) < HEADER_SIZE:
+        raise ValueError("truncated BlackBoxFileHeader")
+    magic, version, record_size, start_steady_ns, reserved = HEADER_STRUCT.unpack_from(data, 0)
+    return {
+        "magic": magic,
+        "version": version,
+        "record_size": record_size,
+        "start_steady_ns": start_steady_ns,
+        "reserved": reserved,
+    }
+
+
+def decode_frame(data):
+    if len(data) < FRAME_SIZE:
+        raise ValueError("truncated BlackBoxFrame")
+    now_ns = struct.unpack_from("<q", data, 0)[0]
+    frame_seq, exposure_ts_ns = VISION_HEAD_STRUCT.unpack_from(data, VISION_OFFSET)
+    plates = []
+    for slot in range(3):
+        vals = PLATE_STRUCT.unpack_from(data, PLATES_OFFSET + slot * PLATE_STRUCT.size)
+        plates.append({
+            "corners_norm": list(vals[0:8]),
+            "pnp_pos_norm": list(vals[8:11]),
+            "pnp_rot6d": list(vals[11:17]),
+            "valid": vals[17],
+        })
+    vt = VISION_TAIL_STRUCT.unpack_from(data, VISION_TAIL_OFFSET)
+    vision = {
+        "frame_seq": frame_seq,
+        "exposure_ts_ns": exposure_ts_ns,
+        "plates": plates,
+        "armor_size": vt[0],
+        "cls_onehot": list(vt[1:4]),
+        "locked_id": vt[4],
+        "target_epoch": vt[5],
+        "has_valid_target": bool(vt[6]),
+    }
+
+    rv = ROBOT_STRUCT.unpack_from(data, ROBOT_OFFSET)
+    rf = rv[2:18]
+    robot_state = {
+        "rx_ts_ns": rv[0],
+        "valid": bool(rv[1]),
+        "yaw_imu_rad": rf[0],
+        "pitch_imu_rad": rf[1],
+        "chassis_pitch_tilt_rad": rf[2],
+        "g_body": list(rf[3:6]),
+        "gyro_body_rads": list(rf[6:9]),
+        "accel_sf_body_ms2": list(rf[9:12]),
+        "yaw_enc_rad": rf[12],
+        "pitch_enc_rad": rf[13],
+        "v_prev_ms": rf[14],
+        "heat_remaining": rf[15],
+        "enemy_color": rv[18],
+        "aim_enabled": bool(rv[19]),
+    }
+
+    pv = POLICY_STRUCT.unpack_from(data, POLICY_OFFSET)
+    policy_output = {
+        "action_mean": list(pv[0:3]),
+        "est_pred": list(pv[3:18]),
+        "infer_ms": pv[18],
+        "fire_ready": bool(pv[19]),
+        "cooldown_steps": pv[20],
+    }
+
+    gv = GIMBAL_STRUCT.unpack_from(data, GIMBAL_OFFSET)
+    gimbal_command = {
+        "control_active": bool(gv[0]),
+        "yaw_cmd_rad": gv[1],
+        "pitch_cmd_rad": gv[2],
+        "fire": bool(gv[3]),
+    }
+    return {
+        "now_ns": now_ns,
+        "vision": vision,
+        "robot_state": robot_state,
+        "policy_output": policy_output,
+        "gimbal_command": gimbal_command,
+    }
+
+
+def clamp(value, lo, hi):
+    return max(lo, min(hi, value))
+
+
+def decode_enemy_model(est_pred):
+    return {
+        "p_c": [est_pred[0] * 8.0, est_pred[1] * 8.0, est_pred[2] * 8.0],
+        "v_rel": [est_pred[3] * 4.0, est_pred[4] * 4.0, est_pred[5] * 4.0],
+        "omega": est_pred[6] * 12.0,
+        "r_A": clamp(est_pred[10] * 0.4, 0.12, 0.45),
+        "r_B": clamp(est_pred[11] * 0.4, 0.12, 0.45),
+        "dz": clamp(est_pred[12] * 0.15, -0.15, 0.15),
+    }
+
+
+def mat_mul(a, b):
+    return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+
+def mat_vec(m, v):
+    return [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+
+
+def rot_z(angle):
+    c, s = math.cos(angle), math.sin(angle)
+    return [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+
+
+def rot_y(angle):
+    c, s = math.cos(angle), math.sin(angle)
+    return [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
+
+
+def world_from_pitch(yaw_rad, pitch_rad):
+    return mat_mul(rot_z(yaw_rad), rot_y(-pitch_rad))
+
+
+def cross(a, b):
+    return [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+
+
+def normalize(v):
+    n = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if n < 1e-12:
+        return [0.0, 0.0, 0.0]
+    return [v[0] / n, v[1] / n, v[2] / n]
+
+
+def vec_add(a, b):
+    return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+
+
+def vec_scale(a, s):
+    return [a[0] * s, a[1] * s, a[2] * s]
+
+
+def wrap_pi(angle):
+    two_pi = 2.0 * math.pi
+    wrapped = (angle + math.pi) % two_pi
+    if wrapped < 0.0:
+        wrapped += two_pi
+    return wrapped - math.pi
+
+
+def reconstruct_enemy_geometry(frame, prev_theta0=None, dt_s=0.0):
+    rs = frame["robot_state"]
+    vis = frame["vision"]
+    enemy = decode_enemy_model(frame["policy_output"]["est_pred"])
+    R = world_from_pitch(rs["yaw_imu_rad"], rs["pitch_imu_rad"])
+    p_c_world = mat_vec(R, enemy["p_c"])
+    v_rel_world = mat_vec(R, enemy["v_rel"])
+
+    plate0 = vis["plates"][0]
+    have_visual = plate0["valid"] > 0.5
+    if have_visual:
+        n_body = plate0["pnp_rot6d"][0:3]
+        n_world = mat_vec(R, n_body)
+        theta0 = math.atan2(n_world[1], n_world[0])
+    elif prev_theta0 is not None:
+        theta0 = prev_theta0 + enemy["omega"] * dt_s
+    else:
+        theta0 = 0.0
+
+    large = vis["armor_size"] > 0.5
+    armor_width = 0.230 if large else 0.135
+    armor_height = 0.127 if large else 0.125
+    tilt = math.radians(15.0)
+    plate_geoms = []
+    for k in range(4):
+        theta = theta0 + k * (math.pi * 0.5)
+        radius = enemy["r_A"] if (k % 2 == 0) else enemy["r_B"]
+        dz_k = 0.0 if (k % 2 == 0) else enemy["dz"]
+        center = [
+            p_c_world[0] + radius * math.cos(theta),
+            p_c_world[1] + radius * math.sin(theta),
+            p_c_world[2] + dz_k,
+        ]
+        normal = [
+            math.cos(theta) * math.cos(tilt),
+            math.sin(theta) * math.cos(tilt),
+            math.sin(tilt),
+        ]
+        tangent = [-math.sin(theta), math.cos(theta), 0.0]
+        vertical = normalize(cross(normal, tangent))
+        corners = []
+        for sw, sh in [(-1, 1), (1, 1), (1, -1), (-1, -1)]:
+            corner = vec_add(
+                center,
+                vec_add(vec_scale(tangent, sw * 0.5 * armor_width),
+                        vec_scale(vertical, sh * 0.5 * armor_height)),
+            )
+            corners.append(corner)
+        corners.append(corners[0])
+        plate_geoms.append({
+            "theta": theta,
+            "center": center,
+            "normal": normal,
+            "tangent": tangent,
+            "vertical": vertical,
+            "corners": corners,
+        })
+    return {
+        "R_world_from_pitch": R,
+        "p_c_body": enemy["p_c"],
+        "v_rel_body": enemy["v_rel"],
+        "omega": enemy["omega"],
+        "r_A": enemy["r_A"],
+        "r_B": enemy["r_B"],
+        "dz": enemy["dz"],
+        "p_c_world": p_c_world,
+        "v_rel_world": v_rel_world,
+        "theta0": theta0,
+        "have_visual": have_visual,
+        "armor_width": armor_width,
+        "armor_height": armor_height,
+        "plates": plate_geoms,
+    }
+
+
+def read_bbx(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) < HEADER_SIZE:
+        raise ValueError("empty or truncated file (missing BlackBoxFileHeader)")
+    header = decode_header(data[:HEADER_SIZE])
+    if header["magic"] != b"RLAIMBB1":
+        raise ValueError("bad magic (expected RLAIMBB1)")
+    if header["version"] != 1:
+        raise ValueError("unsupported header version: %d" % header["version"])
+    if header["record_size"] != FRAME_SIZE:
+        raise ValueError(
+            "unexpected record_size=%d (expected %d)" % (header["record_size"], FRAME_SIZE)
+        )
+    body = data[HEADER_SIZE:]
+    if len(body) % FRAME_SIZE != 0:
+        raise ValueError("file length is not header + N * 464 bytes")
+    frames = []
+    for off in range(0, len(body), FRAME_SIZE):
+        frames.append(decode_frame(body[off:off + FRAME_SIZE]))
+    return header, frames
+
+
+def format_vec(v):
+    return "[%.6f, %.6f, %.6f]" % (v[0], v[1], v[2])
+
+
+def print_frame_summary(label, frame, geom):
+    rs = frame["robot_state"]
+    gc = frame["gimbal_command"]
+    print("%s:" % label)
+    print("  frame_seq=%d now_ns=%d exposure_ts_ns=%d" % (
+        frame["vision"]["frame_seq"], frame["now_ns"], frame["vision"]["exposure_ts_ns"]))
+    print("  yaw_imu=%.6f pitch_imu=%.6f yaw_cmd=%.6f pitch_cmd=%.6f" % (
+        rs["yaw_imu_rad"], rs["pitch_imu_rad"],
+        gc["yaw_cmd_rad"], gc["pitch_cmd_rad"]))
+    print("  p_c=%s v_rel=%s omega=%.6f r_A=%.6f r_B=%.6f dz=%.6f" % (
+        format_vec(geom["p_c_body"]), format_vec(geom["v_rel_body"]),
+        geom["omega"], geom["r_A"], geom["r_B"], geom["dz"]))
+    for k, plate in enumerate(geom["plates"]):
+        print("  armor_plate_%d=%s" % (k, format_vec(plate["center"])))
+
+
+def run_verify_bbx(path):
+    try:
+        header, frames = read_bbx(path)
+    except Exception as exc:
+        sys.stderr.write("[ERROR] %s\n" % exc)
+        return 1
+    if not frames:
+        sys.stderr.write("[ERROR] bbx file contains no frames\n")
+        return 1
+    first_geom = None
+    last_geom = None
+    theta0 = None
+    prev_now = None
+    for idx, frame in enumerate(frames):
+        dt = 0.0 if prev_now is None else (frame["now_ns"] - prev_now) * 1e-9
+        geom = reconstruct_enemy_geometry(frame, theta0, dt)
+        theta0 = geom["theta0"]
+        if idx == 0:
+            first_geom = geom
+        last_geom = geom
+        prev_now = frame["now_ns"]
+    print("=== bbx decode summary ===")
+    print("magic=%s version=%d record_size=%d frames=%d" % (
+        "RLAIMBB1", header["version"], header["record_size"], len(frames)))
+    print_frame_summary("first_frame", frames[0], first_geom)
+    print_frame_summary("last_frame", frames[-1], last_geom)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Optional Rerun viewer support (lazy import)
+# ---------------------------------------------------------------------------
+def _lazy_viewer_imports():
+    try:
+        import rerun as rr  # type: ignore
+    except Exception as exc:
+        raise RuntimeError(
+            "rerun-sdk is required for viewer modes (pip install rerun-sdk numpy): %s" % exc
+        )
+    try:
+        import numpy as np  # type: ignore
+    except Exception:
+        np = None
+    return rr, np
+
+
+class RerunLogger:
+    def __init__(self, rr, np, save_path=None, headless=False):
+        self.rr = rr
+        self.np = np
+        self.trail = collections.deque(maxlen=100)
+        self.last_frame_now_ns = None
+        self.theta0 = None
+        try:
+            rr.init("real_aim_rerun_viewer", spawn=not headless)
+        except TypeError:
+            rr.init("real_aim_rerun_viewer")
+        if save_path:
+            try:
+                rr.save(save_path)
+            except Exception:
+                try:
+                    rr.save(save_path, application_id="real_aim_rerun_viewer")
+                except Exception:
+                    pass
+
+    def arr(self, value):
+        if self.np is not None:
+            return self.np.asarray(value, dtype=float)
+        return value
+
+    def set_time(self, seconds):
+        rr = self.rr
+        if hasattr(rr, "set_time_seconds"):
+            try:
+                rr.set_time_seconds("time", float(seconds))
+                return
+            except Exception:
+                pass
+        if hasattr(rr, "set_time"):
+            try:
+                rr.set_time("time", timestamp=float(seconds))
+                return
+            except Exception:
+                pass
+
+    def log_scalar(self, path, value):
+        rr = self.rr
+        if hasattr(rr, "Scalars"):
+            try:
+                rr.log(path, rr.Scalars(float(value)))
+                return
+            except Exception:
+                try:
+                    rr.log(path, rr.Scalars([float(value)]))
+                    return
+                except Exception:
+                    pass
+        if hasattr(rr, "Scalar"):
+            rr.log(path, rr.Scalar(float(value)))
+
+    def log_image(self, path, jpeg_bytes, t_sec):
+        self.set_time(t_sec)
+        self.rr.log(path, self.rr.EncodedImage(contents=bytes(jpeg_bytes),
+                                               media_type="image/jpeg"))
+
+    def log_frame(self, frame, t_sec=None):
+        rr = self.rr
+        rs = frame["robot_state"]
+        po = frame["policy_output"]
+        gc = frame["gimbal_command"]
+        now_ns = frame["now_ns"]
+        if t_sec is None:
+            t_sec = (now_ns - self.last_frame_now_ns) * 1e-9 if self.last_frame_now_ns else 0.0
+        dt_s = 0.0 if self.last_frame_now_ns is None else (now_ns - self.last_frame_now_ns) * 1e-9
+        geom = reconstruct_enemy_geometry(frame, self.theta0, dt_s)
+        self.theta0 = geom["theta0"]
+        self.last_frame_now_ns = now_ns
+        self.set_time(t_sec)
+
+        yaw_imu_deg = math.degrees(rs["yaw_imu_rad"])
+        yaw_cmd_deg = math.degrees(gc["yaw_cmd_rad"])
+        yaw_err_deg = math.degrees(wrap_pi(gc["yaw_cmd_rad"] - rs["yaw_imu_rad"]))
+        pitch_imu_deg = math.degrees(rs["pitch_imu_rad"])
+        pitch_cmd_deg = math.degrees(gc["pitch_cmd_rad"])
+        pitch_err_deg = math.degrees(gc["pitch_cmd_rad"] - rs["pitch_imu_rad"])
+        self.log_scalar("curves/yaw/imu_deg", yaw_imu_deg)
+        self.log_scalar("curves/yaw/cmd_deg", yaw_cmd_deg)
+        self.log_scalar("curves/yaw/err_deg", yaw_err_deg)
+        self.log_scalar("curves/pitch/imu_deg", pitch_imu_deg)
+        self.log_scalar("curves/pitch/cmd_deg", pitch_cmd_deg)
+        self.log_scalar("curves/pitch/err_deg", pitch_err_deg)
+
+        self.log_scalar("curves/policy/act_yaw", po["action_mean"][0])
+        self.log_scalar("curves/policy/act_pitch", po["action_mean"][1])
+        self.log_scalar("curves/policy/fire_logit", po["action_mean"][2])
+        self.log_scalar("curves/policy/fire_ready", 1.0 if po["fire_ready"] else 0.0)
+        self.log_scalar("curves/policy/cmd_fire", 1.0 if gc["fire"] else 0.0)
+
+        age_ms = ((now_ns - frame["vision"]["exposure_ts_ns"]) * 1e-6
+                  if frame["vision"]["exposure_ts_ns"] > 0 else 0.0)
+        loop_dt_ms = dt_s * 1e3
+        self.log_scalar("curves/timing/vision_age_ms", age_ms)
+        self.log_scalar("curves/timing/infer_ms", po["infer_ms"])
+        self.log_scalar("curves/timing/loop_dt_ms", loop_dt_ms)
+
+        self.log_scalar("curves/enemy/omega_rads", geom["omega"])
+        self.log_scalar("curves/enemy/vx_ms", geom["v_rel_body"][0])
+        self.log_scalar("curves/enemy/vy_ms", geom["v_rel_body"][1])
+        self.log_scalar("curves/enemy/vz_ms", geom["v_rel_body"][2])
+        self.log_scalar("curves/enemy/r_A_m", geom["r_A"])
+        self.log_scalar("curves/enemy/r_B_m", geom["r_B"])
+        self.log_scalar("curves/enemy/dz_m", geom["dz"])
+
+        R = geom["R_world_from_pitch"]
+        axis_x = mat_vec(R, [1.0, 0.0, 0.0])
+        axis_y = mat_vec(R, [0.0, 1.0, 0.0])
+        axis_z = mat_vec(R, [0.0, 0.0, 1.0])
+        rr.log("world/ego/axes", rr.Arrows3D(
+            origins=self.arr([[0, 0, 0]] * 3),
+            vectors=self.arr([[axis_x[0] * 0.5, axis_x[1] * 0.5, axis_x[2] * 0.5],
+                              [axis_y[0] * 0.5, axis_y[1] * 0.5, axis_y[2] * 0.5],
+                              [axis_z[0] * 0.5, axis_z[1] * 0.5, axis_z[2] * 0.5]]),
+            colors=[[255, 0, 0], [0, 255, 0], [0, 0, 255]]))
+        barrel_dir = mat_vec(R, [1.0, 0.0, 0.0])
+        rr.log("world/ego/barrel_ray", rr.Arrows3D(
+            origins=self.arr([[0, 0, 0]]),
+            vectors=self.arr([[barrel_dir[0] * 3.0, barrel_dir[1] * 3.0, barrel_dir[2] * 3.0]]),
+            colors=[[0, 80, 255]]))
+        R_cmd = world_from_pitch(gc["yaw_cmd_rad"], gc["pitch_cmd_rad"])
+        cmd_dir = mat_vec(R_cmd, [1.0, 0.0, 0.0])
+        rr.log("world/ego/cmd_ray", rr.Arrows3D(
+            origins=self.arr([[0, 0, 0]]),
+            vectors=self.arr([[cmd_dir[0] * 3.0, cmd_dir[1] * 3.0, cmd_dir[2] * 3.0]]),
+            colors=[[0, 230, 0]]))
+        fire_vec = ([cmd_dir[0] * 3.0, cmd_dir[1] * 3.0, cmd_dir[2] * 3.0]
+                    if gc["fire"] else [0.0, 0.0, 0.0])
+        rr.log("world/ego/fire_ray", rr.Arrows3D(
+            origins=self.arr([[0, 0, 0]]),
+            vectors=self.arr([fire_vec]),
+            colors=[[255, 0, 0]]))
+
+        vis_strips = []
+        vis_norm_origins = []
+        vis_norm_vectors = []
+        large = frame["vision"]["armor_size"] > 0.5
+        armor_w = 0.230 if large else 0.135
+        armor_h = 0.127 if large else 0.125
+        for plate in frame["vision"]["plates"]:
+            if plate["valid"] <= 0.5:
+                continue
+            pb = [plate["pnp_pos_norm"][0] * 8.0,
+                  plate["pnp_pos_norm"][1] * 8.0,
+                  plate["pnp_pos_norm"][2] * 8.0]
+            nb = normalize(plate["pnp_rot6d"][0:3])
+            tb = normalize(plate["pnp_rot6d"][3:6])
+            vb = normalize(cross(nb, tb))
+            corners_body = []
+            for sw, sh in [(-1, 1), (1, 1), (1, -1), (-1, -1)]:
+                corners_body.append(vec_add(
+                    pb, vec_add(vec_scale(tb, sw * 0.5 * armor_w),
+                                vec_scale(vb, sh * 0.5 * armor_h))))
+            corners_world = [mat_vec(R, c) for c in corners_body]
+            corners_world.append(corners_world[0])
+            vis_strips.append(self.arr(corners_world))
+            pb_w = mat_vec(R, pb)
+            nb_w = mat_vec(R, nb)
+            vis_norm_origins.append(pb_w)
+            vis_norm_vectors.append(vec_scale(nb_w, 0.25))
+        if vis_strips:
+            rr.log("world/vision_plates/boxes", rr.LineStrips3D(strips=vis_strips,
+                                                               colors=[[0, 220, 255]] * len(vis_strips)))
+            rr.log("world/vision_plates/normals", rr.Arrows3D(
+                origins=self.arr(vis_norm_origins),
+                vectors=self.arr(vis_norm_vectors),
+                colors=[[0, 220, 255]] * len(vis_norm_origins)))
+
+        p_c_w = geom["p_c_world"]
+        self.trail.append(p_c_w)
+        rr.log("world/enemy_model/center",
+               rr.Points3D(positions=self.arr([p_c_w]), radii=0.06, colors=[[255, 60, 60]]))
+        if len(self.trail) >= 2:
+            rr.log("world/enemy_model/trail",
+                   rr.LineStrips3D(strips=[self.arr(list(self.trail))],
+                                   colors=[[255, 140, 0]]))
+        rr.log("world/enemy_model/velocity", rr.Arrows3D(
+            origins=self.arr([p_c_w]), vectors=self.arr([geom["v_rel_world"]]),
+            colors=[[255, 220, 0]]))
+        rr.log("world/enemy_model/chassis", rr.Boxes3D(
+            centers=self.arr([p_c_w]), half_sizes=self.arr([[0.20, 0.20, 0.10]]),
+            colors=[[120, 120, 120]]))
+        plate_strips = [self.arr(p["corners"]) for p in geom["plates"]]
+        rr.log("world/enemy_model/plates_4", rr.LineStrips3D(
+            strips=plate_strips,
+            colors=[[255, 0, 255], [180, 0, 255], [255, 0, 180], [120, 0, 255]]))
+
+
+def parse_listen_addr(text):
+    if ":" not in text:
+        raise ValueError("--listen expects host:port")
+    host, port_text = text.rsplit(":", 1)
+    port = int(port_text)
+    if port < 0 or port > 65535:
+        raise ValueError("invalid port")
+    return host if host else "0.0.0.0", port
+
+
+def run_listen(args):
+    rr, np = _lazy_viewer_imports()
+    logger = RerunLogger(rr, np, args.save, args.headless)
+    host, port = parse_listen_addr(args.listen)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((host, port))
+    print("[INFO] listening on %s:%d" % (host, port), flush=True)
+    pending = {}
+    first_ts_ns = None
+    try:
+        while True:
+            data, _addr = sock.recvfrom(65535)
+            if len(data) < RERUN_HEADER_STRUCT.size:
+                continue
+            magic, msg_type, channel, chunk_idx, total_chunks, payload_len, seq_id, ts_ns = (
+                RERUN_HEADER_STRUCT.unpack_from(data, 0))
+            if magic != b"RLRR" or payload_len > 1200 or chunk_idx >= total_chunks:
+                continue
+            if len(data) < 24 + payload_len:
+                continue
+            key = (msg_type, channel, seq_id)
+            entry = pending.setdefault(key, {"total": total_chunks, "parts": {}})
+            entry["parts"][chunk_idx] = data[24:24 + payload_len]
+            if len(entry["parts"]) != total_chunks:
+                continue
+            if any(i not in entry["parts"] for i in range(total_chunks)):
+                continue
+            payload = b"".join(entry["parts"][i] for i in range(total_chunks))
+            del pending[key]
+            if first_ts_ns is None:
+                if msg_type == 1 and len(payload) == FRAME_SIZE:
+                    first_ts_ns = struct.unpack_from("<q", payload, 0)[0]
+                else:
+                    first_ts_ns = ts_ns
+            if msg_type == 1 and len(payload) == FRAME_SIZE:
+                frame = decode_frame(payload)
+                t_sec = (frame["now_ns"] - first_ts_ns) * 1e-9
+                logger.log_frame(frame, t_sec)
+            elif msg_type == 2:
+                if channel == 0:
+                    logger.log_image("camera/raw", payload,
+                                     (ts_ns - first_ts_ns) * 1e-9)
+                elif channel == 1:
+                    logger.log_image("camera/detected", payload,
+                                     (ts_ns - first_ts_ns) * 1e-9)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sock.close()
+    return 0
+
+
+def run_bbx_viewer(args):
+    rr, np = _lazy_viewer_imports()
+    try:
+        _header, frames = read_bbx(args.bbx)
+    except Exception as exc:
+        sys.stderr.write("[ERROR] %s\n" % exc)
+        return 1
+    logger = RerunLogger(rr, np, args.save, args.headless)
+    if not frames:
+        print("[WARN] bbx contains no frames")
+        return 0
+    first_now = frames[0]["now_ns"]
+    for frame in frames:
+        t_sec = (frame["now_ns"] - first_now) * 1e-9
+        logger.log_frame(frame, t_sec)
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="REAL Rerun UDP/BBX viewer")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--listen", help="UDP listen address host:port")
+    group.add_argument("--bbx", help="offline .bbx file path")
+    group.add_argument("--verify-bbx", dest="verify_bbx",
+                       help="decode .bbx and verify layout/3D geometry without rerun")
+    parser.add_argument("--save", help="optional save output .rrd path")
+    parser.add_argument("--headless", action="store_true",
+                        help="do not spawn Rerun viewer window")
+    args = parser.parse_args(argv)
+
+    if args.verify_bbx:
+        return run_verify_bbx(args.verify_bbx)
+    try:
+        if args.listen:
+            return run_listen(args)
+        return run_bbx_viewer(args)
+    except Exception as exc:
+        sys.stderr.write("[ERROR] %s\n" % exc)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

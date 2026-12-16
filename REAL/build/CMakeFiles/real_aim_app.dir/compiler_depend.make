@@ -218,6 +218,9 @@ CMakeFiles/real_aim_app.dir/src/app/main.cpp.o: /home/cocla009/workspace/RL_aim/
   /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/dnn/layer.hpp \
   /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/dnn/utils/inference_engine.hpp \
   /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/dnn/version.hpp \
+  /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/imgcodecs.hpp \
+  /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/imgproc.hpp \
+  /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/imgproc/segmentation.hpp \
   /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/opencv_modules.hpp \
   /home/cocla009/workspace/RL_aim/REAL/src/common/calib_config.hpp \
   /home/cocla009/workspace/RL_aim/REAL/src/common/types.hpp \
@@ -229,6 +232,7 @@ CMakeFiles/real_aim_app.dir/src/app/main.cpp.o: /home/cocla009/workspace/RL_aim/
   /home/cocla009/workspace/RL_aim/REAL/src/policy/policy_backend.hpp \
   /home/cocla009/workspace/RL_aim/REAL/src/policy/policy_runner.hpp \
   /home/cocla009/workspace/RL_aim/REAL/src/telemetry/blackbox_logger.hpp \
+  /home/cocla009/workspace/RL_aim/REAL/src/telemetry/rerun_bridge.hpp \
   /home/cocla009/workspace/RL_aim/REAL/src/vision/armor_solver.hpp \
   /home/cocla009/workspace/RL_aim/REAL/src/vision/camera_driver.hpp \
   /home/cocla009/workspace/RL_aim/REAL/src/vision/classifier.hpp \
@@ -621,13 +625,9 @@ CMakeFiles/real_aim_app.dir/src/app/main.cpp.o: /home/cocla009/workspace/RL_aim/
 
 /usr/include/x86_64-linux-gnu/bits/wchar.h:
 
-/usr/include/c++/11/bits/basic_string.h:
+/usr/include/x86_64-linux-gnu/bits/unistd_ext.h:
 
-/home/cocla009/tools/env/include/eigen3/Eigen/src/Eigenvalues/RealSchur.h:
-
-/usr/include/c++/11/bits/shared_ptr_base.h:
-
-/usr/include/c++/11/bits/codecvt.h:
+/usr/include/x86_64-linux-gnu/bits/unistd.h:
 
 /usr/include/c++/11/cmath:
 
@@ -649,6 +649,8 @@ CMakeFiles/real_aim_app.dir/src/app/main.cpp.o: /home/cocla009/workspace/RL_aim/
 
 /usr/include/x86_64-linux-gnu/bits/types/struct_sched_param.h:
 
+/home/cocla009/workspace/RL_aim/REAL/src/telemetry/rerun_bridge.hpp:
+
 /usr/include/x86_64-linux-gnu/bits/waitstatus.h:
 
 /home/cocla009/tools/env/include/eigen3/Eigen/src/Core/DiagonalMatrix.h:
@@ -660,6 +662,12 @@ CMakeFiles/real_aim_app.dir/src/app/main.cpp.o: /home/cocla009/workspace/RL_aim/
 /home/cocla009/workspace/RL_aim/REAL/src/comms/protocol.hpp:
 
 /usr/include/c++/11/ext/new_allocator.h:
+
+/home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/imgproc.hpp:
+
+/usr/include/c++/11/bits/quoted_string.h:
+
+/usr/include/x86_64-linux-gnu/bits/signum-generic.h:
 
 /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/dnn/utils/inference_engine.hpp:
 
@@ -697,11 +705,19 @@ CMakeFiles/real_aim_app.dir/src/app/main.cpp.o: /home/cocla009/workspace/RL_aim/
 
 /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/core/cvstd.inl.hpp:
 
+/usr/include/x86_64-linux-gnu/bits/uio_lim.h:
+
+/home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/core/cvdef.h:
+
 /usr/include/c++/11/cwchar:
 
 /usr/include/x86_64-linux-gnu/bits/select2.h:
 
 /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/core/async.hpp:
+
+/home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/imgcodecs.hpp:
+
+/usr/include/c++/11/bits/shared_ptr_atomic.h:
 
 /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/core.hpp:
 
@@ -785,6 +801,12 @@ CMakeFiles/real_aim_app.dir/src/app/main.cpp.o: /home/cocla009/workspace/RL_aim/
 
 /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/core/matx.hpp:
 
+/home/cocla009/tools/env/include/eigen3/Eigen/src/Eigenvalues/RealSchur.h:
+
+/usr/include/c++/11/bits/basic_string.h:
+
+/usr/include/c++/11/bits/shared_ptr_base.h:
+
 /usr/include/c++/11/bits/stl_multimap.h:
 
 /home/cocla009/tools/env/include/eigen3/Eigen/src/Geometry/Translation.h:
@@ -814,10 +836,6 @@ CMakeFiles/real_aim_app.dir/src/app/main.cpp.o: /home/cocla009/workspace/RL_aim/
 /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/core/cvstd.hpp:
 
 /usr/include/c++/11/string:
-
-/home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/core/cvdef.h:
-
-/usr/include/x86_64-linux-gnu/bits/uio_lim.h:
 
 /usr/include/c++/11/bits/invoke.h:
 
@@ -895,8 +913,6 @@ CMakeFiles/real_aim_app.dir/src/app/main.cpp.o: /home/cocla009/workspace/RL_aim/
 
 /usr/include/c++/11/bits/hashtable.h:
 
-/usr/include/c++/11/bits/basic_string.tcc:
-
 /home/cocla009/tools/env/include/eigen3/Eigen/src/Core/DenseBase.h:
 
 /home/cocla009/tools/env/include/eigen3/Eigen/Householder:
@@ -926,10 +942,6 @@ CMakeFiles/real_aim_app.dir/src/app/main.cpp.o: /home/cocla009/workspace/RL_aim/
 /usr/include/c++/11/bits/atomic_base.h:
 
 /home/cocla009/tools/env/include/eigen3/Eigen/src/Core/util/ForwardDeclarations.h:
-
-/usr/include/c++/11/bits/enable_special_members.h:
-
-/home/cocla009/tools/env/include/eigen3/Eigen/src/Core/MatrixBase.h:
 
 /usr/include/strings.h:
 
@@ -1055,14 +1067,6 @@ CMakeFiles/real_aim_app.dir/src/app/main.cpp.o: /home/cocla009/workspace/RL_aim/
 
 /home/cocla009/tools/env/include/eigen3/Eigen/src/Core/Array.h:
 
-/usr/include/x86_64-linux-gnu/c++/11/bits/messages_members.h:
-
-/home/cocla009/tools/env/include/eigen3/Eigen/src/Geometry/OrthoMethods.h:
-
-/usr/include/c++/11/bits/basic_ios.h:
-
-/usr/include/c++/11/bits/uniform_int_dist.h:
-
 /home/cocla009/tools/env/include/eigen3/Eigen/src/Eigenvalues/SelfAdjointEigenSolver.h:
 
 /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/dnn/dnn.hpp:
@@ -1090,10 +1094,6 @@ CMakeFiles/real_aim_app.dir/src/app/main.cpp.o: /home/cocla009/workspace/RL_aim/
 /home/cocla009/tools/env/include/eigen3/Eigen/src/Householder/HouseholderSequence.h:
 
 /usr/include/c++/11/tr1/riemann_zeta.tcc:
-
-/usr/include/c++/11/bits/basic_ios.tcc:
-
-/home/cocla009/workspace/RL_aim/REAL/src/app/main.cpp:
 
 /usr/include/c++/11/utility:
 
@@ -1257,6 +1257,26 @@ CMakeFiles/real_aim_app.dir/src/app/main.cpp.o: /home/cocla009/workspace/RL_aim/
 
 /usr/include/c++/11/type_traits:
 
+/usr/include/x86_64-linux-gnu/c++/11/bits/messages_members.h:
+
+/home/cocla009/tools/env/include/eigen3/Eigen/src/Geometry/OrthoMethods.h:
+
+/usr/include/c++/11/bits/basic_ios.h:
+
+/usr/include/c++/11/bits/uniform_int_dist.h:
+
+/home/cocla009/workspace/RL_aim/REAL/src/app/main.cpp:
+
+/usr/include/c++/11/bits/basic_ios.tcc:
+
+/usr/include/c++/11/bits/codecvt.h:
+
+/home/cocla009/tools/env/include/eigen3/Eigen/src/Core/MatrixBase.h:
+
+/usr/include/c++/11/bits/enable_special_members.h:
+
+/usr/include/c++/11/bits/basic_string.tcc:
+
 /usr/include/c++/11/bits/concept_check.h:
 
 /usr/lib/gcc/x86_64-linux-gnu/11/include/stdarg.h:
@@ -1343,10 +1363,6 @@ CMakeFiles/real_aim_app.dir/src/app/main.cpp.o: /home/cocla009/workspace/RL_aim/
 
 /usr/include/x86_64-linux-gnu/bits/typesizes.h:
 
-/usr/include/c++/11/bits/quoted_string.h:
-
-/usr/include/x86_64-linux-gnu/bits/signum-generic.h:
-
 /usr/include/c++/11/bits/refwrap.h:
 
 /usr/include/c++/11/bits/shared_ptr.h:
@@ -1354,8 +1370,6 @@ CMakeFiles/real_aim_app.dir/src/app/main.cpp.o: /home/cocla009/workspace/RL_aim/
 /usr/lib/gcc/x86_64-linux-gnu/11/include/stddef.h:
 
 /usr/include/c++/11/bits/stl_construct.h:
-
-/usr/include/c++/11/bits/shared_ptr_atomic.h:
 
 /usr/include/c++/11/bits/specfun.h:
 
@@ -1464,6 +1478,8 @@ CMakeFiles/real_aim_app.dir/src/app/main.cpp.o: /home/cocla009/workspace/RL_aim/
 /home/cocla009/tools/env/include/eigen3/Eigen/src/Core/MapBase.h:
 
 /usr/include/c++/11/deque:
+
+/home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/imgproc/segmentation.hpp:
 
 /usr/include/c++/11/exception:
 
@@ -1732,7 +1748,3 @@ CMakeFiles/real_aim_app.dir/src/app/main.cpp.o: /home/cocla009/workspace/RL_aim/
 /usr/include/signal.h:
 
 /usr/include/x86_64-linux-gnu/bits/types/wint_t.h:
-
-/usr/include/x86_64-linux-gnu/bits/unistd.h:
-
-/usr/include/x86_64-linux-gnu/bits/unistd_ext.h:

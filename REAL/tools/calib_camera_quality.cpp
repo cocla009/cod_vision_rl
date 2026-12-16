@@ -92,13 +92,14 @@ std::string ascii_safe(const std::string& s) {
 
 FrameQualityResult evaluate_chessboard_frame(
     const cv::Mat& bgr, int inner_cols, int inner_rows,
-    const std::vector<SavedBoardSample>& history) {
-  return evaluate_chessboard_frame(bgr, cv::Size(inner_cols, inner_rows), history);
+    const std::vector<SavedBoardSample>& history, bool fast_live_mode) {
+  return evaluate_chessboard_frame(bgr, cv::Size(inner_cols, inner_rows), history,
+                                   fast_live_mode);
 }
 
 FrameQualityResult evaluate_chessboard_frame(
     const cv::Mat& bgr, const cv::Size& board_size,
-    const std::vector<SavedBoardSample>& history) {
+    const std::vector<SavedBoardSample>& history, bool fast_live_mode) {
   FrameQualityResult result{};
   result.board_cols = board_size.width;
   result.board_rows = board_size.height;
@@ -133,13 +134,39 @@ FrameQualityResult evaluate_chessboard_frame(
   const int flags_fast = cv::CALIB_CB_ADAPTIVE_THRESH | cv::CALIB_CB_NORMALIZE_IMAGE |
                          cv::CALIB_CB_FAST_CHECK;
   const int flags_fallback = cv::CALIB_CB_ADAPTIVE_THRESH | cv::CALIB_CB_NORMALIZE_IMAGE;
-  bool found = cv::findChessboardCorners(gray, board_size, corners, flags_fast);
-  if (!found) {
-    found = cv::findChessboardCorners(gray, board_size, corners, flags_fallback);
-  }
-  if (!found ||
-      static_cast<int>(corners.size()) != board_size.width * board_size.height) {
-    return fail_no_board();
+  bool found = false;
+  if (fast_live_mode) {
+    cv::Mat detect_gray;
+    double scale = 1.0;
+    if (gray.cols > 640) {
+      scale = 640.0 / static_cast<double>(gray.cols);
+      cv::resize(gray, detect_gray, cv::Size(), scale, scale, cv::INTER_AREA);
+    } else {
+      detect_gray = gray;
+    }
+    // Live mode: only one FAST_CHECK detection pass, never fall back to the
+    // slow full-resolution search that can stall the GUI loop.
+    found = cv::findChessboardCorners(detect_gray, board_size, corners, flags_fast);
+    if (!found ||
+        static_cast<int>(corners.size()) != board_size.width * board_size.height) {
+      return fail_no_board();
+    }
+    if (scale < 1.0) {
+      const float inv_scale = static_cast<float>(1.0 / scale);
+      for (auto& p : corners) {
+        p.x *= inv_scale;
+        p.y *= inv_scale;
+      }
+    }
+  } else {
+    found = cv::findChessboardCorners(gray, board_size, corners, flags_fast);
+    if (!found) {
+      found = cv::findChessboardCorners(gray, board_size, corners, flags_fallback);
+    }
+    if (!found ||
+        static_cast<int>(corners.size()) != board_size.width * board_size.height) {
+      return fail_no_board();
+    }
   }
   cv::cornerSubPix(
       gray, corners, cv::Size(11, 11), cv::Size(-1, -1),

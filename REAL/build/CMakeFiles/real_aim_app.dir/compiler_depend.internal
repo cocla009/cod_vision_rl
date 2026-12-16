@@ -219,6 +219,9 @@ CMakeFiles/real_aim_app.dir/src/app/main.cpp.o
  /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/dnn/layer.hpp
  /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/dnn/utils/inference_engine.hpp
  /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/dnn/version.hpp
+ /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/imgcodecs.hpp
+ /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/imgproc.hpp
+ /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/imgproc/segmentation.hpp
  /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/opencv_modules.hpp
  /home/cocla009/workspace/RL_aim/REAL/src/common/calib_config.hpp
  /home/cocla009/workspace/RL_aim/REAL/src/common/types.hpp
@@ -230,6 +233,7 @@ CMakeFiles/real_aim_app.dir/src/app/main.cpp.o
  /home/cocla009/workspace/RL_aim/REAL/src/policy/policy_backend.hpp
  /home/cocla009/workspace/RL_aim/REAL/src/policy/policy_runner.hpp
  /home/cocla009/workspace/RL_aim/REAL/src/telemetry/blackbox_logger.hpp
+ /home/cocla009/workspace/RL_aim/REAL/src/telemetry/rerun_bridge.hpp
  /home/cocla009/workspace/RL_aim/REAL/src/vision/armor_solver.hpp
  /home/cocla009/workspace/RL_aim/REAL/src/vision/camera_driver.hpp
  /home/cocla009/workspace/RL_aim/REAL/src/vision/classifier.hpp

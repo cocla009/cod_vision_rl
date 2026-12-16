@@ -345,6 +345,59 @@ bool test_camera_quality_grading() {
   CHECK(!q_black.can_save);
   CHECK(q_black.reason == "NO_BOARD");
 
+  // fast_live_mode regression: 1440x1080 clear chessboard must still be found
+  // and saveable while using the scaled FAST_CHECK single-pass path.
+  {
+    const cv::Mat tex_1440 = make_checker_texture(9, 6, 100);
+    const cv::Size full_size(1440, 1080);
+    const std::array<cv::Point2f, 4> live_quad = {
+        cv::Point2f(220.0f, 180.0f), cv::Point2f(1180.0f, 140.0f),
+        cv::Point2f(1260.0f, 930.0f), cv::Point2f(160.0f, 900.0f)};
+    const cv::Mat live_good = warp_board_to_quad(tex_1440, full_size, live_quad);
+    const auto live_t0 = std::chrono::steady_clock::now();
+    const FrameQualityResult q_live =
+        evaluate_chessboard_frame(live_good, board, {}, /*fast_live_mode=*/true);
+    const auto live_t1 = std::chrono::steady_clock::now();
+    const double live_ms =
+        std::chrono::duration<double, std::milli>(live_t1 - live_t0).count();
+    std::cout << "[INFO] quality fast_live 1440x1080 board: found=" << q_live.found
+              << " grade=" << static_cast<int>(q_live.grade)
+              << " can_save=" << q_live.can_save << " sharp=" << q_live.sharpness
+              << " area=" << q_live.area_ratio << " reason=" << q_live.reason
+              << " elapsed_ms=" << live_ms << "\n";
+    CHECK(q_live.found);
+    CHECK(q_live.can_save);
+    CHECK(live_ms < 150.0);
+  }
+
+  // fast_live_mode regression: high-texture noisy 1440x1080 frame with grid
+  // interference must reject quickly without the slow fallback search.
+  {
+    cv::Mat noisy(1080, 1440, CV_8UC3);
+    cv::RNG rng(0x5A17C0DEu);
+    rng.fill(noisy, cv::RNG::UNIFORM, 0, 256);
+    for (int x = 10; x < noisy.cols; x += 23) {
+      cv::line(noisy, cv::Point(x, 0), cv::Point(x, noisy.rows - 1),
+               cv::Scalar((x * 7) % 256, (x * 13) % 256, (x * 29) % 256), 1,
+               cv::LINE_AA);
+    }
+    for (int y = 12; y < noisy.rows; y += 19) {
+      cv::line(noisy, cv::Point(0, y), cv::Point(noisy.cols - 1, y),
+               cv::Scalar((y * 11) % 256, (y * 17) % 256, (y * 31) % 256), 1,
+               cv::LINE_AA);
+    }
+    const auto noisy_t0 = std::chrono::steady_clock::now();
+    const FrameQualityResult q_noisy =
+        evaluate_chessboard_frame(noisy, board, {}, /*fast_live_mode=*/true);
+    const auto noisy_t1 = std::chrono::steady_clock::now();
+    const double noisy_ms =
+        std::chrono::duration<double, std::milli>(noisy_t1 - noisy_t0).count();
+    std::cout << "[INFO] quality fast_live 1440x1080 noisy: found=" << q_noisy.found
+              << " reason=" << q_noisy.reason << " elapsed_ms=" << noisy_ms << "\n";
+    CHECK(!q_noisy.found);
+    CHECK(noisy_ms < 150.0);
+  }
+
   // HUD draw must not crash and must preserve image size/type.
   cv::Mat canvas = good.clone();
   const cv::Size before = canvas.size();
@@ -1045,6 +1098,145 @@ bool test_calib_handeye(const std::string& tool_dir, const std::string& config_p
   return true;
 }
 
+bool test_rerun_viewer(const std::string& /*tool_dir*/, const std::string& config_path) {
+  std::filesystem::path script_path;
+  const std::filesystem::path cfg_path(config_path);
+  const std::array<std::filesystem::path, 4> candidates = {
+      cfg_path.parent_path().parent_path() / "tools" / "rerun_viewer.py",
+      cfg_path.parent_path() / "tools" / "rerun_viewer.py",
+      std::filesystem::path("REAL") / "tools" / "rerun_viewer.py",
+      std::filesystem::path("tools") / "rerun_viewer.py",
+  };
+  for (const auto& candidate : candidates) {
+    std::error_code ec;
+    if (std::filesystem::exists(candidate, ec)) {
+      script_path = candidate;
+      break;
+    }
+  }
+  if (script_path.empty()) {
+    std::cerr << "rerun_viewer.py not found\n";
+    return false;
+  }
+
+  TempDir tmp;
+  CalibConfig cfg = real_aim::load_calib_config(config_path);
+  cfg.runtime.blackbox_log.enabled = true;
+  cfg.runtime.blackbox_log.output_dir = tmp.path.string();
+  cfg.runtime.blackbox_log.flush_interval_steps = 1;
+  real_telemetry::BlackBoxLogger logger(cfg, 16);
+  CHECK(logger.start("rerun_test"));
+
+  const std::array<double, 3> p_c_true = {2.0, 0.4, -0.1};
+  const std::array<double, 3> v_rel_true = {0.5, -1.0, 0.0};
+  const double omega_true = 6.0;
+  const double r_a_true = 0.26;
+  const double r_b_true = 0.22;
+  const double dz_true = 0.04;
+  const double yaw_imu_true = 0.123456;
+  const double pitch_imu_true = -0.067890;
+  const double yaw_cmd_true = 0.234567;
+  const double pitch_cmd_true = -0.123456;
+
+  for (int i = 0; i < 2; ++i) {
+    BlackBoxFrame f{};
+    f.now_ns = 1'000'000'000LL + static_cast<int64_t>(i) * 10'000'000LL;
+    f.vision.frame_seq = static_cast<uint64_t>(i + 1);
+    f.vision.exposure_ts_ns = f.now_ns - 10'000'000LL;
+    f.vision.plates[0].valid = 1.0f;
+    f.vision.plates[0].pnp_pos_norm = {2.0f / 8.0f, 0.4f / 8.0f, -0.1f / 8.0f};
+    f.vision.plates[0].pnp_rot6d = {-1.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f};
+    f.vision.armor_size = 0.0f;
+    f.vision.cls_onehot = {{1.0f, 0.0f, 0.0f}};
+    f.vision.locked_id = real_aim::ArmorName::THREE;
+    f.vision.target_epoch = 1;
+    f.vision.has_valid_target = true;
+    f.robot_state.rx_ts_ns = f.now_ns - 1'000'000LL;
+    f.robot_state.valid = true;
+    f.robot_state.yaw_imu_rad = static_cast<float>(yaw_imu_true);
+    f.robot_state.pitch_imu_rad = static_cast<float>(pitch_imu_true);
+    f.robot_state.g_body = {{0.0f, 0.0f, -1.0f}};
+    f.robot_state.accel_sf_body_ms2 = {{0.0f, 0.0f, 9.81f}};
+    f.policy_output.action_mean = {{0.1f, -0.2f, 0.3f}};
+    f.policy_output.est_pred.fill(0.0f);
+    for (int k = 0; k < 3; ++k) {
+      f.policy_output.est_pred[static_cast<std::size_t>(k)] =
+          static_cast<float>(p_c_true[static_cast<std::size_t>(k)] / 8.0);
+      f.policy_output.est_pred[static_cast<std::size_t>(3 + k)] =
+          static_cast<float>(v_rel_true[static_cast<std::size_t>(k)] / 4.0);
+    }
+    f.policy_output.est_pred[6] = static_cast<float>(omega_true / 12.0);
+    f.policy_output.est_pred[10] = static_cast<float>(r_a_true / 0.4);
+    f.policy_output.est_pred[11] = static_cast<float>(r_b_true / 0.4);
+    f.policy_output.est_pred[12] = static_cast<float>(dz_true / 0.15);
+    f.policy_output.infer_ms = 1.25f;
+    f.policy_output.fire_ready = true;
+    f.policy_output.cooldown_steps = 0;
+    f.gimbal_command.control_active = true;
+    f.gimbal_command.yaw_cmd_rad = static_cast<float>(yaw_cmd_true);
+    f.gimbal_command.pitch_cmd_rad = static_cast<float>(pitch_cmd_true);
+    f.gimbal_command.fire = true;
+    CHECK(logger.record(f));
+  }
+  logger.stop();
+  const std::string bbx_path = logger.active_file_path();
+  CHECK(!bbx_path.empty());
+
+  std::string out;
+  const int rc = run_tool(std::filesystem::path("python3"),
+                          {script_path.string(), "--verify-bbx", bbx_path}, &out);
+  if (rc != 0) std::cerr << "rerun_viewer verify output:\n" << out << "\n";
+  CHECK(rc == 0);
+  CHECK(out.find("first_frame:") != std::string::npos);
+  CHECK(out.find("last_frame:") != std::string::npos);
+  for (int k = 0; k < 4; ++k) {
+    CHECK(out.find("armor_plate_" + std::to_string(k) + "=") != std::string::npos);
+  }
+  double yaw_imu = 0.0;
+  double pitch_imu = 0.0;
+  double yaw_cmd = 0.0;
+  double pitch_cmd = 0.0;
+  CHECK(extract_double(out, "yaw_imu=", yaw_imu));
+  CHECK(extract_double(out, "pitch_imu=", pitch_imu));
+  CHECK(extract_double(out, "yaw_cmd=", yaw_cmd));
+  CHECK(extract_double(out, "pitch_cmd=", pitch_cmd));
+  CHECK(near(yaw_imu, yaw_imu_true, 1e-3));
+  CHECK(near(pitch_imu, pitch_imu_true, 1e-3));
+  CHECK(near(yaw_cmd, yaw_cmd_true, 1e-3));
+  CHECK(near(pitch_cmd, pitch_cmd_true, 1e-3));
+  std::array<double, 3> p_c{};
+  std::array<double, 3> v_rel{};
+  CHECK(extract_list3(out, "p_c=", p_c));
+  CHECK(extract_list3(out, "v_rel=", v_rel));
+  for (int k = 0; k < 3; ++k) {
+    CHECK(near(p_c[static_cast<std::size_t>(k)], p_c_true[static_cast<std::size_t>(k)], 1e-3));
+    CHECK(near(v_rel[static_cast<std::size_t>(k)],
+               v_rel_true[static_cast<std::size_t>(k)], 1e-3));
+  }
+  double omega = 0.0;
+  double r_a = 0.0;
+  double r_b = 0.0;
+  double dz = 0.0;
+  CHECK(extract_double(out, "omega=", omega));
+  CHECK(extract_double(out, "r_A=", r_a));
+  CHECK(extract_double(out, "r_B=", r_b));
+  CHECK(extract_double(out, "dz=", dz));
+  CHECK(near(omega, omega_true, 1e-3));
+  CHECK(near(r_a, r_a_true, 1e-3));
+  CHECK(near(r_b, r_b_true, 1e-3));
+  CHECK(near(dz, dz_true, 1e-3));
+  for (int k = 0; k < 4; ++k) {
+    std::array<double, 3> plate{};
+    CHECK(extract_list3(out, "armor_plate_" + std::to_string(k) + "=", plate));
+    for (double v : plate) CHECK(std::isfinite(v));
+  }
+  std::cout << "[PASS] tools/rerun_viewer.py verify-bbx p_c=["
+            << p_c[0] << "," << p_c[1] << "," << p_c[2] << "] omega=" << omega
+            << " r_A=" << r_a << " r_B=" << r_b << " dz=" << dz
+            << " plates=4\n";
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1068,6 +1260,7 @@ int main(int argc, char** argv) {
       {"calib_latency", test_calib_latency},
       {"comms_test_tool", test_comms_test_tool},
       {"calib_handeye", test_calib_handeye},
+      {"rerun_viewer", test_rerun_viewer},
   };
   int passed = 0;
   int total = 0;

@@ -369,6 +369,29 @@ ctest --test-dir REAL/build --output-on-failure -V
   --export-csv /tmp/field_run_01.csv
 ```
 
+#### 5) Rerun 实时可视化与 3D 敌方建模调试（原图/识别图 + 实时曲线 + 3D 车体）
+
+详细设计见 [RERUN_VISUALIZATION_DESIGN.md](docs/RERUN_VISUALIZATION_DESIGN.md)。支持**局域网跨机实时查看**（笔记本看小电脑，不影响 100 Hz 实时性）与 **`.bbx` 黑匣子离线全时间轴回放**：
+
+```bash
+# 1) 在看图端（笔记本/桌面端）安装依赖
+pip install rerun-sdk numpy
+
+# 2) 看图端启动实时监听（自动弹出 Rerun 窗口）
+python3 REAL/tools/rerun_viewer.py --listen 0.0.0.0:9876
+
+# 3) 小电脑启动主程序并开启 Rerun 异步推流（将 IP 替换为看图端局域网 IP；本机观看用 127.0.0.1）
+./REAL/build/real_aim_app \
+  --config REAL/configs/robot_calib.yaml \
+  --session-tag field_run_01 \
+  --rerun-addr 192.168.50.100:9876 \
+  --rerun-img-hz 15
+
+# 4) 离线回放任意 .bbx 黑匣子（完整曲线 + 3D 敌方车体建模 + 我方指向射线）
+python3 REAL/tools/rerun_viewer.py \
+  --bbx REAL/logs/blackbox/blackbox_field_run_01_<ts>.bbx
+```
+
 导出 CSV 后可直接用 Python / Excel 绘制云台跟踪曲线、视觉龄期分布与开火时序。
 
 ---

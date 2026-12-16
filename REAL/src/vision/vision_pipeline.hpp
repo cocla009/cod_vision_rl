@@ -30,6 +30,13 @@ struct VisionFrameDebug {
   bool used_traditional_backend = false;
 };
 
+struct VisionDebugSnapshot {
+  uint64_t frame_seq = 0;
+  int64_t exposure_ts_ns = 0;
+  cv::Mat raw_bgr;
+  VisionFrameDebug debug;
+};
+
 class VisionPipeline {
  public:
   explicit VisionPipeline(const std::string& calib_yaml_path);
@@ -51,6 +58,11 @@ class VisionPipeline {
   // Non-blocking latest packet read (never waits for camera/detector).
   real_aim::VisionPacket get_latest_packet() const;
 
+  // Optional debug snapshot capture for Rerun/debug visualization. Disabled
+  // by default so normal control operation pays zero clone/allocation cost.
+  void set_debug_capture_enabled(bool enabled);
+  bool get_latest_debug_snapshot(VisionDebugSnapshot& out) const;
+
   // Synchronous single-frame entry (offline tests / video replay / viewer).
   real_aim::VisionPacket process_frame(const cv::Mat& bgr, int64_t exposure_ts_ns,
                              const Eigen::Vector3f& g_body = Eigen::Vector3f(0.0f, 0.0f, -1.0f));
@@ -68,6 +80,7 @@ class VisionPipeline {
   VisionFrameDebug run_pipeline(std::vector<Armor> detections, int64_t exposure_ts_ns,
                                 const Eigen::Vector3f& g_body, bool used_traditional_backend);
   void capture_loop();
+  void store_debug_snapshot(const cv::Mat& bgr, const VisionFrameDebug& debug);
 
   real_aim::VisionConfig config_;
   ArmorSolver solver_;
@@ -78,6 +91,11 @@ class VisionPipeline {
 
   mutable std::mutex packet_mutex_;
   real_aim::VisionPacket latest_packet_{};
+
+  std::atomic<bool> debug_capture_enabled_{false};
+  mutable std::mutex debug_mutex_;
+  VisionDebugSnapshot latest_debug_snapshot_{};
+  bool has_debug_snapshot_ = false;
 
   std::mutex process_mutex_;
   std::mutex g_mutex_;

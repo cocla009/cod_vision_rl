@@ -190,6 +190,7 @@ endif()
 # ------------------------------------------------------------------------------
 add_library(real_telemetry STATIC
   src/telemetry/blackbox_logger.cpp
+  src/telemetry/rerun_bridge.cpp
 )
 target_include_directories(real_telemetry PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(real_telemetry PUBLIC real_common PRIVATE Threads::Threads)

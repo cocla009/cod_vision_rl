@@ -44,11 +44,13 @@ struct FrameQualityResult {
 
 FrameQualityResult evaluate_chessboard_frame(
     const cv::Mat& bgr, const cv::Size& board_size,
-    const std::vector<SavedBoardSample>& history = {});
+    const std::vector<SavedBoardSample>& history = {},
+    bool fast_live_mode = false);
 
 FrameQualityResult evaluate_chessboard_frame(
     const cv::Mat& bgr, int inner_cols, int inner_rows,
-    const std::vector<SavedBoardSample>& history = {});
+    const std::vector<SavedBoardSample>& history = {},
+    bool fast_live_mode = false);
 
 // Draws corner overlay, ASCII status/metrics top bar, 3x3 coverage grid,
 // Saved k/target and key hints. Keeps canvas dimensions unchanged.
