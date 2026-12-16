@@ -20,7 +20,7 @@ namespace real_telemetry {
 namespace {
 
 constexpr std::size_t kFrameQueueCapacity = 256;
-constexpr std::size_t kImageQueueCapacity = 4;
+constexpr std::size_t kImageQueueCapacity = 2;
 
 struct ImageMessage {
   uint8_t channel = kRerunChanRawImage;
@@ -96,6 +96,9 @@ struct RerunBridge::Impl {
         break;
       }
       udp_packets_sent.fetch_add(1, std::memory_order_relaxed);
+      if (total_chunks > 1) {
+        std::this_thread::sleep_for(std::chrono::microseconds(150));
+      }
     }
     return all_ok;
   }

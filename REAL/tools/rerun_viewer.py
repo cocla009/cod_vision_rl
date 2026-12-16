@@ -186,11 +186,48 @@ def cross(a, b):
     ]
 
 
+def vec_norm(v):
+    return math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+
+
 def normalize(v):
-    n = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    n = vec_norm(v)
     if n < 1e-12:
         return [0.0, 0.0, 0.0]
     return [v[0] / n, v[1] / n, v[2] / n]
+
+
+def rotmat_to_quat(m):
+    """Convert a 3x3 rotation matrix (rows) to [x, y, z, w] quaternion."""
+    tr = m[0][0] + m[1][1] + m[2][2]
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        w = 0.25 * s
+        x = (m[2][1] - m[1][2]) / s
+        y = (m[0][2] - m[2][0]) / s
+        z = (m[1][0] - m[0][1]) / s
+    elif m[0][0] > m[1][1] and m[0][0] > m[2][2]:
+        s = math.sqrt(1.0 + m[0][0] - m[1][1] - m[2][2]) * 2.0
+        w = (m[2][1] - m[1][2]) / s
+        x = 0.25 * s
+        y = (m[0][1] + m[1][0]) / s
+        z = (m[0][2] + m[2][0]) / s
+    elif m[1][1] > m[2][2]:
+        s = math.sqrt(1.0 + m[1][1] - m[0][0] - m[2][2]) * 2.0
+        w = (m[0][2] - m[2][0]) / s
+        x = (m[0][1] + m[1][0]) / s
+        y = 0.25 * s
+        z = (m[1][2] + m[2][1]) / s
+    else:
+        s = math.sqrt(1.0 + m[2][2] - m[0][0] - m[1][1]) * 2.0
+        w = (m[1][0] - m[0][1]) / s
+        x = (m[0][2] + m[2][0]) / s
+        y = (m[1][2] + m[2][1]) / s
+        z = 0.25 * s
+    n = math.sqrt(x * x + y * y + z * z + w * w)
+    if n < 1e-12:
+        return [0.0, 0.0, 0.0, 1.0]
+    return [x / n, y / n, z / n, w / n]
 
 
 def vec_add(a, b):
@@ -392,23 +429,68 @@ class RerunLogger:
                     rr.save(save_path, application_id="real_aim_rerun_viewer")
                 except Exception:
                     pass
+        self._log_static_scene()
+
+    def _log_static_scene(self):
+        rr = self.rr
+        try:
+            rr.log("world", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
+        except Exception as exc:
+            print("[WARN] static ViewCoordinates failed: %s" % exc, flush=True)
+        grid = []
+        xi = 0
+        while True:
+            x = -1.0 + 0.5 * xi
+            if x > 6.0 + 1e-9:
+                break
+            grid.append([[x, -3.0, 0.0], [x, 3.0, 0.0]])
+            xi += 1
+        yi = 0
+        while True:
+            y = -3.0 + 0.5 * yi
+            if y > 3.0 + 1e-9:
+                break
+            grid.append([[-1.0, y, 0.0], [6.0, y, 0.0]])
+            yi += 1
+        try:
+            rr.log("world/ground_grid", rr.LineStrips3D(
+                strips=[self.arr(strip) for strip in grid],
+                colors=[[150, 150, 150]] * len(grid)), static=True)
+        except Exception as exc:
+            print("[WARN] static ground_grid failed: %s" % exc, flush=True)
 
     def arr(self, value):
         if self.np is not None:
             return self.np.asarray(value, dtype=float)
         return value
 
+    def _clear_entity(self, path, recursive=False):
+        rr = self.rr
+        if hasattr(rr, "Clear"):
+            try:
+                rr.log(path, rr.Clear(recursive=recursive))
+                return
+            except Exception as exc:
+                print("[WARN] clear %s failed: %s" % (path, exc), flush=True)
+
     def set_time(self, seconds):
         rr = self.rr
+        sec = float(seconds)
+        if hasattr(rr, "set_time"):
+            try:
+                rr.set_time("time", duration=sec)
+                return
+            except Exception:
+                pass
         if hasattr(rr, "set_time_seconds"):
             try:
-                rr.set_time_seconds("time", float(seconds))
+                rr.set_time_seconds("time", sec)
                 return
             except Exception:
                 pass
         if hasattr(rr, "set_time"):
             try:
-                rr.set_time("time", timestamp=float(seconds))
+                rr.set_time("time", timestamp=sec)
                 return
             except Exception:
                 pass
@@ -429,9 +511,12 @@ class RerunLogger:
             rr.log(path, rr.Scalar(float(value)))
 
     def log_image(self, path, jpeg_bytes, t_sec):
-        self.set_time(t_sec)
-        self.rr.log(path, self.rr.EncodedImage(contents=bytes(jpeg_bytes),
-                                               media_type="image/jpeg"))
+        try:
+            self.set_time(t_sec)
+            self.rr.log(path, self.rr.EncodedImage(contents=bytes(jpeg_bytes),
+                                                   media_type="image/jpeg"))
+        except Exception as exc:
+            print("[WARN] log_image failed: %s" % exc, flush=True)
 
     def log_frame(self, frame, t_sec=None):
         rr = self.rr
@@ -502,12 +587,13 @@ class RerunLogger:
             origins=self.arr([[0, 0, 0]]),
             vectors=self.arr([[cmd_dir[0] * 3.0, cmd_dir[1] * 3.0, cmd_dir[2] * 3.0]]),
             colors=[[0, 230, 0]]))
-        fire_vec = ([cmd_dir[0] * 3.0, cmd_dir[1] * 3.0, cmd_dir[2] * 3.0]
-                    if gc["fire"] else [0.0, 0.0, 0.0])
-        rr.log("world/ego/fire_ray", rr.Arrows3D(
-            origins=self.arr([[0, 0, 0]]),
-            vectors=self.arr([fire_vec]),
-            colors=[[255, 0, 0]]))
+        if gc["fire"]:
+            rr.log("world/ego/fire_ray", rr.Arrows3D(
+                origins=self.arr([[0, 0, 0]]),
+                vectors=self.arr([[cmd_dir[0] * 3.0, cmd_dir[1] * 3.0, cmd_dir[2] * 3.0]]),
+                colors=[[255, 0, 0]]))
+        else:
+            self._clear_entity("world/ego/fire_ray", recursive=False)
 
         vis_strips = []
         vis_norm_origins = []
@@ -537,31 +623,82 @@ class RerunLogger:
             vis_norm_origins.append(pb_w)
             vis_norm_vectors.append(vec_scale(nb_w, 0.25))
         if vis_strips:
-            rr.log("world/vision_plates/boxes", rr.LineStrips3D(strips=vis_strips,
-                                                               colors=[[0, 220, 255]] * len(vis_strips)))
+            rr.log("world/vision_plates/boxes", rr.LineStrips3D(
+                strips=vis_strips, colors=[[0, 220, 255]] * len(vis_strips)))
             rr.log("world/vision_plates/normals", rr.Arrows3D(
                 origins=self.arr(vis_norm_origins),
                 vectors=self.arr(vis_norm_vectors),
                 colors=[[0, 220, 255]] * len(vis_norm_origins)))
+        else:
+            self._clear_entity("world/vision_plates/boxes", recursive=False)
+            self._clear_entity("world/vision_plates/normals", recursive=False)
 
         p_c_w = geom["p_c_world"]
+        has_enemy = bool(frame["vision"]["has_valid_target"]) or (vec_norm(p_c_w) > 0.25)
+        if not has_enemy:
+            self._clear_entity("world/enemy_model", recursive=True)
+            self.trail.clear()
+            return
+
         self.trail.append(p_c_w)
-        rr.log("world/enemy_model/center",
-               rr.Points3D(positions=self.arr([p_c_w]), radii=0.06, colors=[[255, 60, 60]]))
+        rr.log("world/enemy_model/center", rr.Points3D(
+            positions=self.arr([p_c_w]), radii=0.08, colors=[[255, 40, 40]],
+            labels=["omega=%.2f rad/s" % geom["omega"]]))
         if len(self.trail) >= 2:
-            rr.log("world/enemy_model/trail",
-                   rr.LineStrips3D(strips=[self.arr(list(self.trail))],
-                                   colors=[[255, 140, 0]]))
+            rr.log("world/enemy_model/trail", rr.LineStrips3D(
+                strips=[self.arr(list(self.trail))], colors=[[255, 140, 0]]))
         rr.log("world/enemy_model/velocity", rr.Arrows3D(
             origins=self.arr([p_c_w]), vectors=self.arr([geom["v_rel_world"]]),
             colors=[[255, 220, 0]]))
+
+        theta0 = geom["theta0"]
+        chassis_q = [0.0, 0.0, math.sin(0.5 * theta0), math.cos(0.5 * theta0)]
         rr.log("world/enemy_model/chassis", rr.Boxes3D(
-            centers=self.arr([p_c_w]), half_sizes=self.arr([[0.20, 0.20, 0.10]]),
-            colors=[[120, 120, 120]]))
-        plate_strips = [self.arr(p["corners"]) for p in geom["plates"]]
-        rr.log("world/enemy_model/plates_4", rr.LineStrips3D(
-            strips=plate_strips,
-            colors=[[255, 0, 255], [180, 0, 255], [255, 0, 180], [120, 0, 255]]))
+            centers=self.arr([p_c_w]),
+            half_sizes=self.arr([[
+                geom["r_A"] * 0.75 * 0.5,
+                geom["r_B"] * 0.75 * 0.5,
+                0.16 * 0.5,
+            ]]),
+            quaternions=self.arr([chassis_q]),
+            colors=[[90, 120, 150, 160]]))
+
+        plate_centers = []
+        plate_half_sizes = []
+        plate_quats = []
+        plate_colors = []
+        plate_normal_origins = []
+        plate_normal_vectors = []
+        plate_outline_strips = []
+        for k, plate in enumerate(geom["plates"]):
+            t = plate["tangent"]
+            v = plate["vertical"]
+            n = plate["normal"]
+            rot = [
+                [t[0], v[0], n[0]],
+                [t[1], v[1], n[1]],
+                [t[2], v[2], n[2]],
+            ]
+            plate_centers.append(plate["center"])
+            plate_half_sizes.append([armor_w * 0.5, armor_h * 0.5, 0.025 * 0.5])
+            plate_quats.append(rotmat_to_quat(rot))
+            plate_colors.append([255, 60, 255, 200] if (k % 2 == 0)
+                                else [120, 60, 255, 200])
+            plate_normal_origins.append(plate["center"])
+            plate_normal_vectors.append(vec_scale(n, 0.25))
+            plate_outline_strips.append(self.arr(plate["corners"]))
+        rr.log("world/enemy_model/plates_4", rr.Boxes3D(
+            centers=self.arr(plate_centers),
+            half_sizes=self.arr(plate_half_sizes),
+            quaternions=self.arr(plate_quats),
+            colors=plate_colors))
+        rr.log("world/enemy_model/plates_4_outline", rr.LineStrips3D(
+            strips=plate_outline_strips,
+            colors=[[255, 255, 255]] * len(plate_outline_strips)))
+        rr.log("world/enemy_model/plates_4_normals", rr.Arrows3D(
+            origins=self.arr(plate_normal_origins),
+            vectors=self.arr(plate_normal_vectors),
+            colors=plate_colors))
 
 
 def parse_listen_addr(text):
@@ -580,46 +717,104 @@ def run_listen(args):
     host, port = parse_listen_addr(args.listen)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+    except OSError:
+        pass
     sock.bind((host, port))
+    sock.settimeout(0.25)
     print("[INFO] listening on %s:%d" % (host, port), flush=True)
+
     pending = {}
     first_ts_ns = None
+    frames = 0
+    raw_img = 0
+    det_img = 0
+    incomplete_dropped = 0
+    last_stat = time.monotonic()
+
+    def cleanup_pending(now):
+        nonlocal incomplete_dropped
+        for key in list(pending.keys()):
+            if now - pending[key]["last_update"] > 1.0:
+                del pending[key]
+                incomplete_dropped += 1
+        while len(pending) > 16:
+            oldest = min(pending.keys(),
+                         key=lambda k: pending[k]["last_update"])
+            del pending[oldest]
+            incomplete_dropped += 1
+
+    def maybe_print_stat(now):
+        nonlocal last_stat
+        if now - last_stat >= 2.0:
+            print("[STAT] frames=%d raw_img=%d det_img=%d incomplete_img=%d"
+                  % (frames, raw_img, det_img, incomplete_dropped), flush=True)
+            last_stat = now
+
     try:
         while True:
-            data, _addr = sock.recvfrom(65535)
-            if len(data) < RERUN_HEADER_STRUCT.size:
-                continue
-            magic, msg_type, channel, chunk_idx, total_chunks, payload_len, seq_id, ts_ns = (
-                RERUN_HEADER_STRUCT.unpack_from(data, 0))
-            if magic != b"RLRR" or payload_len > 1200 or chunk_idx >= total_chunks:
-                continue
-            if len(data) < 24 + payload_len:
-                continue
-            key = (msg_type, channel, seq_id)
-            entry = pending.setdefault(key, {"total": total_chunks, "parts": {}})
-            entry["parts"][chunk_idx] = data[24:24 + payload_len]
-            if len(entry["parts"]) != total_chunks:
-                continue
-            if any(i not in entry["parts"] for i in range(total_chunks)):
-                continue
-            payload = b"".join(entry["parts"][i] for i in range(total_chunks))
-            del pending[key]
-            if first_ts_ns is None:
-                if msg_type == 1 and len(payload) == FRAME_SIZE:
-                    first_ts_ns = struct.unpack_from("<q", payload, 0)[0]
-                else:
-                    first_ts_ns = ts_ns
-            if msg_type == 1 and len(payload) == FRAME_SIZE:
-                frame = decode_frame(payload)
-                t_sec = (frame["now_ns"] - first_ts_ns) * 1e-9
-                logger.log_frame(frame, t_sec)
-            elif msg_type == 2:
-                if channel == 0:
-                    logger.log_image("camera/raw", payload,
-                                     (ts_ns - first_ts_ns) * 1e-9)
-                elif channel == 1:
-                    logger.log_image("camera/detected", payload,
-                                     (ts_ns - first_ts_ns) * 1e-9)
+            now = time.monotonic()
+            data = None
+            try:
+                data, _addr = sock.recvfrom(65535)
+            except socket.timeout:
+                data = None
+            if data is not None:
+                if len(data) >= RERUN_HEADER_STRUCT.size:
+                    (magic, msg_type, channel, chunk_idx, total_chunks,
+                     payload_len, seq_id, ts_ns) = RERUN_HEADER_STRUCT.unpack_from(data, 0)
+                    if (magic == b"RLRR" and payload_len <= 1200 and
+                            total_chunks >= 1 and chunk_idx < total_chunks and
+                            len(data) >= RERUN_HEADER_STRUCT.size + payload_len):
+                        key = (msg_type, channel, seq_id)
+                        entry = pending.get(key)
+                        if entry is None:
+                            if len(pending) >= 16:
+                                oldest = min(pending.keys(),
+                                             key=lambda k: pending[k]["last_update"])
+                                del pending[oldest]
+                                incomplete_dropped += 1
+                            entry = {"total": total_chunks, "parts": {},
+                                     "last_update": now}
+                            pending[key] = entry
+                        entry["last_update"] = now
+                        entry["parts"][chunk_idx] = data[
+                            RERUN_HEADER_STRUCT.size:
+                            RERUN_HEADER_STRUCT.size + payload_len]
+                        if (len(entry["parts"]) == entry["total"] and
+                                all(i in entry["parts"] for i in range(entry["total"]))):
+                            payload = b"".join(entry["parts"][i]
+                                               for i in range(entry["total"]))
+                            del pending[key]
+                            if first_ts_ns is None:
+                                if msg_type == 1 and len(payload) == FRAME_SIZE:
+                                    first_ts_ns = struct.unpack_from("<q", payload, 0)[0]
+                                else:
+                                    first_ts_ns = ts_ns
+                            if msg_type == 1 and len(payload) == FRAME_SIZE:
+                                try:
+                                    frame = decode_frame(payload)
+                                    t_sec = (frame["now_ns"] - first_ts_ns) * 1e-9
+                                    logger.log_frame(frame, t_sec)
+                                    frames += 1
+                                except Exception as exc:
+                                    print("[WARN] frame decode/log failed: %s" % exc,
+                                          flush=True)
+                            elif msg_type == 2:
+                                if channel == 0:
+                                    logger.log_image(
+                                        "camera/raw", payload,
+                                        (ts_ns - first_ts_ns) * 1e-9)
+                                    raw_img += 1
+                                elif channel == 1:
+                                    logger.log_image(
+                                        "camera/detected", payload,
+                                        (ts_ns - first_ts_ns) * 1e-9)
+                                    det_img += 1
+            now = time.monotonic()
+            cleanup_pending(now)
+            maybe_print_stat(now)
     except KeyboardInterrupt:
         pass
     finally:

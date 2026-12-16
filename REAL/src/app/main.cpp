@@ -466,7 +466,7 @@ int main(int argc, char** argv) {
           static_cast<int64_t>(1e9 / opts.rerun_img_hz);
       int64_t next_allowed_ns = 0;
       uint64_t last_sent_seq = 0;
-      const std::vector<int> jpeg_params = {cv::IMWRITE_JPEG_QUALITY, 75};
+      const std::vector<int> jpeg_params = {cv::IMWRITE_JPEG_QUALITY, 60};
       while (!rerun_img_stop.load(std::memory_order_relaxed)) {
         const int64_t now_ns = monotonic_now_ns();
         if (now_ns < next_allowed_ns) {
@@ -482,8 +482,8 @@ int main(int argc, char** argv) {
         last_sent_seq = snap.frame_seq;
         next_allowed_ns = now_ns + min_period_ns;
         cv::Mat raw_small;
-        if (snap.raw_bgr.cols > 720) {
-          const double scale = 720.0 / static_cast<double>(snap.raw_bgr.cols);
+        if (snap.raw_bgr.cols > 640) {
+          const double scale = 640.0 / static_cast<double>(snap.raw_bgr.cols);
           const cv::Size resized_size(
               std::max(1, static_cast<int>(std::lround(snap.raw_bgr.cols * scale))),
               std::max(1, static_cast<int>(std::lround(snap.raw_bgr.rows * scale))));
