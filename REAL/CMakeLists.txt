@@ -15,7 +15,7 @@ option(REAL_VISION_WERROR "Treat warnings as errors" OFF)
 set(ONNXRUNTIME_ROOT "" CACHE PATH "Optional ONNXRuntime C++ SDK root (contains include/ and lib/)")
 set(OPENVINO_ROOT "" CACHE PATH "Optional OpenVINO runtime root (contains runtime/cmake)")
 
-find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs calib3d videoio dnn)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs calib3d videoio dnn highgui)
 # When OpenCV comes from an isolated prefix (e.g. local tools/env/opencv_root),
 # also expose its sibling runtime directory so indirect deps like libgdal are
 # found without polluting system library paths.
@@ -273,10 +273,13 @@ endif()
 # Calibration & diagnostic CLI tools (TASK-005)
 # Minimal per-tool link sets:
 #   calib_preflight_check -> real_common
-#   calib_camera           -> real_common + OpenCV
+#   calib_camera           -> real_vision + OpenCV (+ calib_camera_quality)
 #   calib_imu_encoders     -> real_comms
 #   calib_handeye_verify   -> real_vision
 #   blackbox_inspect       -> real_telemetry
+#   calib_latency          -> real_telemetry
+#   comms_test_tool        -> real_comms
+#   calib_handeye          -> real_vision + real_comms + Eigen3 + OpenCV
 # ------------------------------------------------------------------------------
 add_executable(calib_preflight_check tools/calib_preflight_check.cpp)
 target_link_libraries(calib_preflight_check PRIVATE real_common)
@@ -285,8 +288,8 @@ if(REAL_VISION_WERROR)
   target_compile_options(calib_preflight_check PRIVATE -Werror)
 endif()
 
-add_executable(calib_camera tools/calib_camera.cpp)
-target_link_libraries(calib_camera PRIVATE real_common ${OpenCV_LIBS})
+add_executable(calib_camera tools/calib_camera.cpp tools/calib_camera_quality.cpp)
+target_link_libraries(calib_camera PRIVATE real_vision ${OpenCV_LIBS})
 target_compile_options(calib_camera PRIVATE -Wall -Wextra -Wpedantic)
 if(REAL_VISION_WERROR)
   target_compile_options(calib_camera PRIVATE -Werror)
@@ -320,7 +323,27 @@ if(REAL_VISION_WERROR)
   target_compile_options(calib_latency PRIVATE -Werror)
 endif()
 
-add_executable(real_tools_tests tests/test_tools_module.cpp)
+add_executable(comms_test_tool tools/comms_test_tool.cpp)
+target_link_libraries(comms_test_tool PRIVATE real_comms)
+target_compile_options(comms_test_tool PRIVATE -Wall -Wextra -Wpedantic)
+if(REAL_VISION_WERROR)
+  target_compile_options(comms_test_tool PRIVATE -Werror)
+endif()
+
+add_executable(calib_handeye tools/calib_handeye.cpp tools/calib_handeye_solver.cpp)
+target_link_libraries(calib_handeye PRIVATE
+  real_vision
+  real_comms
+  Eigen3::Eigen
+  ${OpenCV_LIBS}
+)
+target_compile_options(calib_handeye PRIVATE -Wall -Wextra -Wpedantic)
+if(REAL_VISION_WERROR)
+  target_compile_options(calib_handeye PRIVATE -Werror)
+endif()
+
+add_executable(real_tools_tests tests/test_tools_module.cpp tools/calib_camera_quality.cpp tools/calib_handeye_solver.cpp)
+target_include_directories(real_tools_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
 target_link_libraries(real_tools_tests PRIVATE real_common ${OpenCV_LIBS} real_telemetry)
 target_compile_options(real_tools_tests PRIVATE -Wall -Wextra -Wpedantic)
 if(REAL_VISION_WERROR)
@@ -333,6 +356,8 @@ add_dependencies(real_tools_tests
   calib_handeye_verify
   blackbox_inspect
   calib_latency
+  comms_test_tool
+  calib_handeye
 )
 
 enable_testing()

@@ -14,11 +14,13 @@
 | --- | --- | --- | --- | --- |
 | `vision_debug_viewer` | `tools/vision_debug_viewer.cpp` | `real_vision` | 离线/视频可视化叠加外推框、`p_body`、`cos_inc`、Top-3 槽位 | `Verified`（已有） |
 | `calib_preflight_check` | `tools/calib_preflight_check.cpp` | `real_common` | **一键上车前体检**：校验 10 项标定状态、旋转矩阵正交性、模型文件、安全不变量与烘焙标量漂移 | `Verified` |
-| `calib_camera` | `tools/calib_camera.cpp` | `real_common` + OpenCV | `camera`：棋盘格内参 `fx/fy/cx/cy` 与 5 参数畸变 `k1/k2/p1/p2/k3` 标定并输出可直接粘贴的 YAML 片段 | `Verified` |
+| `calib_camera` | `tools/calib_camera.cpp` + `tools/calib_camera_quality.hpp/.cpp` | `real_vision` + OpenCV (`highgui`) | `camera`：两阶段工具——① 实时开相机评估每帧质量（`EXCELLENT/MEDIUM/POOR`）并按 `S` 保存原图；② 基于已保存多张图计算内参 `fx/fy/cx/cy` 与 5 参数畸变并输出 YAML | `Verified` |
 | `calib_imu_encoders` | `tools/calib_imu_encoders.cpp` | `real_comms` | `extrinsics_imu` + `encoders`：静态零偏估计、方向符号核验（`+yaw CCW / +pitch UP / g_body`）、零位偏移标定 | `Verified` |
+| `calib_handeye` | `tools/calib_handeye.cpp` + `tools/calib_handeye_solver.hpp/.cpp` | `real_vision` + `real_comms` + OpenCV (`highgui`) | `extrinsics_camera`：**相机-云台手眼标定**——两阶段同步采集静止棋盘格图像 + IMU 四元数，闭式+SO(3)优化求解精确 `R_pitch_from_camera`（消除安装 Roll/Pitch/Yaw 偏角） | `Verified` |
 | `calib_handeye_verify` | `tools/calib_handeye_verify.cpp` | `real_vision` | `extrinsics_camera` + `aim_trim`：静态已知距离装甲板测距/法向/15° 倾角残差核验与微调建议 | `Verified` |
 | `blackbox_inspect` | `tools/blackbox_inspect.cpp` | `real_telemetry` | `timing_vision` / `timing_action_fire` / `ballistics` / `fire_threshold`：`.bbx` 二进制解析、全链路统计报告与 CSV 导出 | `Verified` |
 | `calib_latency` | `tools/calib_latency.cpp` | `real_telemetry` | `timing_vision` + `timing_action_fire` + `latency_trim`：代码/推理/串口/视觉内部延迟分解、视觉-IMU 时间戳偏置互相关标定、通信纯滞后与云台伺服跟踪延迟辨识 | `Verified` |
+| `comms_test_tool` | `tools/comms_test_tool.cpp` | `real_comms` | **串口双向通信联调与故障诊断**：持续打印解码后的下位机上行包、周期下发固定测试数据（如全 1 协议帧/原始字节）、分层精准诊断通信失败原因 | `Verified` |
 
 > **为什么 `blackbox_inspect` 采用 C++ 实现？**  
 > `.bbx` 直接写入 `real_aim::BlackBoxFrame` 的原始二进制内存布局。用 C++ 工具直接包含 `common/types.hpp` 与 `telemetry/blackbox_format.hpp`，可在编译期 100% 保证结构对齐零偏差，同时通过 `--export-csv` 输出扁平 CSV 供任意 Python / Excel 脚本画图分析。
@@ -64,19 +66,53 @@ flowchart LR
 
 ---
 
-### 3.2 `calib_camera`（棋盘格内参标定）
+### 3.2 `calib_camera`（实时交互采集质量评估 + 棋盘格内参标定）
 
+工具分为**两个清晰阶段**（通过 `--mode` 切换，默认 `calibrate` 保持向后兼容）：
+
+#### 阶段 1：实时开相机评估与按 `S` 保存（`--mode capture`）
 - **命令行**：
   ```bash
-  calib_camera --images-dir <dir> --cols <inner_cols> --rows <inner_rows> \
-               --square-mm <mm> [--config <robot_calib.yaml>] [--max-rms-px 0.5]
+  calib_camera --mode capture --images-dir <dir> \
+               --cols <inner_cols> --rows <inner_rows> --square-mm <mm> \
+               [--config <robot_calib.yaml>] \
+               [--source <hik|v4l2|video>] [--camera-id 0] [--video <path>] \
+               [--target-count 20]
+  ```
+- **数据源**：
+  - `hik`（默认若编译开启 `ENABLE_HIK_CAMERA=ON`）：复用 `real_vision::CameraDriver` 实时抓取海康相机帧；
+  - `v4l2`：通过 `cv::VideoCapture(camera_id)` 打开普通 USB 相机；
+  - `video`：回放本地视频文件（便于无相机离线调试交互界面与质量评分）。
+- **每帧实时质量评估（`calib_camera_quality.hpp/.cpp`，纯算法零 `highgui` 依赖，可离线单测）**：
+  - 未检出完整棋盘格 → 判为 **`POOR`（差）**，`can_save = false`。
+  - 检出棋盘格并经 `cornerSubPix` 精修后，综合 **4 项可解释指标** 评定等级 **`EXCELLENT`（优秀）/ `MEDIUM`（中等）/ `POOR`（差）**：
+    1. **清晰度（Sharpness）**：棋盘格 ROI 拉普拉斯方差 `lap_var`（检测失焦与运动模糊）；
+    2. **画面占比与边界安全（Coverage & Margin）**：棋盘格凸包/外接四边形面积占整图面积比（理想 `12% ~ 55%`，过小 `< 6%` 判差）及角点到图像边缘最小边距（防贴边截断）；
+    3. **透视/倾角丰富度（Perspective / Skew）**：棋盘格对边长度比与长宽透视变形，避免全部正面平行导致焦距/主点退化；
+    4. **相对已保存样本的新颖度（Novelty）与 3×3 九宫格覆盖**：用归一化中心 `(cx_n, cy_n)`、面积 `area_n`、倾角 `skew_n` 计算与所有已保存样本的最小特征距离；若与历史帧过于接近，直接标为 **`POOR (DUPLICATE)`**，防止重复保存废图。
+- **图像实时叠加（HUD，全 ASCII 防 OpenCV 字体乱码）**：
+  - 绘制棋盘格角点连线（`cv::drawChessboardCorners`）；
+  - 顶部彩色状态栏：绿色 `EXCELLENT [READY - Press S]` / 黄色 `MEDIUM [OK - Press S]` / 红色 `POOR [SKIP - <reason>]`，并显示 4 项子指标数值；
+  - 右上角绘制 **3×3 画面覆盖九宫格**（已覆盖格高亮）与计数 `Saved: k / target_count`；
+  - 底部快捷键栏：`[S] Save  [F] Force Save  [C] Calibrate Now  [Q/ESC] Quit`。
+- **按键交互**：
+  - **`S` / `s`**：仅当 `EXCELLENT` 或 `MEDIUM` 时，将**未叠加 HUD 的原始干净帧**保存至 `<images-dir>/calib_0001.png`... 并更新历史样本池与九宫格；若为 `POOR` 则在终端/画面提示原因并拒绝保存；
+  - **`F` / `f`**：仅检出棋盘格时允许强制保存当前帧；
+  - **`C` / `c`**：若已保存 `>= 5` 张，立即结束采集并直接调用阶段 2 计算内参与畸变；
+  - **`Q` / `q` / `ESC`**：退出采集。
+
+#### 阶段 2：基于已保存多张图片计算内参与畸变（`--mode calibrate`，默认）
+- **命令行**：
+  ```bash
+  calib_camera [--mode calibrate] --images-dir <dir> \
+               --cols <inner_cols> --rows <inner_rows> --square-mm <mm> \
+               [--config <robot_calib.yaml>] [--max-rms-px 0.5]
   ```
 - **核心流程**：
-  1. 扫描 `--images-dir` 下全部 `.png/.jpg/.jpeg/.bmp` 图像（按文件名排序）；
+  1. 扫描 `--images-dir` 下全部 `.png/.jpg/.jpeg/.bmp` 图像（按文件名排序），逐张检出棋盘格 + `cornerSubPix` 并打印单图质量等级；
   2. 若指定 `--config`，核对图像分辨率与 `camera.resolution_px` 一致；
-  3. 对每张图调用 `cv::findChessboardCorners`（`CALIB_CB_ADAPTIVE_THRESH | CALIB_CB_NORMALIZE_IMAGE | CALIB_CB_FAST_CHECK`）+ `cv::cornerSubPix`；
-  4. 至少需要 `>= 5` 张有效棋盘格图像，调用 `cv::calibrateCamera`（OpenCV 5 参数 `plumb_bob`：`k1, k2, p1, p2, k3`）；
-  5. 输出每张图检出结果、总 RMS 重投影误差（px）与可直接粘贴到 `robot_calib.yaml` `camera:` 节的标准 YAML 文本；若 `rms > max_rms_px` 打印明确警告并返回非零退出码。
+  3. 至少需要 `>= 5` 张有效图，调用 `cv::calibrateCamera`（OpenCV 5 参数 `plumb_bob`：`k1, k2, p1, p2, k3`）；
+  4. 打印每张图的单图重投影误差（方便剔除异常坏图）、总 RMS 重投影误差（px）与可直接粘贴到 `robot_calib.yaml` 的标准 YAML 片段（`resolution_px`、`intrinsics`、`distortion`）；若 `rms > max_rms_px` 打印警告并返回非零退出码。
 
 ---
 
@@ -95,10 +131,14 @@ flowchart LR
        - 经 `R_pitch_from_imu` 旋至 body 系后的比力均值与 `[0, 0, +9.81]` 差值，反旋回 IMU 系输出建议 `accel_bias_ms2`；
        - 校验 `g_body` 与 `[0, 0, -1]` 夹角（若 `> 2°` 提示检查 IMU 水平安装或 `R_pitch_from_imu`）；
      - 打印可直接粘贴到 `robot_calib.yaml` `extrinsics.imu_to_pitch_link:` 的 YAML 片段。
-  2. **`check-signs`（方向符号核验）**：
-     - 读取当前 `RobotState` 快照并打印实时 `yaw_imu_rad / pitch_imu_rad / g_body / yaw_enc_rad / pitch_enc_rad`，对照标准系约定自动给出符号自检提示（向左转 `+yaw`、向上抬头 `+pitch` 且 `g_body.x < 0`）。
+  2. **`check-signs`（引导式 3 阶段交互符号核验向导）**：
+     - 程序按状态机逐步提示操作手动作，并实时刷新当前转角，检测到转动幅度达标后自动进入下一步：
+       - **Step 1/3（采集基准）**：提示保持云台水平对正前方静止，采集基准 `yaw_imu / pitch_imu / yaw_enc / pitch_enc / g_body`；
+       - **Step 2/3（转 Yaw）**：提示将云台**向左（俯视逆时针 CCW）转动 ≥ 20°**，实时显示 `Δyaw_imu` 与 `Δyaw_enc`；检测到任一轴达到 `≥ 20°` 后自动判定 `yaw_imu` 与 `yaw_enc` 方向是否正确，并自动提示进入下一步；
+       - **Step 3/3（转 Pitch）**：提示将枪管**向上抬头 ≥ 12°**，实时显示 `Δpitch_imu`、`Δpitch_enc` 与 `g_body.x`；检测到达到 `≥ 12°` 后自动判定 `pitch_imu`、`pitch_enc` 与 `g_body.x < 0` 一致性；
+     - 结束后汇总全部结果；若编码器符号反向，直接打印修正后的 `yaw_sign_to_std_ccw` / `pitch_sign_to_std_elev_up` YAML 片段。支持 `--step-timeout-s`（默认 20 s）与 `--offline-demo`（自动模拟 3 阶段轨迹用于离线 CTest）。
   3. **`zero-offset`（编码器零位标定）**：
-     - 云台手动摆正至机械水平正前方后采集 1 s 平均原始编码器角，输出建议 `yaw_zero_offset_rad` 与 `pitch_zero_offset_rad` YAML 片段。
+     - 确认符号正确后，手动将云台 Yaw 对正底盘正前方中轴线、并用水平仪将枪管 Pitch 调至绝对水平（0°），保持静止采样 2 s，用圆均值计算 `yaw_zero_offset_rad` 与算术均值计算 `pitch_zero_offset_rad` 输出 YAML 片段。
 - **离线可测（`--offline-demo`）**：
   - 注入合成带已知 `gyro_bias / accel_bias` 与编码器零偏的 `ByteTransport` 流，验证工具能准确反推出标定参数且退出码为 `0`（不触碰真实串口）。
 
@@ -160,12 +200,90 @@ flowchart LR
 
 ---
 
+### 3.7 `comms_test_tool`（串口双向通信联调与故障诊断工具）
+
+- **定位**：在执行任何串口标定或启动主程序前，独立验证上下位机物理链路、波特率、极简帧格式（`0xA5 + payload + 0x5A`，上行 74 B / 下行 18 B）与双向收发是否正常；通信失败时**精确定位到具体出错层级与原因**，避免黑盒排查。
+- **命令行**：
+  ```bash
+  comms_test_tool --config <robot_calib.yaml> \
+                  [--device /dev/ttyACM0] [--baud 921600] \
+                  [--tx-pattern <ones|zeros|raw-ones|none>] [--tx-hz 50] \
+                  [--tx-active <0|1>] [--tx-fire <0|1>] [--tx-yaw <rad>] [--tx-pitch <rad>] \
+                  [--print-hz 10] [--raw-hex] [--duration-s 0] \
+                  [--offline-demo] [--offline-fault <none|silence|no-sof|bad-eof>]
+  ```
+- **下行发送模式（`--tx-pattern`，默认 `ones`）**：
+  1. `ones`（默认）：按极简 `HOST_TO_MCU` 18 字节协议帧封装（`SOF=0xA5` + 16 B 载荷 + `EOF=0x5A`），载荷默认全 1：`control_active=1`、`fire=1`、`yaw_cmd_rad=1.0f`、`pitch_cmd_rad=1.0f`、`reserved=0x01010101u`（`seq` 随发送递增；可通过 `--tx-active / --tx-fire / --tx-yaw / --tx-pitch` 单独覆盖某字段；启动时若 `fire=1` 打印安全警告提醒断摩擦轮/拨弹供电）；
+  2. `zeros`：极简 18 字节协议帧，载荷全 0（`control_active=0, fire=0, yaw_cmd_rad=0, pitch_cmd_rad=0, reserved=0`），用于安全验证链路但不触发动作；
+  3. `raw-ones`：不经协议封装，直接周期发送 18 字节固定全 `0x01` 原始字节流，用于下位机尚未接入协议解析时的最底层字节连通性测试；
+  4. `none`：纯监听模式，只收不发。
+- **上行接收打印（通信成功时）**：
+  - 按 `--print-hz`（默认 `10` Hz；`0` 表示每包打印）持续刷新输出：
+    - 链路统计：`RX ok / Hz`、`TX ok / err`、各类错误计数（`eof / seq_gap / non_finite`）；
+    - 完整解包字段：`seq`、`enemy_color (RED/BLUE)`、`flags` 位展开（`aim/imu/quat`）、`quat_wxyz`、`yaw_imu / pitch_imu / chassis_pitch`（同时显示 rad 与 deg）、`gyro_raw`、`accel_raw`、`yaw_enc_raw / pitch_enc_raw`、`v_prev_ms`、`heat_remaining`；
+    - 开启 `--raw-hex` 时同时打印最新 TX/RX 帧的十六进制字节流。
+- **分层故障精准诊断（通信失败时）**：
+  1. **串口打开失败（`OPEN_FAIL`）**：在打开前/失败后根据 `errno` 与配置精确指出原因：
+     - 波特率不在 `SerialTransport` 支持列表；
+     - `ENOENT`：设备节点不存在（提示检查 USB 线与 `ls /dev/ttyACM* /dev/ttyUSB*`）；
+     - `EACCES`：无权限（提示 `sudo usermod -aG dialout $USER` 或检查权限）；
+     - `EBUSY`：设备被占用（提示 `lsof` / `fuser`）；
+     - 其他 `errno` 直接打印 `strerror(errno)`。
+  2. **无字节到达（`RX_SILENCE`）**：串口已打开但连续 ≥ 1.0 s 收到 0 字节 → 提示检查 TX/RX 线序、共地、下位机上电与发送开关、或设备号。
+  3. **有字节但无帧头（`NO_SOF`）**：持续收到原始字节但从未匹配到 `0xA5` → 提示检查波特率/8N1 配置与帧头定义，并输出前 32 字节 Hex Dump。
+  4. **帧尾错误 / 帧长不匹配（`EOF_ERROR`）**：检测到 `0xA5` 并在收满 74 字节后，偏移 73 处的帧尾不是 `0x5A` → 提示检查下位机结构体大小（须 72 B 紧凑布局 `#pragma pack(1)`）、帧尾 `0x5A` 或线路干扰，并打印样本 Hex Dump。
+  5. **发送失败（`TX_ERROR`）**：`write_all()` 返回失败 → 提示 USB 断开或串口挂起。
+  6. **链路已通但数据告警**：持续监测 `seq` 跳号（`SEQ_GAP`）、`flags` 中 `imu_valid=0 / quat_valid=0` 以及 `NaN/Inf` 非有限数，明确区分“串口链路故障”与“下位机传感器未就绪”。
+
+---
+
+### 3.8 `calib_handeye`（相机-云台手眼旋转标定工具：`R_pitch_from_camera`）
+
+- **定位**：在完成相机内参标定（Step 1）与 IMU 零偏/符号核验（Step 3）后，通过固定静止棋盘格 + 多角度转动云台同步采集图像与 IMU 四元数，精确求解相机到 `pitch_link` 的 3×3 旋转矩阵 `R_pitch_from_camera`，一次性消除支架加工/装配引入的 **Roll / Pitch / Yaw** 安装偏角（平移 `cam_off_true_m` 仍按 CAD/卡尺测量填入）。
+- **数学原理（静止靶标 $AX=XB$ + SO(3) 一致性精修）**：
+  - 静止棋盘格在世界系下的姿态 $R_{\text{world}\leftarrow\text{board}}$ 恒定：
+    $$R_{\text{world}\leftarrow\text{board}} = R_{\text{world}\leftarrow\text{pitch}}^{(i)} \cdot X \cdot R_{\text{cam}\leftarrow\text{board}}^{(i)}, \quad X = R_{\text{pitch}\leftarrow\text{cam}}$$
+  - 其中 $R_{\text{world}\leftarrow\text{pitch}}^{(i)} = R_{\text{world}\leftarrow\text{imu}}^{(i)} \cdot R_{\text{pitch}\leftarrow\text{imu}}^T$ 来自下位机四元数，$R_{\text{cam}\leftarrow\text{board}}^{(i)}$ 来自 `cv::solvePnP`；
+  - 由所有样本对 $(i,j)$ 构造旋转方程 $A_{ij} X = X B_{ij}$，先用 **Park-Martin 闭式对数映射 SVD** 求得全局初值 $X_0 \in SO(3)$，再在李代数 $\mathfrak{so}(3)$ 上做 **Gauss-Newton 迭代精修**，直接最小化所有样本推算出的世界系棋盘格姿态与均值姿态的旋转残差 $\sum_i \|\log(R_{\text{mean}}^T R_{\text{world}\leftarrow\text{pitch}}^{(i)} X R_{\text{cam}\leftarrow\text{board}}^{(i)})\|^2$。
+- **两阶段命令行**：
+  ```bash
+  # 阶段 1：实时同步采集（相机图像 + 串口 IMU 四元数，静止检测防运动模糊/时延误差）
+  calib_handeye --mode capture \
+                --source <hik|v4l2|video> [--camera-id 0] [--video <path>] \
+                --data-dir <dir> --cols 9 --rows 6 --square-mm 25.0 \
+                --config <robot_calib.yaml> [--device /dev/ttyACM0] [--baud 921600] \
+                [--target-count 15] [--max-gyro-rads 0.05]
+
+  # 阶段 2：离线标定计算（默认模式；读取 data-dir/samples.csv 与图片，输出 R_pitch_from_camera）
+  calib_handeye --mode calibrate \
+                --data-dir <dir> --cols 9 --rows 6 --square-mm 25.0 \
+                --config <robot_calib.yaml> [--max-rot-rms-deg 1.0]
+  ```
+- **采集阶段（`--mode capture`）交互与防错**：
+  - 实时检测棋盘格角点、实时接收串口 IMU 四元数（要求 `imu_valid=1`、`quat_valid=1` 且龄期 `< 100 ms`）、实时检测云台静止状态（`||gyro_raw|| < max_gyro_rads`）；
+  - 画面 HUD 叠显：棋盘格状态、`IMU OK/STALE`、`STILL/MOVING`、相对已存样本的最小角度变化（建议每帧转动 `>= 5°`）、`[READY - Press S]` 与 `Saved: k / target`；
+  - 按 `S` 保存干净原图 `sample_0001.png` 并在 `samples.csv` 追加一行（`image_file,qw,qx,qy,qz,yaw_imu,pitch_imu,flags`）；按 `F` 强制保存；采满 `>= 8` 张按 `C` 直接现场解算；按 `Q/ESC` 退出。
+- **标定阶段（`--mode calibrate`）输出**：
+  - 打印每张样本的棋盘格 PnP 重投影误差与手眼旋转残差 `[SAMPLE k] rot_err=... deg`；
+  - 打印总体 `rot_rms_deg`、`rot_max_deg`（超过 `--max-rot-rms-deg` 返回退出码 `1`）；
+  - 打印相对名义前视外参 `[[0,0,1],[-1,0,0],[0,-1,0]]` 的安装偏角 `(roll_deg, pitch_deg, yaw_deg)`；
+  - 输出可直接粘贴至 `robot_calib.yaml` 的 `extrinsics.camera_to_pitch_link.R_pitch_from_camera` YAML 片段。
+- **无 GUI 算法分离**：纯 Eigen3 求解器独立于 `tools/calib_handeye_solver.hpp/.cpp`（零 OpenCV / highgui / comms 依赖），便于离线单元测试直接验证精度。
+
+---
+
 ## 4. 单元测试验收清单（`tests/test_tools_module.cpp`，CTest: `tools_module`）
 
 所有工具必须在无真实相机、无真实串口的离线环境下通过自动化验证：
 1. **`calib_preflight_check` 测试**：对默认 `REAL/configs/robot_calib.yaml` 运行返回退出码 `0`（报告 10 项 `[TODO]` 警告但无 `ERROR`）；加 `--strict` 返回非零（因为 10 项尚未实车标定）。
-2. **`calib_camera` 合成棋盘格测试**：用 OpenCV 内存渲染 ≥ 6 张不同位姿的已知内参棋盘格图片到临时目录，运行 `calib_camera` 验证成功收敛、RMS `< 0.5 px` 且标定出的 `fx/fy` 与真值偏差 `< 5%`。
+2. **`calib_camera` 质量评估与合成棋盘格标定测试**：
+   - **质量分级单测（无 GUI）**：调用 `calib_camera_quality` 对清晰适中棋盘格、重度高斯模糊图、过小占比图、完全重复姿态图及无棋盘格黑图分别评估，验证清晰新姿态判为 `EXCELLENT/MEDIUM`（`can_save=true`），重度模糊/过小/重复/无棋盘格判为 `POOR`（`can_save=false`）；
+   - **端到端标定单测**：用 OpenCV 渲染 ≥ 6 张不同位姿的已知内参棋盘格图片到临时目录，运行 `calib_camera --mode calibrate` 验证成功收敛、RMS `< 0.5 px`、`fx/fy` 与真值偏差 `< 5%` 且输出包含 `resolution_px:`。
 3. **`calib_imu_encoders` 离线标定测试**：运行 `--mode static --offline-demo` 与 `--mode zero-offset --offline-demo`，验证退出码 `0` 且输出合理 YAML 片段。
 4. **`calib_handeye_verify` 真图测试**：对 `REAL/tests/data/sp_vision25_demo_frame100.jpg` 运行，验证成功检出目标并输出 `p_body_m`、`cos_inc`、`n_body` 报告（退出码 `0`）。
 5. **`blackbox_inspect` 复盘与 CSV 导出测试**：先用 `BlackBoxLogger` 生成一个包含已知 40 帧（含 2 次间隔 50 ms 的开火事件）的临时 `.bbx`，运行 `blackbox_inspect --export-csv`，验证退出码 `0`、报告统计正确且生成的 CSV 行数 = 表头 + 40 行。
 6. **`calib_latency` 合成延迟标定测试**：用 `BlackBoxLogger` 生成包含已知视觉时间戳偏移（如 `+18.0 ms`）与已知纯通信延迟 + 一阶云台响应（如 `tau_d = 6 ms`，一阶时间常数 `15 ms`）的 300 帧合成 `.bbx`，运行 `calib_latency --mode all`，验证反推的 `vision_age_bias_ms` 误差 `< 2.5 ms`、`host_to_mcu_ms` 误差 `< 3.0 ms`，且报告完整输出退出码 `0`。
+7. **`comms_test_tool` 离线双向通信与故障诊断测试**：通过 `--offline-demo` 分别测试正常双向收发（验证解码输出 + TX 全 1 协议帧 18 B 自检通过、退出码 `0`）以及 3 种故障注入（`silence / no-sof / bad-eof`），验证每种故障均能精准输出对应的 `[DIAG][...]` 诊断标签并返回非零退出码 `1`。
+8. **`calib_handeye` 求解器精度与端到端离线标定测试**：
+   - **纯数学求解单测**：用已知真值 `R_pitch_from_camera`（名义外参叠加已知 Roll/Pitch/Yaw 安装偏角）+ 15 组覆盖 Yaw/Pitch 激励的合成四元数与加噪观测，调用 `solve_handeye_rotation()` 验证恢复误差 `< 0.25°`、正交误差 `< 1e-10`；
+   - **端到端 CLI 单测**：渲染 10 张不同云台姿态下的静止棋盘格合成图像并写入 `samples.csv`，运行 `calib_handeye --mode calibrate` 验证退出码 `0`、`rot_rms_deg < 1.0`、输出含 `R_pitch_from_camera:` YAML 片段且反推角度与真值一致。

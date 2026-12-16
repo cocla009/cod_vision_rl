@@ -4,7 +4,7 @@
 # compile CXX with /usr/bin/c++
 CXX_DEFINES = -D_GLIBCXX_USE_CXX11_ABI=1
 
-CXX_INCLUDES = -I/home/cocla009/workspace/RL_aim/REAL/src -isystem /home/cocla009/tools/env/include/eigen3 -isystem /home/cocla009/tools/env/opencv_root/usr/include/opencv4
+CXX_INCLUDES = -I/home/cocla009/workspace/RL_aim/REAL/tools -I/home/cocla009/workspace/RL_aim/REAL/src -isystem /home/cocla009/tools/env/include/eigen3 -isystem /home/cocla009/tools/env/opencv_root/usr/include/opencv4
 
 CXX_FLAGS = -O3 -DNDEBUG -std=c++17 -Wall -Wextra -Wpedantic -Werror
 

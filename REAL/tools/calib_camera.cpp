@@ -1,28 +1,41 @@
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
+#include <exception>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
 #include <opencv2/calib3d.hpp>
 #include <opencv2/core.hpp>
+#include <opencv2/highgui.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
+#include <opencv2/videoio.hpp>
 
+#include "calib_camera_quality.hpp"
 #include "common/calib_config.hpp"
+#include "vision/camera_driver.hpp"
 
 namespace {
 
 struct Options {
+  std::string mode = "calibrate";
   std::string images_dir;
   int cols = 0;
   int rows = 0;
   double square_mm = 0.0;
   std::string config_path;
   double max_rms_px = 0.5;
+  std::string source = "hik";
+  int camera_id = 0;
+  std::string video_path;
+  int target_count = 20;
   bool help = false;
 };
 
@@ -39,7 +52,9 @@ bool parse_args(int argc, char** argv, Options& opts) {
     };
     std::string value;
     try {
-      if (arg == "--images-dir") {
+      if (arg == "--mode") {
+        if (!need_value(opts.mode)) return false;
+      } else if (arg == "--images-dir") {
         if (!need_value(opts.images_dir)) return false;
       } else if (arg == "--cols") {
         if (!need_value(value)) return false;
@@ -55,6 +70,16 @@ bool parse_args(int argc, char** argv, Options& opts) {
       } else if (arg == "--max-rms-px") {
         if (!need_value(value)) return false;
         opts.max_rms_px = std::stod(value);
+      } else if (arg == "--source") {
+        if (!need_value(opts.source)) return false;
+      } else if (arg == "--camera-id") {
+        if (!need_value(value)) return false;
+        opts.camera_id = std::stoi(value);
+      } else if (arg == "--video") {
+        if (!need_value(opts.video_path)) return false;
+      } else if (arg == "--target-count") {
+        if (!need_value(value)) return false;
+        opts.target_count = std::stoi(value);
       } else if (arg == "--help" || arg == "-h") {
         opts.help = true;
         return true;
@@ -71,9 +96,12 @@ bool parse_args(int argc, char** argv, Options& opts) {
 }
 
 void print_usage(const char* prog) {
-  std::cout << "Usage: " << prog
-            << " --images-dir <dir> --cols <inner_cols> --rows <inner_rows>"
-               " --square-mm <mm> [--config <path>] [--max-rms-px 0.5]\n";
+  std::cout
+      << "Usage: " << prog
+      << " [--mode <capture|calibrate>] --images-dir <dir> --cols <inner_cols>"
+         " --rows <inner_rows> --square-mm <mm> [--config <path>] [--max-rms-px 0.5]\n"
+         "       capture options: [--source <hik|v4l2|video>] [--camera-id 0]"
+         " [--video <path>] [--target-count 20]\n";
 }
 
 std::string lower_ext(const std::filesystem::path& path) {
@@ -83,56 +111,76 @@ std::string lower_ext(const std::filesystem::path& path) {
   return ext;
 }
 
-}  // namespace
+bool is_image_file(const std::filesystem::path& path) {
+  const std::string ext = lower_ext(path);
+  return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp";
+}
 
-int main(int argc, char** argv) {
-  Options opts;
-  if (!parse_args(argc, argv, opts)) {
-    print_usage(argv[0]);
-    return 2;
+std::vector<std::filesystem::path> collect_images(const std::filesystem::path& dir) {
+  std::vector<std::filesystem::path> paths;
+  std::error_code ec;
+  if (!std::filesystem::is_directory(dir, ec)) return paths;
+  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+    if (ec) break;
+    if (!entry.is_regular_file()) continue;
+    if (is_image_file(entry.path())) paths.push_back(entry.path());
   }
-  if (opts.help) {
-    print_usage(argv[0]);
-    return 0;
-  }
-  if (opts.images_dir.empty() || opts.cols <= 0 || opts.rows <= 0 ||
-      !(opts.square_mm > 0.0) || !(opts.max_rms_px > 0.0)) {
-    std::cerr << "Invalid arguments: --images-dir, --cols, --rows, --square-mm are required "
-                 "and --max-rms-px must be > 0\n";
-    print_usage(argv[0]);
-    return 2;
-  }
+  std::sort(paths.begin(), paths.end(),
+            [](const std::filesystem::path& a, const std::filesystem::path& b) {
+              return a.filename().string() < b.filename().string();
+            });
+  return paths;
+}
 
-  real_aim::CalibConfig cfg;
-  bool has_config = false;
-  if (!opts.config_path.empty()) {
+std::string grade_name(FrameQualityGrade grade) {
+  switch (grade) {
+    case FrameQualityGrade::EXCELLENT:
+      return "EXCELLENT";
+    case FrameQualityGrade::MEDIUM:
+      return "MEDIUM";
+    case FrameQualityGrade::POOR:
+    default:
+      return "POOR";
+  }
+}
+
+int max_calib_index(const std::vector<std::filesystem::path>& paths) {
+  int max_num = 0;
+  for (const auto& p : paths) {
+    const std::string stem = p.stem().string();
+    if (stem.rfind("calib_", 0) != 0) continue;
+    const std::string digits = stem.substr(6);
+    if (digits.empty()) continue;
+    bool all_digits = true;
+    for (unsigned char c : digits) {
+      if (!std::isdigit(c)) {
+        all_digits = false;
+        break;
+      }
+    }
+    if (!all_digits) continue;
     try {
-      cfg = real_aim::load_calib_config(opts.config_path);
-      has_config = true;
-    } catch (const std::exception& e) {
-      std::cerr << "Failed to load config " << opts.config_path << ": " << e.what() << "\n";
-      return 1;
+      max_num = std::max(max_num, std::stoi(digits));
+    } catch (const std::exception&) {
     }
   }
+  return max_num;
+}
 
+std::string calib_filename(int index) {
+  std::ostringstream oss;
+  oss << "calib_" << std::setw(4) << std::setfill('0') << index << ".png";
+  return oss.str();
+}
+
+int run_calibrate(const Options& opts, const real_aim::CalibConfig& cfg, bool has_config) {
   std::error_code ec;
   if (!std::filesystem::is_directory(opts.images_dir, ec)) {
     std::cerr << "Images directory not found: " << opts.images_dir << "\n";
     return 1;
   }
-  std::vector<std::filesystem::path> image_paths;
-  for (const auto& entry : std::filesystem::directory_iterator(opts.images_dir, ec)) {
-    if (ec) break;
-    if (!entry.is_regular_file()) continue;
-    const std::string ext = lower_ext(entry.path());
-    if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp") {
-      image_paths.push_back(entry.path());
-    }
-  }
-  std::sort(image_paths.begin(), image_paths.end(),
-            [](const std::filesystem::path& a, const std::filesystem::path& b) {
-              return a.filename().string() < b.filename().string();
-            });
+  const std::vector<std::filesystem::path> image_paths =
+      collect_images(std::filesystem::path(opts.images_dir));
   if (image_paths.empty()) {
     std::cerr << "No .png/.jpg/.jpeg/.bmp images found in " << opts.images_dir << "\n";
     return 1;
@@ -149,15 +197,13 @@ int main(int argc, char** argv) {
     }
   }
 
+  std::vector<std::string> used_names;
+  std::vector<std::string> used_grades;
   std::vector<std::vector<cv::Point3f>> object_points;
   std::vector<std::vector<cv::Point2f>> image_points;
   cv::Size image_size;
   int valid_images = 0;
   int resolution_mismatches = 0;
-
-  const int find_flags = cv::CALIB_CB_ADAPTIVE_THRESH | cv::CALIB_CB_NORMALIZE_IMAGE |
-                         cv::CALIB_CB_FAST_CHECK;
-  const int fallback_flags = cv::CALIB_CB_ADAPTIVE_THRESH | cv::CALIB_CB_NORMALIZE_IMAGE;
 
   for (const auto& path : image_paths) {
     cv::Mat img = cv::imread(path.string(), cv::IMREAD_COLOR);
@@ -180,24 +226,23 @@ int main(int argc, char** argv) {
       continue;
     }
 
-    cv::Mat gray;
-    cv::cvtColor(img, gray, cv::COLOR_BGR2GRAY);
-    std::vector<cv::Point2f> corners;
-    bool found = cv::findChessboardCorners(gray, board_size, corners, find_flags);
-    if (!found) {
-      found = cv::findChessboardCorners(gray, board_size, corners, fallback_flags);
-    }
-    if (!found || static_cast<int>(corners.size()) != opts.cols * opts.rows) {
+    const FrameQualityResult q = evaluate_chessboard_frame(img, board_size, {});
+    const std::string gname = grade_name(q.grade);
+    std::cout << "[GRADE] " << path.filename().string() << ": [" << gname << "] "
+              << "sharp=" << q.sharpness << " area=" << q.area_ratio
+              << " margin=" << q.min_margin_ratio << " skew=" << q.skew
+              << " reason=" << q.reason << "\n";
+    if (!q.found || q.corners.empty()) {
       std::cout << "[FAIL] " << path.filename().string() << ": chessboard not found\n";
       continue;
     }
-    cv::cornerSubPix(
-        gray, corners, cv::Size(11, 11), cv::Size(-1, -1),
-        cv::TermCriteria(cv::TermCriteria::EPS | cv::TermCriteria::COUNT, 30, 0.001));
     object_points.push_back(object_template);
-    image_points.push_back(corners);
+    image_points.push_back(q.corners);
+    used_names.push_back(path.filename().string());
+    used_grades.push_back(gname);
     ++valid_images;
-    std::cout << "[OK] " << path.filename().string() << ": corners=" << corners.size() << "\n";
+    std::cout << "[OK] " << path.filename().string() << ": corners=" << q.corners.size()
+              << " grade=" << gname << "\n";
   }
 
   std::cout << "Images scanned=" << image_paths.size() << " valid=" << valid_images
@@ -223,6 +268,31 @@ int main(int argc, char** argv) {
       camera_matrix.cols != 3) {
     std::cerr << "[ERROR] calibrateCamera returned invalid result\n";
     return 1;
+  }
+
+  std::cout << "--- per-image reprojection RMS ---\n";
+  for (std::size_t i = 0; i < object_points.size(); ++i) {
+    double img_rms = 0.0;
+    try {
+      std::vector<cv::Point2f> projected;
+      cv::projectPoints(object_points[i], rvecs[i], tvecs[i], camera_matrix, dist_coeffs,
+                        projected);
+      if (!projected.empty() && projected.size() == image_points[i].size()) {
+        double sum_sq = 0.0;
+        for (std::size_t k = 0; k < projected.size(); ++k) {
+          const double dx = static_cast<double>(projected[k].x) -
+                            static_cast<double>(image_points[i][k].x);
+          const double dy = static_cast<double>(projected[k].y) -
+                            static_cast<double>(image_points[i][k].y);
+          sum_sq += dx * dx + dy * dy;
+        }
+        img_rms = std::sqrt(sum_sq / static_cast<double>(projected.size()));
+      }
+    } catch (const cv::Exception&) {
+      img_rms = 0.0;
+    }
+    std::cout << "[RMS] " << used_names[i] << ": " << img_rms << " px (grade="
+              << used_grades[i] << ")\n";
   }
 
   auto dist_val = [&](int idx) -> double {
@@ -268,4 +338,239 @@ int main(int argc, char** argv) {
     return 1;
   }
   return 0;
+}
+
+int run_capture(const Options& opts, const real_aim::CalibConfig& cfg, bool has_config) {
+  std::error_code ec;
+  const std::filesystem::path images_dir(opts.images_dir);
+  std::filesystem::create_directories(images_dir, ec);
+  if (ec) {
+    std::cerr << "Failed to create images directory " << opts.images_dir << "\n";
+    return 1;
+  }
+
+  const cv::Size board_size(opts.cols, opts.rows);
+  std::vector<SavedBoardSample> history;
+  std::array<int, 9> grid_counts{};
+  grid_counts.fill(0);
+  int saved_count = 0;
+  int next_index = 1;
+
+  const std::vector<std::filesystem::path> existing = collect_images(images_dir);
+  next_index = max_calib_index(existing) + 1;
+  for (const auto& path : existing) {
+    cv::Mat img = cv::imread(path.string(), cv::IMREAD_COLOR);
+    if (img.empty()) continue;
+    const FrameQualityResult q = evaluate_chessboard_frame(img, board_size, {});
+    if (!q.found) continue;
+    history.push_back(q.sample);
+    if (q.grid_cell >= 0 && q.grid_cell < 9) {
+      ++grid_counts[static_cast<std::size_t>(q.grid_cell)];
+    }
+    ++saved_count;
+  }
+  if (saved_count > 0) {
+    std::cout << "[PRELOAD] existing valid images=" << saved_count << " in "
+              << opts.images_dir << "\n";
+  }
+
+  std::unique_ptr<real_vision::CameraDriver> hik_camera;
+  cv::VideoCapture cap;
+  if (opts.source == "hik") {
+    if (!has_config) {
+      std::cerr << "[ERROR] --source hik requires --config <robot_calib.yaml>\n";
+      return 1;
+    }
+    hik_camera = std::make_unique<real_vision::CameraDriver>();
+    if (!hik_camera->open(cfg.vision)) {
+      std::cerr << "[ERROR] HIK camera open failed (ENABLE_HIK_CAMERA=OFF or device "
+                   "unavailable). Use --source v4l2 or --source video.\n";
+      return 1;
+    }
+  } else if (opts.source == "v4l2") {
+    cap.open(opts.camera_id);
+    if (!cap.isOpened()) {
+      std::cerr << "[ERROR] failed to open V4L2 camera id=" << opts.camera_id << "\n";
+      return 1;
+    }
+  } else if (opts.source == "video") {
+    if (opts.video_path.empty()) {
+      std::cerr << "[ERROR] --source video requires --video <path>\n";
+      return 1;
+    }
+    cap.open(opts.video_path);
+    if (!cap.isOpened()) {
+      std::cerr << "[ERROR] failed to open video file: " << opts.video_path << "\n";
+      return 1;
+    }
+  } else {
+    std::cerr << "[ERROR] invalid --source: " << opts.source
+              << " (expected hik|v4l2|video)\n";
+    return 1;
+  }
+
+  const std::string window_name = "REAL Camera Calibration";
+  try {
+    cv::namedWindow(window_name, cv::WINDOW_NORMAL);
+  } catch (const cv::Exception& e) {
+    std::cerr << "[ERROR] cannot create GUI window: " << e.what() << "\n";
+    return 1;
+  }
+
+  auto allocate_output_path = [&]() {
+    for (;;) {
+      const std::filesystem::path candidate = images_dir / calib_filename(next_index);
+      if (!std::filesystem::exists(candidate, ec)) return candidate;
+      ++next_index;
+    }
+  };
+
+  std::string status_banner = "Ready - find chessboard";
+  bool run_calibration_after_loop = false;
+  bool frame_failure = false;
+  for (;;) {
+    cv::Mat raw_bgr;
+    bool grabbed = false;
+    if (hik_camera) {
+      int64_t ts_ns = 0;
+      grabbed = hik_camera->grab(raw_bgr, ts_ns);
+    } else {
+      grabbed = cap.read(raw_bgr);
+    }
+    if (!grabbed || raw_bgr.empty()) {
+      if (opts.source != "video") frame_failure = true;
+      break;
+    }
+
+    const FrameQualityResult q = evaluate_chessboard_frame(raw_bgr, board_size, history);
+    cv::Mat vis_bgr = raw_bgr.clone();
+    draw_capture_hud(vis_bgr, q, saved_count, opts.target_count, grid_counts, status_banner);
+    cv::imshow(window_name, vis_bgr);
+    const int raw_key = cv::waitKey(10);
+    const int key = (raw_key >= 0) ? (raw_key & 0xFF) : -1;
+
+    if (key == 's' || key == 'S') {
+      if (q.can_save) {
+        const std::filesystem::path out_path = allocate_output_path();
+        if (cv::imwrite(out_path.string(), raw_bgr)) {
+          ++next_index;
+          history.push_back(q.sample);
+          if (q.grid_cell >= 0 && q.grid_cell < 9) {
+            ++grid_counts[static_cast<std::size_t>(q.grid_cell)];
+          }
+          ++saved_count;
+          status_banner = "SAVED: " + out_path.filename().string() + " [" +
+                          grade_name(q.grade) + "]";
+          std::cout << "[SAVED] " << out_path.string() << " grade=" << grade_name(q.grade)
+                    << "\n";
+        } else {
+          status_banner = "SAVE FAILED";
+          std::cerr << "[ERROR] failed to write " << out_path.string() << "\n";
+        }
+      } else {
+        status_banner = "REJECTED: " +
+                        (q.reason.empty() ? std::string("POOR") : q.reason) +
+                        " (press F to force)";
+        std::cout << "[REJECTED] " << status_banner << "\n";
+      }
+    } else if (key == 'f' || key == 'F') {
+      if (q.found) {
+        const std::filesystem::path out_path = allocate_output_path();
+        if (cv::imwrite(out_path.string(), raw_bgr)) {
+          ++next_index;
+          history.push_back(q.sample);
+          if (q.grid_cell >= 0 && q.grid_cell < 9) {
+            ++grid_counts[static_cast<std::size_t>(q.grid_cell)];
+          }
+          ++saved_count;
+          status_banner = "FORCE SAVED: " + out_path.filename().string();
+          std::cout << "[FORCE SAVED] " << out_path.string() << " grade="
+                    << grade_name(q.grade) << " reason=" << q.reason << "\n";
+        } else {
+          status_banner = "SAVE FAILED";
+        }
+      } else {
+        status_banner = "REJECTED: NO_BOARD";
+      }
+    } else if (key == 'c' || key == 'C') {
+      if (saved_count >= 5) {
+        run_calibration_after_loop = true;
+        break;
+      }
+      status_banner = "NEED >=5 IMAGES (saved " + std::to_string(saved_count) + ")";
+      std::cout << "[INFO] " << status_banner << "\n";
+    } else if (key == 'q' || key == 'Q' || key == 27) {
+      break;
+    }
+  }
+
+  if (hik_camera) {
+    hik_camera->close();
+  } else {
+    cap.release();
+  }
+  try {
+    cv::destroyWindow(window_name);
+  } catch (const cv::Exception&) {
+  }
+
+  if (run_calibration_after_loop) {
+    std::cout << "Starting calibration on " << saved_count << " saved images...\n";
+    return run_calibrate(opts, cfg, has_config);
+  }
+  if (frame_failure) {
+    std::cerr << "[ERROR] frame source failed during capture\n";
+    return 1;
+  }
+  std::cout << "Capture finished. Saved images: " << saved_count << " in " << opts.images_dir
+            << "\n";
+  std::cout << "Next: calib_camera --mode calibrate --images-dir " << opts.images_dir
+            << " --cols " << opts.cols << " --rows " << opts.rows << " --square-mm "
+            << opts.square_mm;
+  if (!opts.config_path.empty()) std::cout << " --config " << opts.config_path;
+  std::cout << "\n";
+  return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  Options opts;
+  if (!parse_args(argc, argv, opts)) {
+    print_usage(argv[0]);
+    return 2;
+  }
+  if (opts.help) {
+    print_usage(argv[0]);
+    return 0;
+  }
+  if (opts.mode != "capture" && opts.mode != "calibrate") {
+    std::cerr << "Invalid --mode: " << opts.mode << " (expected capture|calibrate)\n";
+    return 2;
+  }
+  if (opts.images_dir.empty() || opts.cols <= 0 || opts.rows <= 0 ||
+      !(opts.square_mm > 0.0) || !(opts.max_rms_px > 0.0) ||
+      opts.camera_id < 0 || opts.target_count <= 0) {
+    std::cerr << "Invalid arguments: --images-dir, --cols, --rows, --square-mm are required; "
+                 "--max-rms-px > 0, --camera-id >= 0, --target-count > 0\n";
+    print_usage(argv[0]);
+    return 2;
+  }
+
+  real_aim::CalibConfig cfg;
+  bool has_config = false;
+  if (!opts.config_path.empty()) {
+    try {
+      cfg = real_aim::load_calib_config(opts.config_path);
+      has_config = true;
+    } catch (const std::exception& e) {
+      std::cerr << "Failed to load config " << opts.config_path << ": " << e.what() << "\n";
+      return 1;
+    }
+  }
+
+  if (opts.mode == "capture") {
+    return run_capture(opts, cfg, has_config);
+  }
+  return run_calibrate(opts, cfg, has_config);
 }

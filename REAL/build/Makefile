@@ -387,6 +387,32 @@ calib_latency/fast:
 .PHONY : calib_latency/fast
 
 #=============================================================================
+# Target rules for targets named comms_test_tool
+
+# Build rule for target.
+comms_test_tool: cmake_check_build_system
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/Makefile2 comms_test_tool
+.PHONY : comms_test_tool
+
+# fast build rule for target.
+comms_test_tool/fast:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/comms_test_tool.dir/build.make CMakeFiles/comms_test_tool.dir/build
+.PHONY : comms_test_tool/fast
+
+#=============================================================================
+# Target rules for targets named calib_handeye
+
+# Build rule for target.
+calib_handeye: cmake_check_build_system
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/Makefile2 calib_handeye
+.PHONY : calib_handeye
+
+# fast build rule for target.
+calib_handeye/fast:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye.dir/build.make CMakeFiles/calib_handeye.dir/build
+.PHONY : calib_handeye/fast
+
+#=============================================================================
 # Target rules for targets named real_tools_tests
 
 # Build rule for target.
@@ -1108,6 +1134,84 @@ tools/calib_camera.cpp.s:
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_camera.dir/build.make CMakeFiles/calib_camera.dir/tools/calib_camera.cpp.s
 .PHONY : tools/calib_camera.cpp.s
 
+tools/calib_camera_quality.o: tools/calib_camera_quality.cpp.o
+.PHONY : tools/calib_camera_quality.o
+
+# target to build an object file
+tools/calib_camera_quality.cpp.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_camera.dir/build.make CMakeFiles/calib_camera.dir/tools/calib_camera_quality.cpp.o
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/real_tools_tests.dir/build.make CMakeFiles/real_tools_tests.dir/tools/calib_camera_quality.cpp.o
+.PHONY : tools/calib_camera_quality.cpp.o
+
+tools/calib_camera_quality.i: tools/calib_camera_quality.cpp.i
+.PHONY : tools/calib_camera_quality.i
+
+# target to preprocess a source file
+tools/calib_camera_quality.cpp.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_camera.dir/build.make CMakeFiles/calib_camera.dir/tools/calib_camera_quality.cpp.i
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/real_tools_tests.dir/build.make CMakeFiles/real_tools_tests.dir/tools/calib_camera_quality.cpp.i
+.PHONY : tools/calib_camera_quality.cpp.i
+
+tools/calib_camera_quality.s: tools/calib_camera_quality.cpp.s
+.PHONY : tools/calib_camera_quality.s
+
+# target to generate assembly for a file
+tools/calib_camera_quality.cpp.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_camera.dir/build.make CMakeFiles/calib_camera.dir/tools/calib_camera_quality.cpp.s
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/real_tools_tests.dir/build.make CMakeFiles/real_tools_tests.dir/tools/calib_camera_quality.cpp.s
+.PHONY : tools/calib_camera_quality.cpp.s
+
+tools/calib_handeye.o: tools/calib_handeye.cpp.o
+.PHONY : tools/calib_handeye.o
+
+# target to build an object file
+tools/calib_handeye.cpp.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye.dir/build.make CMakeFiles/calib_handeye.dir/tools/calib_handeye.cpp.o
+.PHONY : tools/calib_handeye.cpp.o
+
+tools/calib_handeye.i: tools/calib_handeye.cpp.i
+.PHONY : tools/calib_handeye.i
+
+# target to preprocess a source file
+tools/calib_handeye.cpp.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye.dir/build.make CMakeFiles/calib_handeye.dir/tools/calib_handeye.cpp.i
+.PHONY : tools/calib_handeye.cpp.i
+
+tools/calib_handeye.s: tools/calib_handeye.cpp.s
+.PHONY : tools/calib_handeye.s
+
+# target to generate assembly for a file
+tools/calib_handeye.cpp.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye.dir/build.make CMakeFiles/calib_handeye.dir/tools/calib_handeye.cpp.s
+.PHONY : tools/calib_handeye.cpp.s
+
+tools/calib_handeye_solver.o: tools/calib_handeye_solver.cpp.o
+.PHONY : tools/calib_handeye_solver.o
+
+# target to build an object file
+tools/calib_handeye_solver.cpp.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye.dir/build.make CMakeFiles/calib_handeye.dir/tools/calib_handeye_solver.cpp.o
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/real_tools_tests.dir/build.make CMakeFiles/real_tools_tests.dir/tools/calib_handeye_solver.cpp.o
+.PHONY : tools/calib_handeye_solver.cpp.o
+
+tools/calib_handeye_solver.i: tools/calib_handeye_solver.cpp.i
+.PHONY : tools/calib_handeye_solver.i
+
+# target to preprocess a source file
+tools/calib_handeye_solver.cpp.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye.dir/build.make CMakeFiles/calib_handeye.dir/tools/calib_handeye_solver.cpp.i
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/real_tools_tests.dir/build.make CMakeFiles/real_tools_tests.dir/tools/calib_handeye_solver.cpp.i
+.PHONY : tools/calib_handeye_solver.cpp.i
+
+tools/calib_handeye_solver.s: tools/calib_handeye_solver.cpp.s
+.PHONY : tools/calib_handeye_solver.s
+
+# target to generate assembly for a file
+tools/calib_handeye_solver.cpp.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye.dir/build.make CMakeFiles/calib_handeye.dir/tools/calib_handeye_solver.cpp.s
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/real_tools_tests.dir/build.make CMakeFiles/real_tools_tests.dir/tools/calib_handeye_solver.cpp.s
+.PHONY : tools/calib_handeye_solver.cpp.s
+
 tools/calib_handeye_verify.o: tools/calib_handeye_verify.cpp.o
 .PHONY : tools/calib_handeye_verify.o
 
@@ -1204,6 +1308,30 @@ tools/calib_preflight_check.cpp.s:
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_preflight_check.dir/build.make CMakeFiles/calib_preflight_check.dir/tools/calib_preflight_check.cpp.s
 .PHONY : tools/calib_preflight_check.cpp.s
 
+tools/comms_test_tool.o: tools/comms_test_tool.cpp.o
+.PHONY : tools/comms_test_tool.o
+
+# target to build an object file
+tools/comms_test_tool.cpp.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/comms_test_tool.dir/build.make CMakeFiles/comms_test_tool.dir/tools/comms_test_tool.cpp.o
+.PHONY : tools/comms_test_tool.cpp.o
+
+tools/comms_test_tool.i: tools/comms_test_tool.cpp.i
+.PHONY : tools/comms_test_tool.i
+
+# target to preprocess a source file
+tools/comms_test_tool.cpp.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/comms_test_tool.dir/build.make CMakeFiles/comms_test_tool.dir/tools/comms_test_tool.cpp.i
+.PHONY : tools/comms_test_tool.cpp.i
+
+tools/comms_test_tool.s: tools/comms_test_tool.cpp.s
+.PHONY : tools/comms_test_tool.s
+
+# target to generate assembly for a file
+tools/comms_test_tool.cpp.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/comms_test_tool.dir/build.make CMakeFiles/comms_test_tool.dir/tools/comms_test_tool.cpp.s
+.PHONY : tools/comms_test_tool.cpp.s
+
 tools/vision_debug_viewer.o: tools/vision_debug_viewer.cpp.o
 .PHONY : tools/vision_debug_viewer.o
 
@@ -1239,10 +1367,12 @@ help:
 	@echo "... test"
 	@echo "... blackbox_inspect"
 	@echo "... calib_camera"
+	@echo "... calib_handeye"
 	@echo "... calib_handeye_verify"
 	@echo "... calib_imu_encoders"
 	@echo "... calib_latency"
 	@echo "... calib_preflight_check"
+	@echo "... comms_test_tool"
 	@echo "... real_aim_app"
 	@echo "... real_app_integration_tests"
 	@echo "... real_common"
@@ -1346,6 +1476,15 @@ help:
 	@echo "... tools/calib_camera.o"
 	@echo "... tools/calib_camera.i"
 	@echo "... tools/calib_camera.s"
+	@echo "... tools/calib_camera_quality.o"
+	@echo "... tools/calib_camera_quality.i"
+	@echo "... tools/calib_camera_quality.s"
+	@echo "... tools/calib_handeye.o"
+	@echo "... tools/calib_handeye.i"
+	@echo "... tools/calib_handeye.s"
+	@echo "... tools/calib_handeye_solver.o"
+	@echo "... tools/calib_handeye_solver.i"
+	@echo "... tools/calib_handeye_solver.s"
 	@echo "... tools/calib_handeye_verify.o"
 	@echo "... tools/calib_handeye_verify.i"
 	@echo "... tools/calib_handeye_verify.s"
@@ -1358,6 +1497,9 @@ help:
 	@echo "... tools/calib_preflight_check.o"
 	@echo "... tools/calib_preflight_check.i"
 	@echo "... tools/calib_preflight_check.s"
+	@echo "... tools/comms_test_tool.o"
+	@echo "... tools/comms_test_tool.i"
+	@echo "... tools/comms_test_tool.s"
 	@echo "... tools/vision_debug_viewer.o"
 	@echo "... tools/vision_debug_viewer.i"
 	@echo "... tools/vision_debug_viewer.s"

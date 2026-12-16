@@ -214,11 +214,12 @@ class MockTransport : public ByteTransport {
   std::atomic<int> fail_reads_{0};
 };
 
-bool test_protocol_codec_and_crc(const CalibConfig&) {
-  const char* check_str = "123456789";
-  CHECK(real_comms::crc16_ccitt(reinterpret_cast<const uint8_t*>(check_str), 9) == 0x29B1u);
+bool test_protocol_codec(const CalibConfig&) {
+  CHECK(real_comms::kFrameOverhead == 2);
+  CHECK(real_comms::kMcuToHostFrameSize == 74);
   CHECK(real_comms::kMcuToHostFrameSize == real_comms::kFrameOverhead + sizeof(McuToHostPayload));
-  CHECK(real_comms::kHostToMcuFrameSize == 24);
+  CHECK(real_comms::kHostToMcuFrameSize == 18);
+  CHECK(real_comms::kHostToMcuFrameSize == real_comms::kFrameOverhead + sizeof(HostToMcuPayload));
 
   McuToHostPayload p = make_payload();
   p.seq = 0x1234;
@@ -236,16 +237,16 @@ bool test_protocol_codec_and_crc(const CalibConfig&) {
   p.heat_remaining = 77.5f;
 
   const std::vector<uint8_t> frame = real_comms::encode_rx_frame(p);
-  CHECK(frame.size() == real_comms::kMcuToHostFrameSize);
-  CHECK(frame[0] == 0xA5 && frame[1] == 0x5A);
-  CHECK(frame[2] == real_comms::kMsgIdMcuToHost);
-  CHECK(frame[3] == static_cast<uint8_t>(sizeof(McuToHostPayload)));
-  CHECK(frame[4] == 0x34 && frame[5] == 0x12);  // little-endian seq
-  CHECK(frame[frame.size() - 2] == 0x0D && frame[frame.size() - 1] == 0x0A);
+  CHECK(frame.size() == 74);
+  CHECK(frame[0] == 0xA5);
+  CHECK(frame[1] == 0x34 && frame[2] == 0x12);  // little-endian seq at payload offset 0
+  CHECK(frame.back() == 0x5A);
 
   McuToHostPayload decoded{};
   CHECK(real_comms::decode_rx_frame(frame.data(), frame.size(), decoded));
   CHECK(payload_fields_equal(p, decoded));
+  CHECK(!real_comms::decode_rx_frame(frame.data(), frame.size() - 1, decoded));
+  CHECK(!real_comms::decode_rx_frame(nullptr, frame.size(), decoded));
 
   HostToMcuPayload tx{};
   tx.seq = 0x0102;
@@ -255,48 +256,38 @@ bool test_protocol_codec_and_crc(const CalibConfig&) {
   tx.pitch_cmd_rad = -0.3f;
   tx.reserved = 0;
   const std::vector<uint8_t> txf = real_comms::encode_tx_frame(tx);
-  CHECK(txf.size() == 24);
-  CHECK(txf[0] == 0xA5 && txf[1] == 0x5A && txf[2] == real_comms::kMsgIdHostToMcu &&
-        txf[3] == 16);
-  CHECK(txf[txf.size() - 2] == 0x0D && txf[txf.size() - 1] == 0x0A);
+  CHECK(txf.size() == 18);
+  CHECK(txf[0] == 0xA5);
+  CHECK(txf[1] == 0x02 && txf[2] == 0x01);
+  CHECK(txf.back() == 0x5A);
   HostToMcuPayload tx_decoded{};
   CHECK(real_comms::decode_tx_frame(txf.data(), txf.size(), tx_decoded));
   CHECK(tx_decoded.seq == tx.seq && tx_decoded.control_active == 1 && tx_decoded.fire == 1);
   CHECK(tx_decoded.yaw_cmd_rad == tx.yaw_cmd_rad && tx_decoded.pitch_cmd_rad == tx.pitch_cmd_rad);
   CHECK(tx_decoded.reserved == 0);
 
-  // Payload tamper -> CRC error.
+  // Header tamper -> decode rejects; parser emits no frame.
   {
     std::vector<uint8_t> bad = frame;
-    bad[4 + 5] ^= 0x01;
+    bad[0] = 0x5A;
+    CHECK(!real_comms::decode_rx_frame(bad.data(), bad.size(), decoded));
     StreamParser parser;
     parser.feed(bad);
     CHECK(parser.rx_frames_ok() == 0);
-    CHECK(parser.rx_crc_errors() == 1);
-    CHECK(parser.rx_eof_errors() == 0);
     McuToHostPayload out{};
     CHECK(!parser.pop_payload(out));
   }
-  // CRC byte tamper -> CRC error.
-  {
-    std::vector<uint8_t> bad = frame;
-    const std::size_t crc_off = 4 + sizeof(McuToHostPayload);
-    bad[crc_off] ^= 0x80;
-    StreamParser parser;
-    parser.feed(bad);
-    CHECK(parser.rx_frames_ok() == 0);
-    CHECK(parser.rx_crc_errors() == 1);
-    CHECK(parser.rx_eof_errors() == 0);
-  }
-  // EOF tamper -> EOF error, CRC still valid.
+  // EOF tamper -> decode rejects; parser counts one EOF error and no frame.
   {
     std::vector<uint8_t> bad = frame;
     bad[frame.size() - 1] ^= 0x01;
+    CHECK(!real_comms::decode_rx_frame(bad.data(), bad.size(), decoded));
     StreamParser parser;
     parser.feed(bad);
     CHECK(parser.rx_frames_ok() == 0);
-    CHECK(parser.rx_crc_errors() == 0);
     CHECK(parser.rx_eof_errors() == 1);
+    McuToHostPayload out{};
+    CHECK(!parser.pop_payload(out));
   }
   return true;
 }
@@ -310,8 +301,8 @@ bool test_stream_parser_fragmentation(const CalibConfig&) {
   }
 
   std::vector<uint8_t> stream;
-  // Leading noise including pseudo headers / stray 0xA5 bytes.
-  const std::vector<uint8_t> noise1 = {0x00, 0xA5, 0xA5, 0x5A, 0xAA, 0x00, 0x12, 0xA5};
+  // Leading noise including pseudo SOF bytes.
+  const std::vector<uint8_t> noise1 = {0x00, 0xA5, 0x11, 0x22, 0xA5, 0x33, 0x44, 0xA5};
   stream.insert(stream.end(), noise1.begin(), noise1.end());
   const auto f0 = real_comms::encode_rx_frame(sent[0]);
   stream.insert(stream.end(), f0.begin(), f0.end());
@@ -340,9 +331,18 @@ bool test_stream_parser_fragmentation(const CalibConfig&) {
     CHECK(payload_fields_equal(got[i], sent[i]));
   }
   CHECK(parser.rx_frames_ok() == 3);
-  CHECK(parser.rx_crc_errors() == 0);
-  CHECK(parser.rx_eof_errors() == 0);
   CHECK(parser.pending_frames() == 0);
+
+  // Clean back-to-back frames must parse with zero EOF errors.
+  StreamParser clean;
+  clean.feed(f0);
+  clean.feed(f1);
+  clean.feed(f2);
+  const auto clean_got = clean.take_payloads();
+  CHECK(clean_got.size() == 3);
+  CHECK(clean_got[0].seq == 100 && clean_got[1].seq == 101 && clean_got[2].seq == 102);
+  CHECK(clean.rx_frames_ok() == 3);
+  CHECK(clean.rx_eof_errors() == 0);
   return true;
 }
 
@@ -599,7 +599,6 @@ bool test_comms_manager_loopback(const CalibConfig& base) {
 
   CommsStats stats = mgr.get_stats();
   CHECK(stats.rx_frames_ok >= 1);
-  CHECK(stats.rx_crc_errors == 0);
   CHECK(stats.rx_eof_errors == 0);
   CHECK(stats.tx_frames_sent == 1);
   CHECK(stats.tx_errors == 0);
@@ -645,7 +644,7 @@ int main(int argc, char** argv) {
     bool (*fn)(const CalibConfig&);
   };
   const Case cases[] = {
-      {"protocol_codec_and_crc", test_protocol_codec_and_crc},
+      {"protocol_codec", test_protocol_codec},
       {"stream_parser_fragmentation", test_stream_parser_fragmentation},
       {"calibrator_imu_transform", test_calibrator_imu_transform},
       {"calibrator_attitude_signs", test_calibrator_attitude_signs},

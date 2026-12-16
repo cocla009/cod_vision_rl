@@ -11,8 +11,8 @@
 ### 1.1 模块定位与硬约束
 
 `real_comms` 是主机与电控下位机（STM32 / C 板）之间的**唯一字节流边界**，负责两件事：
-1. **RX 链路（后台线程，目标 1000 Hz）**：从串口 / USB-CDC 异步读取字节流 → 帧头/帧尾同步与 CRC16 校验 → **在模块内部完成全部 IMU 外参旋转、去偏缩放、向心加速度差值补偿、编码器符号与零偏、弹速异常过滤** → 写入 `RobotState` 最新帧信箱。
-2. **TX 链路（主循环非阻塞调用，100 Hz）**：将 `GimbalCommand` 打包为二进制控制帧并带 CRC16 写入串口；断线时支持后台自动重连。
+1. **RX 链路（后台线程，目标 1000 Hz）**：从串口 / USB-CDC 异步读取字节流 → `0xA5` 帧头 / `0x5A` 帧尾定长同步解包 → **在模块内部完成全部 IMU 外参旋转、去偏缩放、向心加速度差值补偿、编码器符号与零偏、弹速异常过滤** → 写入 `RobotState` 最新帧信箱。
+2. **TX 链路（主循环非阻塞调用，100 Hz）**：将 `GimbalCommand` 打包为极简二进制控制帧（`0xA5` + 16 B 载荷 + `0x5A`）写入串口；断线时支持后台自动重连。
 
 - **坐标系隔离红线**：离开 `real_comms` 进入主循环的 `RobotState`，必须已全部变换到**标准 Z-up `pitch_link` body 系**（`+X` 前、`+Y` 左、`+Z` 上、`+yaw` CCW、`+pitch` 向上）。
 - **单向依赖（C-01）**：`real_comms` **只允许**依赖 `real_common` 与 POSIX/C++ 标准库（零 OpenCV / ORT / OpenVINO 依赖）。
@@ -22,7 +22,7 @@
 ```mermaid
 flowchart LR
     MCU["下位机 MCU\n(UART / USB-CDC\n1000 Hz RX / 100 Hz TX)"] <--> TR["ByteTransport\n(SerialTransport / MockTransport)"]
-    TR -->|"原始字节流"| PARSER["FrameCodec / StreamParser\n头帧 0xA5 0x5A + CRC16 + 尾帧 0x0D 0x0A"]
+    TR -->|"原始字节流"| PARSER["FrameCodec / StreamParser\n极简帧封 0xA5 + payload + 0x5A"]
     PARSER -->|"McuToHostPayload"| CAL["SensorCalibrator\nIMU旋转/去偏/向心补偿\n编码器符号与零偏 + 弹速过滤"]
     CAL -->|"RobotState (body系)"| BOX["最新帧信箱\n(std::mutex, <1µs)"]
     CMD["GimbalCommand (100 Hz)"] --> ENC["FrameCodec::encode_tx"]
@@ -33,22 +33,17 @@ flowchart LR
 
 ### 1.2 自定二进制通信协议（小端序 Little-Endian）
 
-协议采用极简定长二进制帧，STM32 下位机仅需 `memcpy` + 查表 CRC16 即可收发。
+协议采用极简定长二进制帧（1 字节帧头 + 定长小端结构体 + 1 字节帧尾），STM32 下位机仅需单次 `memcpy` 即可收发，零校验开销。
 
-#### 通用帧封装格式
+#### 通用帧封装格式（`kFrameOverhead = 2` 字节）
 
 | 字节偏移 | 字段 | 类型 | 固定值 / 说明 |
 | :---: | --- | --- | --- |
-| `0` | `sof0` | `uint8_t` | `0xA5`（帧头字节 0） |
-| `1` | `sof1` | `uint8_t` | `0x5A`（帧头字节 1） |
-| `2` | `msg_id` | `uint8_t` | `0x01` = `MCU_TO_HOST`（状态上行）；`0x02` = `HOST_TO_MCU`（指令下行） |
-| `3` | `payload_len` | `uint8_t` | 有效载荷字节数（`MCU_TO_HOST = 72`，`HOST_TO_MCU = 16`） |
-| `4..4+L-1` | `payload` | `uint8_t[L]` | 小端序定长结构体（无隐式对齐填充） |
-| `4+L..5+L` | `crc16` | `uint16_t` | **CRC16-CCITT**（poly `0x1021`, init `0xFFFF`, refIn/refOut=`false`, xorOut=`0x0000`），覆盖范围 `bytes[0 .. 4+L-1]`（含帧头与 payload） |
-| `6+L` | `eof0` | `uint8_t` | `0x0D`（帧尾字节 0） |
-| `7+L` | `eof1` | `uint8_t` | `0x0A`（帧尾字节 1） |
+| `0` | `sof` | `uint8_t` | `0xA5`（1 字节帧头 `kSof`） |
+| `1..L` | `payload` | `uint8_t[L]` | 小端序定长结构体（无隐式对齐填充；`MCU_TO_HOST = 72 B`，`HOST_TO_MCU = 16 B`） |
+| `L+1` | `eof` | `uint8_t` | `0x5A`（1 字节帧尾 `kEof`） |
 
-#### 上行载荷：`McuToHostPayload`（`msg_id = 0x01`，72 字节，总帧长 80 字节）
+#### 上行载荷：`McuToHostPayload`（72 字节，总帧长 74 字节）
 
 ```cpp
 #pragma pack(push, 1)
@@ -80,7 +75,7 @@ struct McuToHostPayload {
 static_assert(sizeof(McuToHostPayload) == 72);
 ```
 
-#### 下行载荷：`HostToMcuPayload`（`msg_id = 0x02`，16 字节，总帧长 24 字节）
+#### 下行载荷：`HostToMcuPayload`（16 字节，总帧长 18 字节）
 
 ```cpp
 #pragma pack(push, 1)
@@ -96,7 +91,7 @@ struct HostToMcuPayload {
 static_assert(sizeof(HostToMcuPayload) == 16);
 ```
 
-> **波特率余量核对**：`921600 bps`（8N1 约 `92.16 KB/s`）；上行 `80 B × 1000 Hz = 80 KB/s`，下行 `24 B × 100 Hz = 2.4 KB/s`（全双工独立方向），带宽满足要求；若使用 `usb_cdc`（虚拟串口）实际吞吐更高。
+> **波特率余量核对**：`921600 bps`（8N1 约 `92.16 KB/s`）；上行 `74 B × 1000 Hz = 74 KB/s`，下行 `18 B × 100 Hz = 1.8 KB/s`（全双工独立方向），带宽余量充足；若使用 `usb_cdc`（虚拟串口）实际吞吐更高。
 
 ---
 
@@ -135,7 +130,7 @@ static_assert(sizeof(HostToMcuPayload) == 16);
 
 ```text
 REAL/src/comms/
-├── protocol.hpp/.cpp           # 帧封装、CRC16-CCITT、流式解码器 StreamParser、encode_rx/encode_tx
+├── protocol.hpp/.cpp           # 极简帧封装（0xA5 + payload + 0x5A）、流式解码器 StreamParser、encode_rx/encode_tx
 ├── sensor_calibrator.hpp/.cpp  # IMU 外参/去偏/向心补偿、四元数->yaw/pitch/g_body、编码器、弹速过滤
 ├── transport.hpp               # 抽象字节流接口 ByteTransport（open/close/read/write）
 ├── serial_transport.hpp/.cpp   # Linux POSIX termios 串口 / USB-CDC 实现（含非阻塞超时读）
@@ -147,7 +142,6 @@ namespace real_comms {
 
 struct CommsStats {
   uint64_t rx_frames_ok = 0;
-  uint64_t rx_crc_errors = 0;
   uint64_t rx_eof_errors = 0;
   uint64_t tx_frames_sent = 0;
   uint64_t tx_errors = 0;
@@ -225,15 +219,15 @@ class CommsManager {
    ```
 4. **优雅停机顺序**：
    - 退出主循环后，先向 `comms.send_command(GimbalCommand{false, 0, 0, false})` 下发一帧**释放控制 + 停火**安全包；
-   - 依次调用 `blackbox.stop()` → `vision.stop()` → `comms.stop()`，并打印运行摘要（总拍数、推理延迟 P50/P99、黑匣子写入/丢帧、通信收发与 CRC 错误计数）。
+   - 依次调用 `blackbox.stop()` → `vision.stop()` → `comms.stop()`，并打印运行摘要（总拍数、推理延迟 P50/P99、黑匣子写入/丢帧、通信收发与帧尾错误计数）。
 
 ---
 
 ## 第三部分：单元测试与集成验收清单
 
 ### 3.1 `tests/test_comms_module.cpp`（CTest: `comms_module`）
-1. **协议编解码与 CRC16 单测**：验证 `MCU_TO_HOST`（80 B）与 `HOST_TO_MCU`（24 B）打包/解包字节级一致；篡改任意 1 字节 payload 或 CRC 后确认被拒且 `rx_crc_errors` 递增；篡改尾帧确认 `rx_eof_errors` 递增。
-2. **流式粘包/断包/垃圾前缀恢复单测**：在两帧有效包前后注入随机噪声字节（含伪 `0xA5`）并按每次 1~7 字节碎片喂给 `StreamParser`，验证准确恢复全部有效帧。
+1. **协议编解码单测**：验证 `MCU_TO_HOST`（74 B：`0xA5 + 72B + 0x5A`）与 `HOST_TO_MCU`（18 B：`0xA5 + 16B + 0x5A`）打包/解包字节级一致；篡改帧头或帧尾确认被拒且 `rx_eof_errors` 递增。
+2. **流式粘包/断包/垃圾前缀恢复单测**：在两帧有效包前后注入噪声字节（含伪 `0xA5`）并按每次 1~7 字节碎片喂给 `StreamParser`，验证准确恢复全部有效帧。
 3. **IMU 外参旋转、去偏缩放与向心差值补偿单测**：给定非单位 `R_pitch_from_imu`、非零 bias/scale、`gyro` 与 `r_imu_true != r_imu_baked`，解析核对 `gyro_body_rads` 与 `accel_sf_body_ms2` 误差 `< 1e-5`。
 4. **四元数与欧拉角/重力向量符号单测**：分别输入水平静止、绕 Z 逆时针转 +30°（`+yaw`）、抬头 +20°（`+pitch`）四元数，验证 `yaw_imu_rad ≈ +30°`、`pitch_imu_rad ≈ +20°`、`g_body ≈ [-sin(20°), 0, -cos(20°)]`；同时验证 `quat_valid == 0` 时的回退一致性。
 5. **编码器变换与弹速异常过滤单测**：验证 `sign` 与 `zero_offset` 变换及 `yaw_enc` `wrap_pi`；验证 `v_prev_ms = 0.0` 或 `99.0` 时保持上次合法弹速（首包异常回退 `24.5`）。
@@ -242,5 +236,5 @@ class CommsManager {
 ### 3.2 `tests/test_app_integration.cpp`（CTest: `app_integration`）
 - 串联真实 `real_vision`（离线合成检测输入）+ `real_comms`（`MockTransport` 喂入 1000 Hz 姿态流）+ `real_policy`（真实 ONNX 或 Mock）+ `real_control` + `real_telemetry`（临时目录 `.bbx` 落盘），闭环运行 30 拍，验证：
   - 全链路无崩溃、所有输出有限；
-  - `comms` 成功收到 30 帧合法 `HOST_TO_MCU` 指令包（CRC16 全过）；
+  - `comms` 成功收到 30 帧合法 `HOST_TO_MCU` 指令包（18 B 帧头/帧尾全过）；
   - `.bbx` 文件可读回 30 帧且帧号/时间戳单调递增。

@@ -23,6 +23,8 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include "calib_camera_quality.hpp"
+#include "calib_handeye_solver.hpp"
 #include "common/calib_config.hpp"
 #include "common/types.hpp"
 #include "telemetry/blackbox_logger.hpp"
@@ -248,7 +250,121 @@ bool generate_chessboard_images(const std::filesystem::path& dir, double& true_f
   return true;
 }
 
+cv::Mat make_checker_texture(int cols, int rows, int tile) {
+  cv::Mat tex((rows + 1) * tile, (cols + 1) * tile, CV_8UC3);
+  for (int r = 0; r <= rows; ++r) {
+    for (int c = 0; c <= cols; ++c) {
+      const bool white = ((r + c) % 2 == 0);
+      tex(cv::Rect(c * tile, r * tile, tile, tile))
+          .setTo(white ? cv::Scalar(255, 255, 255) : cv::Scalar(0, 0, 0));
+    }
+  }
+  return tex;
+}
+
+cv::Mat warp_board_to_quad(const cv::Mat& tex, const cv::Size& img_size,
+                           const std::array<cv::Point2f, 4>& dst) {
+  const std::vector<cv::Point2f> src = {
+      cv::Point2f(0.0f, 0.0f),
+      cv::Point2f(static_cast<float>(tex.cols), 0.0f),
+      cv::Point2f(static_cast<float>(tex.cols), static_cast<float>(tex.rows)),
+      cv::Point2f(0.0f, static_cast<float>(tex.rows)),
+  };
+  const std::vector<cv::Point2f> dst_vec(dst.begin(), dst.end());
+  const cv::Mat H = cv::getPerspectiveTransform(src, dst_vec);
+  cv::Mat img;
+  cv::warpPerspective(tex, img, H, img_size, cv::INTER_LINEAR, cv::BORDER_CONSTANT,
+                      cv::Scalar(255, 255, 255));
+  return img;
+}
+
+bool test_camera_quality_grading() {
+  const cv::Mat tex = make_checker_texture(9, 6, 100);
+  const cv::Size img_size(1280, 960);
+  const std::array<cv::Point2f, 4> large_quad = {
+      cv::Point2f(200.0f, 160.0f), cv::Point2f(1000.0f, 120.0f),
+      cv::Point2f(1080.0f, 840.0f), cv::Point2f(140.0f, 810.0f)};
+  const cv::Mat good = warp_board_to_quad(tex, img_size, large_quad);
+  const cv::Size board(9, 6);
+
+  const FrameQualityResult q_good = evaluate_chessboard_frame(good, board, {});
+  std::cout << "[INFO] quality good: found=" << q_good.found
+            << " grade=" << static_cast<int>(q_good.grade)
+            << " sharp=" << q_good.sharpness << " area=" << q_good.area_ratio
+            << " margin=" << q_good.min_margin_ratio << " skew=" << q_good.skew
+            << " reason=" << q_good.reason << "\n";
+  CHECK(q_good.found);
+  CHECK(q_good.grade == FrameQualityGrade::EXCELLENT);
+  CHECK(q_good.can_save);
+  CHECK(q_good.sharpness >= 120.0);
+  CHECK(q_good.area_ratio >= 0.10 && q_good.area_ratio <= 0.55);
+  CHECK(q_good.min_margin_ratio >= 0.03);
+  CHECK(q_good.skew >= 0.08);
+
+  // Duplicate frame against history -> POOR / DUPLICATE.
+  std::vector<SavedBoardSample> history = {q_good.sample};
+  const FrameQualityResult q_dup = evaluate_chessboard_frame(good, board, history);
+  CHECK(q_dup.found);
+  CHECK(q_dup.grade == FrameQualityGrade::POOR);
+  CHECK(!q_dup.can_save);
+  CHECK(q_dup.reason == "DUPLICATE");
+
+  // Strong Gaussian blur -> POOR / BLURRY.
+  cv::Mat blurred;
+  cv::GaussianBlur(good, blurred, cv::Size(21, 21), 7.0);
+  const FrameQualityResult q_blur = evaluate_chessboard_frame(blurred, board, {});
+  std::cout << "[INFO] quality blurred: found=" << q_blur.found
+            << " grade=" << static_cast<int>(q_blur.grade)
+            << " sharp=" << q_blur.sharpness << " reason=" << q_blur.reason << "\n";
+  CHECK(q_blur.grade == FrameQualityGrade::POOR);
+  CHECK(!q_blur.can_save);
+  // Heavy blur may either be detected then rejected as BLURRY or fall below
+  // detection entirely (NO_BOARD); both must be POOR and non-saveable.
+  CHECK(q_blur.reason == "BLURRY" || q_blur.reason == "NO_BOARD");
+
+  // Tiny board (< 3% image area) -> POOR / TOO_SMALL.
+  const std::array<cv::Point2f, 4> tiny_quad = {
+      cv::Point2f(530.0f, 403.0f), cv::Point2f(750.0f, 403.0f),
+      cv::Point2f(750.0f, 557.0f), cv::Point2f(530.0f, 557.0f)};
+  const cv::Mat tiny = warp_board_to_quad(tex, img_size, tiny_quad);
+  const FrameQualityResult q_tiny = evaluate_chessboard_frame(tiny, board, {});
+  std::cout << "[INFO] quality tiny: found=" << q_tiny.found
+            << " grade=" << static_cast<int>(q_tiny.grade)
+            << " area=" << q_tiny.area_ratio << " reason=" << q_tiny.reason << "\n";
+  CHECK(q_tiny.found);
+  CHECK(q_tiny.area_ratio < 0.03);
+  CHECK(q_tiny.grade == FrameQualityGrade::POOR);
+  CHECK(!q_tiny.can_save);
+  CHECK(q_tiny.reason == "TOO_SMALL");
+
+  // Pure black image -> NO_BOARD.
+  const cv::Mat black(img_size, CV_8UC3, cv::Scalar(0, 0, 0));
+  const FrameQualityResult q_black = evaluate_chessboard_frame(black, board, {});
+  CHECK(!q_black.found);
+  CHECK(q_black.grade == FrameQualityGrade::POOR);
+  CHECK(!q_black.can_save);
+  CHECK(q_black.reason == "NO_BOARD");
+
+  // HUD draw must not crash and must preserve image size/type.
+  cv::Mat canvas = good.clone();
+  const cv::Size before = canvas.size();
+  const int before_type = canvas.type();
+  std::array<int, 9> grid_counts{};
+  grid_counts.fill(0);
+  grid_counts[0] = 1;
+  grid_counts[4] = 2;
+  draw_capture_hud(canvas, q_good, 3, 20, grid_counts, "SAVED: calib_0001.png");
+  CHECK(canvas.size() == before);
+  CHECK(canvas.type() == before_type);
+
+  std::cout << "[PASS] tools/calib_camera_quality grades EXCELLENT/DUPLICATE/BLUR/"
+               "TOO_SMALL/NO_BOARD + HUD\n";
+  return true;
+}
+
 bool test_camera(const std::string& tool_dir, const std::string& /*config_path*/) {
+  CHECK(test_camera_quality_grading());
+
   TempDir tmp;
   const std::filesystem::path images_dir = tmp.path / "images";
   std::error_code ec;
@@ -260,7 +376,7 @@ bool test_camera(const std::string& tool_dir, const std::string& /*config_path*/
   const auto exe = tool_exe(tool_dir, "calib_camera");
   std::string out;
   const int rc = run_tool(exe,
-                          {"--images-dir", images_dir.string(),
+                          {"--mode", "calibrate", "--images-dir", images_dir.string(),
                            "--cols", "9", "--rows", "6", "--square-mm", "25",
                            "--max-rms-px", "0.5"},
                           &out);
@@ -279,8 +395,10 @@ bool test_camera(const std::string& tool_dir, const std::string& /*config_path*/
   CHECK(std::fabs(fy - true_fy) / true_fy < 0.05);
   CHECK(out.find("resolution_px:") != std::string::npos);
   CHECK(out.find("width_px:") == std::string::npos);
+  CHECK(out.find("--- per-image reprojection RMS ---") != std::string::npos);
+  CHECK(out.find("[RMS]") != std::string::npos);
   std::cout << "[PASS] tools/calib_camera synthetic chessboard RMS=" << rms
-            << " fx=" << fx << " fy=" << fy << " resolution_px=yes\n";
+            << " fx=" << fx << " fy=" << fy << " resolution_px=yes per_image_rms=yes\n";
   return true;
 }
 
@@ -324,7 +442,26 @@ bool test_imu_encoders(const std::string& tool_dir, const std::string& config_pa
     CHECK(near(yaw_zero, 0.1234, 1e-4));
     CHECK(near(pitch_zero, -0.0456, 1e-4));
   }
-  std::cout << "[PASS] tools/calib_imu_encoders offline static + zero-offset\n";
+  {
+    std::string out;
+    const int rc = run_tool(exe,
+                            {"--config", config_path, "--mode", "check-signs",
+                             "--offline-demo"},
+                            &out);
+    if (rc != 0) std::cerr << "calib_imu_encoders check-signs output:\n" << out << "\n";
+    CHECK(rc == 0);
+    CHECK(out.find("[Step 1/3 DONE]") != std::string::npos);
+    CHECK(out.find("[Step 2/3 DONE]") != std::string::npos);
+    CHECK(out.find("[Step 3/3 DONE]") != std::string::npos);
+    CHECK(out.find("[OK] yaw_imu") != std::string::npos);
+    CHECK(out.find("[OK] yaw_enc") != std::string::npos);
+    CHECK(out.find("[OK] pitch_imu") != std::string::npos);
+    CHECK(out.find("[OK] pitch_enc") != std::string::npos);
+    CHECK(out.find("[OK] g_body.x") != std::string::npos);
+    CHECK(count_substr(out, "[OK]") == 5);
+  }
+  std::cout << "[PASS] tools/calib_imu_encoders offline static + zero-offset + check-signs "
+               "wizard\n";
   return true;
 }
 
@@ -594,6 +731,320 @@ bool test_calib_latency(const std::string& tool_dir, const std::string& config_p
   return true;
 }
 
+bool test_comms_test_tool(const std::string& tool_dir, const std::string& config_path) {
+  const auto exe = tool_exe(tool_dir, "comms_test_tool");
+
+  std::string out_ones;
+  const int rc_ones = run_tool(
+      exe, {"--config", config_path, "--offline-demo", "--offline-fault", "none",
+            "--tx-pattern", "ones", "--duration-s", "0.15"},
+      &out_ones);
+  if (rc_ones != 0) std::cerr << "comms_test_tool ones output:\n" << out_ones << "\n";
+  CHECK(rc_ones == 0);
+  CHECK(out_ones.find("[RX OK]") != std::string::npos);
+  CHECK(out_ones.find("[SELF-CHECK]") != std::string::npos);
+  CHECK(out_ones.find("PASS") != std::string::npos);
+  CHECK(out_ones.find("enemy_color=") != std::string::npos);
+  CHECK(out_ones.find("flags=0x") != std::string::npos);
+  CHECK(out_ones.find("quat_wxyz=") != std::string::npos);
+  CHECK(out_ones.find("gyro_raw=") != std::string::npos);
+  CHECK(out_ones.find("accel_raw=") != std::string::npos);
+  CHECK(out_ones.find("v_prev=") != std::string::npos);
+  CHECK(out_ones.find("[WARN] TX fire=1 enabled!") != std::string::npos);
+
+  std::string out_raw;
+  const int rc_raw = run_tool(
+      exe, {"--config", config_path, "--offline-demo", "--offline-fault", "none",
+            "--tx-pattern", "raw-ones", "--raw-hex", "--duration-s", "0.15"},
+      &out_raw);
+  if (rc_raw != 0) std::cerr << "comms_test_tool raw-ones output:\n" << out_raw << "\n";
+  CHECK(rc_raw == 0);
+  CHECK(out_raw.find("[RX OK]") != std::string::npos);
+  CHECK(out_raw.find("tx_hex(18B)=") != std::string::npos);
+  CHECK(out_raw.find("01 01 01 01") != std::string::npos);
+  CHECK(out_raw.find("rx_hex(") != std::string::npos);
+  CHECK(out_raw.find("[SELF-CHECK]") != std::string::npos);
+  CHECK(out_raw.find("PASS") != std::string::npos);
+
+  const struct {
+    const char* fault;
+    const char* expected_tag;
+  } fault_cases[] = {
+      {"silence", "[DIAG][RX_SILENCE]"},
+      {"no-sof", "[DIAG][NO_SOF]"},
+      {"bad-eof", "[DIAG][EOF_ERROR]"},
+  };
+  for (const auto& fc : fault_cases) {
+    std::string out;
+    const int rc = run_tool(
+        exe, {"--config", config_path, "--offline-demo", "--offline-fault", fc.fault,
+              "--duration-s", "0.25"},
+        &out);
+    if (rc == 0 || out.find(fc.expected_tag) == std::string::npos) {
+      std::cerr << "comms_test_tool fault=" << fc.fault << " rc=" << rc
+                << " output:\n" << out << "\n";
+    }
+    CHECK(rc == 1);
+    CHECK(out.find(fc.expected_tag) != std::string::npos);
+  }
+
+  std::cout << "[PASS] tools/comms_test_tool offline ones/raw-ones + RX_SILENCE/NO_SOF/"
+               "EOF_ERROR diagnostics\n";
+  return true;
+}
+
+Eigen::Matrix3d handeye_rot_zyx(double roll_deg, double pitch_deg, double yaw_deg) {
+  const double d2r = 3.14159265358979323846 / 180.0;
+  return (Eigen::AngleAxisd(yaw_deg * d2r, Eigen::Vector3d::UnitZ()) *
+          Eigen::AngleAxisd(pitch_deg * d2r, Eigen::Vector3d::UnitY()) *
+          Eigen::AngleAxisd(roll_deg * d2r, Eigen::Vector3d::UnitX()))
+      .toRotationMatrix();
+}
+
+double handeye_angle_deg(const Eigen::Matrix3d& R_a, const Eigen::Matrix3d& R_b) {
+  const Eigen::Matrix3d d = R_a.transpose() * R_b;
+  const double c = std::clamp(0.5 * (d.trace() - 1.0), -1.0, 1.0);
+  return std::acos(c) * 180.0 / 3.14159265358979323846;
+}
+
+bool write_temp_handeye_config(const std::filesystem::path& src_config,
+                               const std::filesystem::path& dst_config) {
+  std::ifstream in(src_config);
+  if (!in.is_open()) return false;
+  std::ofstream out(dst_config);
+  if (!out.is_open()) return false;
+  std::string line;
+  while (std::getline(in, line)) {
+    auto replace_key = [&](const std::string& key, const std::string& value) {
+      const std::size_t pos = line.find(key);
+      if (pos == std::string::npos) return;
+      const std::size_t first_non_space = line.find_first_not_of(" \t");
+      if (first_non_space != pos) return;
+      line = line.substr(0, pos) + key + " " + value;
+    };
+    replace_key("fx:", "900.0");
+    replace_key("fy:", "900.0");
+    replace_key("cx:", "640.0");
+    replace_key("cy:", "480.0");
+    replace_key("k1:", "0.0");
+    replace_key("k2:", "0.0");
+    replace_key("p1:", "0.0");
+    replace_key("p2:", "0.0");
+    replace_key("k3:", "0.0");
+    out << line << "\n";
+  }
+  return out.good();
+}
+
+bool generate_handeye_dataset(const std::filesystem::path& data_dir,
+                              const Eigen::Matrix3d& R_true) {
+  constexpr int kCols = 7;
+  constexpr int kRows = 5;
+  constexpr double kSquareM = 0.025;
+  constexpr int kTilePx = 100;
+  constexpr double kFx = 900.0;
+  constexpr double kFy = 900.0;
+  constexpr double kCx = 640.0;
+  constexpr double kCy = 480.0;
+  const int tex_w = (kCols + 1) * kTilePx;
+  const int tex_h = (kRows + 1) * kTilePx;
+  const cv::Mat tex = make_checker_texture(kCols, kRows, kTilePx);
+
+  const Eigen::Vector3d board_center(
+      static_cast<double>(kCols - 1) * kSquareM * 0.5,
+      static_cast<double>(kRows - 1) * kSquareM * 0.5, 0.0);
+  const Eigen::Vector3d target(0.0, 0.0, 0.55);
+  const Eigen::Matrix3d W_const = R_true;
+
+  struct GimbalPose {
+    double yaw_deg;
+    double pitch_deg;
+  };
+  const std::array<GimbalPose, 10> poses = {{
+      {0.0, 0.0},    {-25.0, 0.0},  {25.0, 0.0},   {0.0, -15.0},  {0.0, 15.0},
+      {-18.0, -12.0}, {18.0, -12.0}, {-18.0, 12.0}, {18.0, 12.0}, {12.0, -5.0},
+  }};
+
+  const std::filesystem::path csv_path = data_dir / "samples.csv";
+  std::ofstream csv(csv_path);
+  if (!csv.is_open()) return false;
+  csv << "image_file,qw,qx,qy,qz,yaw_imu_rad,pitch_imu_rad,flags\n";
+  csv << std::setprecision(10);
+
+  const double d2r = 3.14159265358979323846 / 180.0;
+  for (std::size_t idx = 0; idx < poses.size(); ++idx) {
+    const double yaw_rad = poses[idx].yaw_deg * d2r;
+    const double pitch_rad = poses[idx].pitch_deg * d2r;
+    const Eigen::Matrix3d P =
+        (Eigen::AngleAxisd(yaw_rad, Eigen::Vector3d::UnitZ()) *
+         Eigen::AngleAxisd(-pitch_rad, Eigen::Vector3d::UnitY()))
+            .toRotationMatrix();
+    const Eigen::Matrix3d C = R_true.transpose() * P.transpose() * W_const;
+    const Eigen::Vector3d tvec = target - C * board_center;
+
+    auto project = [&](double x, double y, double z) -> cv::Point2f {
+      const Eigen::Vector3d pc = C * Eigen::Vector3d(x, y, z) + tvec;
+      const double zc = pc.z();
+      const double u = kFx * pc.x() / zc + kCx;
+      const double v = kFy * pc.y() / zc + kCy;
+      return cv::Point2f(static_cast<float>(u), static_cast<float>(v));
+    };
+
+    const double sq = kSquareM;
+    const std::vector<cv::Point2f> src = {
+        cv::Point2f(0.0f, 0.0f),
+        cv::Point2f(static_cast<float>(tex_w), 0.0f),
+        cv::Point2f(static_cast<float>(tex_w), static_cast<float>(tex_h)),
+        cv::Point2f(0.0f, static_cast<float>(tex_h)),
+    };
+    const std::vector<cv::Point2f> dst = {
+        project(-sq, -sq, 0.0),
+        project(kCols * sq, -sq, 0.0),
+        project(kCols * sq, kRows * sq, 0.0),
+        project(-sq, kRows * sq, 0.0),
+    };
+    const cv::Mat H = cv::getPerspectiveTransform(src, dst);
+    cv::Mat img;
+    cv::warpPerspective(tex, img, H, cv::Size(1280, 960), cv::INTER_LINEAR,
+                        cv::BORDER_CONSTANT, cv::Scalar(255, 255, 255));
+    std::ostringstream name_ss;
+    name_ss << "sample_" << std::setw(4) << std::setfill('0') << (idx + 1) << ".png";
+    const std::string filename = name_ss.str();
+    if (!cv::imwrite((data_dir / filename).string(), img)) return false;
+
+    const Eigen::Quaterniond q(P);
+    csv << filename << "," << q.w() << "," << q.x() << "," << q.y()
+        << "," << q.z() << "," << yaw_rad << "," << pitch_rad << ",7\n";
+  }
+  return csv.good();
+}
+
+bool test_calib_handeye(const std::string& tool_dir, const std::string& config_path) {
+  const Eigen::Matrix3d R_nom = (Eigen::Matrix3d() << 0.0, 0.0, 1.0, -1.0, 0.0, 0.0,
+                                 0.0, -1.0, 0.0)
+                                    .finished();
+  const double truth_roll = 2.5;
+  const double truth_pitch = -1.8;
+  const double truth_yaw = 3.2;
+  const Eigen::Matrix3d R_delta =
+      handeye_rot_zyx(truth_roll, truth_pitch, truth_yaw);
+  const Eigen::Matrix3d R_true = R_delta * R_nom;
+
+  // 8.1 pure solver unit test.
+  {
+    const double d2r = 3.14159265358979323846 / 180.0;
+    const Eigen::Matrix3d W_const =
+        (Eigen::AngleAxisd(0.12, Eigen::Vector3d::UnitZ()) *
+         Eigen::AngleAxisd(-0.05, Eigen::Vector3d::UnitY()))
+            .toRotationMatrix();
+    std::vector<real_tools::HandEyeSample> samples;
+    for (int i = 0; i < 15; ++i) {
+      const int yi = i / 3;
+      const int pi = i % 3;
+      const double yaw_deg = -30.0 + 15.0 * yi;
+      const double pitch_deg = -20.0 + 20.0 * pi;
+      Eigen::Matrix3d P =
+          (Eigen::AngleAxisd(yaw_deg * d2r, Eigen::Vector3d::UnitZ()) *
+           Eigen::AngleAxisd(-pitch_deg * d2r, Eigen::Vector3d::UnitY()))
+              .toRotationMatrix();
+      Eigen::Matrix3d C = R_true.transpose() * P.transpose() * W_const;
+      const Eigen::Vector3d axis_p =
+          Eigen::Vector3d(std::cos(0.7 * i), std::sin(1.1 * i), 0.4 * std::sin(0.3 * i))
+              .normalized();
+      const Eigen::Vector3d axis_c =
+          Eigen::Vector3d(std::sin(0.5 * i + 0.2), -std::cos(0.9 * i + 0.1),
+                          0.5 * std::cos(0.4 * i))
+              .normalized();
+      P = Eigen::AngleAxisd(0.05 * d2r, axis_p).toRotationMatrix() * P;
+      C = Eigen::AngleAxisd(0.05 * d2r, axis_c).toRotationMatrix() * C;
+      real_tools::HandEyeSample sample;
+      sample.R_world_from_pitch = P;
+      sample.R_cam_from_board = C;
+      samples.push_back(sample);
+    }
+    const real_tools::HandEyeResult result = real_tools::solve_handeye_rotation(samples);
+    if (!result.ok) std::cerr << "solver error: " << result.error_msg << "\n";
+    CHECK(result.ok);
+    const Eigen::Matrix3d R_est = result.R_pitch_from_camera;
+    const double recover_err_deg = handeye_angle_deg(R_true, R_est);
+    const double ortho_err =
+        (R_est.transpose() * R_est - Eigen::Matrix3d::Identity()).norm();
+    const double det = R_est.determinant();
+    std::cout << "[INFO] handeye solver: recover_err=" << recover_err_deg
+              << " deg ortho_err=" << ortho_err << " det=" << det
+              << " rot_rms_deg=" << result.rot_rms_deg
+              << " used_pairs=" << result.used_pairs
+              << " mount(roll,pitch,yaw)=(" << result.mount_roll_deg << ","
+              << result.mount_pitch_deg << "," << result.mount_yaw_deg << ")\n";
+    CHECK(recover_err_deg < 0.25);
+    CHECK(ortho_err < 1e-10);
+    CHECK(det > 0.9999);
+    CHECK(result.per_sample_rot_err_deg.size() == 15);
+    CHECK(result.used_pairs >= 3);
+    CHECK(result.rot_rms_deg >= 0.0 && std::isfinite(result.rot_rms_deg));
+    CHECK(near(result.mount_roll_deg, truth_roll, 0.5));
+    CHECK(near(result.mount_pitch_deg, truth_pitch, 0.5));
+    CHECK(near(result.mount_yaw_deg, truth_yaw, 0.5));
+
+    std::vector<real_tools::HandEyeSample> too_few(samples.begin(), samples.begin() + 3);
+    CHECK(!real_tools::solve_handeye_rotation(too_few).ok);
+
+    std::vector<real_tools::HandEyeSample> single_axis;
+    for (int i = 0; i < 8; ++i) {
+      const Eigen::Matrix3d P =
+          Eigen::AngleAxisd((10.0 * i) * d2r, Eigen::Vector3d::UnitZ())
+              .toRotationMatrix();
+      real_tools::HandEyeSample sample;
+      sample.R_world_from_pitch = P;
+      sample.R_cam_from_board = R_true.transpose() * P.transpose() * W_const;
+      single_axis.push_back(sample);
+    }
+    const real_tools::HandEyeResult degenerate =
+        real_tools::solve_handeye_rotation(single_axis);
+    CHECK(!degenerate.ok);
+    CHECK(degenerate.error_msg.find("excitation") != std::string::npos);
+  }
+
+  // 8.2 end-to-end CLI calibrate test.
+  TempDir tmp;
+  const std::filesystem::path data_dir = tmp.path / "data";
+  std::error_code ec;
+  std::filesystem::create_directories(data_dir, ec);
+  CHECK(!ec);
+  const std::filesystem::path tmp_cfg = tmp.path / "robot_calib.yaml";
+  CHECK(write_temp_handeye_config(config_path, tmp_cfg));
+  CHECK(generate_handeye_dataset(data_dir, R_true));
+
+  const auto exe = tool_exe(tool_dir, "calib_handeye");
+  std::string out;
+  const int rc = run_tool(
+      exe, {"--mode", "calibrate", "--data-dir", data_dir.string(), "--cols", "7",
+            "--rows", "5", "--square-mm", "25.0", "--config", tmp_cfg.string(),
+            "--max-rot-rms-deg", "1.0"},
+      &out);
+  if (rc != 0) std::cerr << "calib_handeye output:\n" << out << "\n";
+  CHECK(rc == 0);
+  CHECK(out.find("R_pitch_from_camera:") != std::string::npos);
+  CHECK(out.find("[SAMPLE") != std::string::npos);
+  CHECK(out.find("mount_delta_deg:") != std::string::npos);
+  double rot_rms = 0.0;
+  CHECK(extract_double(out, "rot_rms_deg:", rot_rms));
+  CHECK(rot_rms >= 0.0 && rot_rms < 1.0);
+  double m_roll = 0.0;
+  double m_pitch = 0.0;
+  double m_yaw = 0.0;
+  CHECK(extract_double(out, "roll=", m_roll));
+  CHECK(extract_double(out, "pitch=", m_pitch));
+  CHECK(extract_double(out, "yaw=", m_yaw));
+  CHECK(near(m_roll, truth_roll, 0.5));
+  CHECK(near(m_pitch, truth_pitch, 0.5));
+  CHECK(near(m_yaw, truth_yaw, 0.5));
+  std::cout << "[PASS] tools/calib_handeye solver+CLI rot_rms=" << rot_rms
+            << " mount(roll,pitch,yaw)=(" << m_roll << "," << m_pitch << "," << m_yaw
+            << ")\n";
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -615,6 +1066,8 @@ int main(int argc, char** argv) {
       {"handeye", test_handeye},
       {"blackbox_inspect", test_blackbox_inspect},
       {"calib_latency", test_calib_latency},
+      {"comms_test_tool", test_comms_test_tool},
+      {"calib_handeye", test_calib_handeye},
   };
   int passed = 0;
   int total = 0;

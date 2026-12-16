@@ -58,7 +58,6 @@ struct CommsManager::Impl {
 
   std::atomic<uint16_t> tx_seq{0};
   std::atomic<uint64_t> rx_frames_ok{0};
-  std::atomic<uint64_t> rx_crc_errors{0};
   std::atomic<uint64_t> rx_eof_errors{0};
   std::atomic<uint64_t> tx_frames_sent{0};
   std::atomic<uint64_t> tx_errors{0};
@@ -72,7 +71,6 @@ struct CommsManager::Impl {
 
   void sync_rx_stats() {
     rx_frames_ok.store(parser.rx_frames_ok(), std::memory_order_relaxed);
-    rx_crc_errors.store(parser.rx_crc_errors(), std::memory_order_relaxed);
     rx_eof_errors.store(parser.rx_eof_errors(), std::memory_order_relaxed);
   }
 
@@ -148,7 +146,6 @@ bool CommsManager::start() {
   impl_->calibrator.reset();
   impl_->sync_rx_stats();
   impl_->rx_frames_ok.store(0, std::memory_order_relaxed);
-  impl_->rx_crc_errors.store(0, std::memory_order_relaxed);
   impl_->rx_eof_errors.store(0, std::memory_order_relaxed);
 
   {
@@ -212,7 +209,6 @@ bool CommsManager::send_command(const real_aim::GimbalCommand& cmd) {
 CommsStats CommsManager::get_stats() const {
   CommsStats stats{};
   stats.rx_frames_ok = impl_->rx_frames_ok.load(std::memory_order_relaxed);
-  stats.rx_crc_errors = impl_->rx_crc_errors.load(std::memory_order_relaxed);
   stats.rx_eof_errors = impl_->rx_eof_errors.load(std::memory_order_relaxed);
   stats.tx_frames_sent = impl_->tx_frames_sent.load(std::memory_order_relaxed);
   stats.tx_errors = impl_->tx_errors.load(std::memory_order_relaxed);

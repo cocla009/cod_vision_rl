@@ -309,7 +309,6 @@ int main(int argc, char** argv) {
             << " infer_ms_max=" << ts.infer_ms_max << " file=" << blackbox.active_file_path()
             << "\n";
   std::cout << "comms: rx_frames_ok=" << cs.rx_frames_ok
-            << " rx_crc_errors=" << cs.rx_crc_errors
             << " rx_eof_errors=" << cs.rx_eof_errors
             << " tx_frames_sent=" << cs.tx_frames_sent << " tx_errors=" << cs.tx_errors
             << " reconnect_count=" << cs.reconnect_count << "\n";

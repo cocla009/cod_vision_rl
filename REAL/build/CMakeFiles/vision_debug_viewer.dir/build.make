@@ -101,9 +101,10 @@ vision_debug_viewer: /usr/lib/x86_64-linux-gnu/libyaml-cpp.so.0.7.0
 vision_debug_viewer: /home/cocla009/tools/env/opencv_root/usr/lib/x86_64-linux-gnu/libopencv_calib3d.so.4.5.4d
 vision_debug_viewer: /home/cocla009/tools/env/opencv_root/usr/lib/x86_64-linux-gnu/libopencv_features2d.so.4.5.4d
 vision_debug_viewer: /home/cocla009/tools/env/opencv_root/usr/lib/x86_64-linux-gnu/libopencv_flann.so.4.5.4d
+vision_debug_viewer: /home/cocla009/tools/env/opencv_root/usr/lib/x86_64-linux-gnu/libopencv_dnn.so.4.5.4d
+vision_debug_viewer: /home/cocla009/tools/env/opencv_root/usr/lib/x86_64-linux-gnu/libopencv_highgui.so.4.5.4d
 vision_debug_viewer: /home/cocla009/tools/env/opencv_root/usr/lib/x86_64-linux-gnu/libopencv_videoio.so.4.5.4d
 vision_debug_viewer: /home/cocla009/tools/env/opencv_root/usr/lib/x86_64-linux-gnu/libopencv_imgcodecs.so.4.5.4d
-vision_debug_viewer: /home/cocla009/tools/env/opencv_root/usr/lib/x86_64-linux-gnu/libopencv_dnn.so.4.5.4d
 vision_debug_viewer: /home/cocla009/tools/env/opencv_root/usr/lib/x86_64-linux-gnu/libopencv_imgproc.so.4.5.4d
 vision_debug_viewer: /home/cocla009/tools/env/opencv_root/usr/lib/x86_64-linux-gnu/libopencv_core.so.4.5.4d
 vision_debug_viewer: /home/cocla009/tools/env/openvino/runtime/lib/intel64/libopenvino.so.2025.3.0

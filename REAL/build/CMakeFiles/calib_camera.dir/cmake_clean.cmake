@@ -1,6 +1,8 @@
 file(REMOVE_RECURSE
   "CMakeFiles/calib_camera.dir/tools/calib_camera.cpp.o"
   "CMakeFiles/calib_camera.dir/tools/calib_camera.cpp.o.d"
+  "CMakeFiles/calib_camera.dir/tools/calib_camera_quality.cpp.o"
+  "CMakeFiles/calib_camera.dir/tools/calib_camera_quality.cpp.o.d"
   "calib_camera"
   "calib_camera.pdb"
 )

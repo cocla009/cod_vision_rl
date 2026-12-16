@@ -387,7 +387,6 @@ bool test_full_chain_integration(const CalibConfig& base) {
   CHECK(cstats.tx_frames_sent == static_cast<uint64_t>(kTicks));
   CHECK(cstats.tx_errors == 0);
   CHECK(cstats.rx_frames_ok > 0);
-  CHECK(cstats.rx_crc_errors == 0);
   CHECK(cstats.rx_eof_errors == 0);
 
   // Verify black-box readback: 30 frames, monotonic frame_seq and timestamps.

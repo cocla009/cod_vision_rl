@@ -28,6 +28,7 @@ struct Options {
   std::string config_path = "configs/robot_calib.yaml";
   std::string mode = "static";
   double duration_s = 5.0;
+  double step_timeout_s = 20.0;
   bool offline_demo = false;
   bool help = false;
 };
@@ -52,6 +53,9 @@ bool parse_args(int argc, char** argv, Options& opts) {
       } else if (arg == "--duration-s") {
         if (!need_value(value)) return false;
         opts.duration_s = std::stod(value);
+      } else if (arg == "--step-timeout-s") {
+        if (!need_value(value)) return false;
+        opts.step_timeout_s = std::stod(value);
       } else if (arg == "--offline-demo") {
         opts.offline_demo = true;
       } else if (arg == "--help" || arg == "-h") {
@@ -72,7 +76,7 @@ bool parse_args(int argc, char** argv, Options& opts) {
 void print_usage(const char* prog) {
   std::cout << "Usage: " << prog
             << " --config <path> --mode <static|check-signs|zero-offset>"
-               " [--duration-s 5.0] [--offline-demo]\n";
+               " [--duration-s 5.0] [--step-timeout-s 20.0] [--offline-demo]\n";
 }
 
 int64_t monotonic_now_ns() {
@@ -90,11 +94,16 @@ constexpr double kDemoGravity = 9.81;
 
 class DemoTransport final : public real_comms::ByteTransport {
  public:
-  explicit DemoTransport(const real_aim::CalibConfig& cfg)
+  DemoTransport(const real_aim::CalibConfig& cfg, bool check_signs_mode)
       : R_pitch_from_imu_(cfg.extrinsics.imu_to_pitch_link.R_pitch_from_imu),
         accel_scale_(cfg.extrinsics.imu_to_pitch_link.accel_scale[0],
                      cfg.extrinsics.imu_to_pitch_link.accel_scale[1],
-                     cfg.extrinsics.imu_to_pitch_link.accel_scale[2]) {}
+                     cfg.extrinsics.imu_to_pitch_link.accel_scale[2]),
+        check_signs_mode_(check_signs_mode),
+        yaw_sign_(cfg.extrinsics.encoders.yaw_sign_to_std_ccw),
+        pitch_sign_(cfg.extrinsics.encoders.pitch_sign_to_std_elev_up),
+        yaw_zero_offset_(cfg.extrinsics.encoders.yaw_zero_offset_rad),
+        pitch_zero_offset_(cfg.extrinsics.encoders.pitch_zero_offset_rad) {}
 
   bool open() override {
     open_ = true;
@@ -129,8 +138,9 @@ class DemoTransport final : public real_comms::ByteTransport {
 
  private:
   real_comms::McuToHostPayload make_payload() {
+    const uint16_t frame_index = seq_++;
     real_comms::McuToHostPayload p{};
-    p.seq = seq_++;
+    p.seq = frame_index;
     p.enemy_color = 0;
     p.flags = real_comms::kFlagImuValid | real_comms::kFlagAimEnabled;
     p.quat_wxyz[0] = 1.0f;
@@ -153,6 +163,47 @@ class DemoTransport final : public real_comms::ByteTransport {
     }
     p.yaw_enc_raw_rad = kDemoYawEncRaw;
     p.pitch_enc_raw_rad = kDemoPitchEncRaw;
+
+    if (check_signs_mode_) {
+      p.flags = real_comms::kFlagImuValid | real_comms::kFlagAimEnabled |
+                real_comms::kFlagQuatValid;
+      double yaw_rad = 0.0;
+      double pitch_rad = 0.0;
+      if (frame_index < 50) {
+        yaw_rad = 0.0;
+        pitch_rad = 0.0;
+      } else if (frame_index < 150) {
+        const double frac = static_cast<double>(frame_index - 50) / 99.0;
+        yaw_rad = (25.0 * frac) * kPi / 180.0;
+        pitch_rad = 0.0;
+      } else {
+        yaw_rad = 25.0 * kPi / 180.0;
+        const double frac =
+            std::clamp(static_cast<double>(frame_index - 150) / 99.0, 0.0, 1.0);
+        pitch_rad = (18.0 * frac) * kPi / 180.0;
+      }
+      // Quaternion R_world_from_imu = Rz(+yaw) * Ry(-pitch) so that the
+      // calibrated pitch_link body frame has +yaw CCW and +pitch UP with
+      // g_body = [-sin(pitch), 0, -cos(pitch)].
+      const double hy = 0.5 * yaw_rad;
+      const double hp = 0.5 * pitch_rad;
+      const double cy = std::cos(hy);
+      const double sy = std::sin(hy);
+      const double cp = std::cos(hp);
+      const double sp = std::sin(hp);
+      p.quat_wxyz[0] = static_cast<float>(cy * cp);
+      p.quat_wxyz[1] = static_cast<float>(sy * sp);
+      p.quat_wxyz[2] = static_cast<float>(-cy * sp);
+      p.quat_wxyz[3] = static_cast<float>(sy * cp);
+      p.yaw_imu_rad = static_cast<float>(yaw_rad);
+      p.pitch_imu_rad = static_cast<float>(pitch_rad);
+      // Inverse of SensorCalibrator encoder transform:
+      // calibrated = wrap(sign * (raw - zero)) => raw = zero + calibrated * sign.
+      p.yaw_enc_raw_rad =
+          static_cast<float>(yaw_zero_offset_ + yaw_rad * yaw_sign_);
+      p.pitch_enc_raw_rad =
+          static_cast<float>(pitch_zero_offset_ + pitch_rad * pitch_sign_);
+    }
     p.v_prev_ms = 24.5f;
     p.heat_remaining = 100.0f;
     return p;
@@ -160,6 +211,11 @@ class DemoTransport final : public real_comms::ByteTransport {
 
   Eigen::Matrix3d R_pitch_from_imu_ = Eigen::Matrix3d::Identity();
   Eigen::Vector3d accel_scale_ = Eigen::Vector3d::Ones();
+  bool check_signs_mode_ = false;
+  double yaw_sign_ = -1.0;
+  double pitch_sign_ = -1.0;
+  double yaw_zero_offset_ = 0.0;
+  double pitch_zero_offset_ = 0.0;
   bool open_ = false;
   std::vector<uint8_t> frame_;
   std::size_t offset_ = 0;
@@ -252,6 +308,285 @@ void print_config_header(const real_aim::CalibConfig& cfg) {
   std::cout << "config: " << cfg.config_file << "\n";
 }
 
+double wrap_pi_double(double angle) {
+  const double two_pi = 2.0 * kPi;
+  double wrapped = std::fmod(angle + kPi, two_pi);
+  if (wrapped < 0.0) wrapped += two_pi;
+  return wrapped - kPi;
+}
+
+bool finite_state(const real_aim::RobotState& s) {
+  if (!std::isfinite(s.yaw_imu_rad) || !std::isfinite(s.pitch_imu_rad) ||
+      !std::isfinite(s.yaw_enc_rad) || !std::isfinite(s.pitch_enc_rad)) {
+    return false;
+  }
+  for (int i = 0; i < 3; ++i) {
+    if (!std::isfinite(s.g_body[static_cast<std::size_t>(i)])) return false;
+  }
+  return true;
+}
+
+int run_check_signs_wizard(const Options& opts, const real_aim::CalibConfig& cfg,
+                           real_comms::ByteTransport& transport) {
+  std::cout << std::fixed << std::setprecision(2);
+  std::cout << "[Step 1/3] Keep gimbal level & stationary facing forward; capturing "
+               "baseline...\n";
+
+  enum class Phase { Baseline, Yaw, Pitch, Done };
+  Phase phase = Phase::Baseline;
+  const auto phase_begin = [&]() { return std::chrono::steady_clock::now(); };
+  auto phase_start = phase_begin();
+  auto last_progress = phase_start;
+  uint64_t phase_packets = 0;
+
+  real_comms::StreamParser parser;
+  std::array<uint8_t, 1024> buffer{};
+  const int timeout_ms =
+      std::max(1, static_cast<int>(std::llround(cfg.runtime.comms.rx_timeout_ms)));
+  real_comms::SensorCalibrator calibrator(cfg);
+
+  bool has_prev = false;
+  double prev_yaw_imu = 0.0;
+  double prev_yaw_enc = 0.0;
+  double yaw_imu_unwrapped = 0.0;
+  double yaw_enc_unwrapped = 0.0;
+
+  uint64_t base_count = 0;
+  double base_yaw_imu_sum = 0.0;
+  double base_pitch_imu_sum = 0.0;
+  double base_yaw_enc_sum = 0.0;
+  double base_pitch_enc_sum = 0.0;
+  Eigen::Vector3d base_g_body_sum = Eigen::Vector3d::Zero();
+
+  double yaw_imu_0 = 0.0;
+  double pitch_imu_0 = 0.0;
+  double yaw_enc_0 = 0.0;
+  double pitch_enc_0 = 0.0;
+  Eigen::Vector3d g_body_0(0.0, 0.0, -1.0);
+
+  int yaw_consecutive = 0;
+  int pitch_consecutive = 0;
+  double locked_yaw_imu_deg = 0.0;
+  double locked_yaw_enc_deg = 0.0;
+  double locked_pitch_imu_deg = 0.0;
+  double locked_pitch_enc_deg = 0.0;
+  double locked_d_g_body_x = 0.0;
+  bool yaw_imu_ok = false;
+  bool yaw_enc_ok = false;
+  bool pitch_imu_ok = false;
+  bool pitch_enc_ok = false;
+  bool g_body_ok = false;
+  bool yaw_enc_should_flip = false;
+  bool pitch_enc_should_flip = false;
+
+  auto elapsed_since_phase_s = [&]() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - phase_start)
+        .count();
+  };
+  auto print_timeout = [&]() {
+    if (phase == Phase::Baseline) {
+      std::cout << "[TIMEOUT] Step 1/3 baseline capture timed out\n";
+    } else if (phase == Phase::Yaw) {
+      std::cout << "[TIMEOUT] Step 2/3 Yaw excitation < 20 deg\n";
+    } else if (phase == Phase::Pitch) {
+      std::cout << "[TIMEOUT] Step 3/3 Pitch excitation < 12 deg\n";
+    }
+  };
+  auto print_progress_due = [&](const std::chrono::steady_clock::time_point& now,
+                                std::chrono::steady_clock::time_point& last) {
+    if (opts.offline_demo) {
+      if (phase_packets == 1 || (phase_packets % 25) == 0) {
+        last = now;
+        return true;
+      }
+      return false;
+    }
+    if (std::chrono::duration<double>(now - last).count() >= 0.1) {
+      last = now;
+      return true;
+    }
+    return false;
+  };
+
+  while (phase != Phase::Done) {
+    if (elapsed_since_phase_s() > opts.step_timeout_s) {
+      print_timeout();
+      return 1;
+    }
+    const int n = transport.read_some(buffer.data(), buffer.size(), timeout_ms);
+    if (n < 0) {
+      std::cerr << "Read error from transport\n";
+      return 1;
+    }
+    if (n == 0) continue;
+    parser.feed(buffer.data(), static_cast<std::size_t>(n));
+    real_comms::McuToHostPayload payload{};
+    while (phase != Phase::Done && parser.pop_payload(payload)) {
+      const real_aim::RobotState state = calibrator.calibrate(payload, monotonic_now_ns());
+      if (!state.valid || !finite_state(state)) continue;
+
+      if (!has_prev) {
+        yaw_imu_unwrapped = static_cast<double>(state.yaw_imu_rad);
+        yaw_enc_unwrapped = static_cast<double>(state.yaw_enc_rad);
+        prev_yaw_imu = yaw_imu_unwrapped;
+        prev_yaw_enc = yaw_enc_unwrapped;
+        has_prev = true;
+      } else {
+        yaw_imu_unwrapped += wrap_pi_double(static_cast<double>(state.yaw_imu_rad) -
+                                            prev_yaw_imu);
+        yaw_enc_unwrapped += wrap_pi_double(static_cast<double>(state.yaw_enc_rad) -
+                                            prev_yaw_enc);
+        prev_yaw_imu = static_cast<double>(state.yaw_imu_rad);
+        prev_yaw_enc = static_cast<double>(state.yaw_enc_rad);
+      }
+
+      const auto now = std::chrono::steady_clock::now();
+      if (std::chrono::duration<double>(now - phase_start).count() > opts.step_timeout_s) {
+        print_timeout();
+        return 1;
+      }
+      ++phase_packets;
+
+      if (phase == Phase::Baseline) {
+        base_yaw_imu_sum += yaw_imu_unwrapped;
+        base_pitch_imu_sum += static_cast<double>(state.pitch_imu_rad);
+        base_yaw_enc_sum += yaw_enc_unwrapped;
+        base_pitch_enc_sum += static_cast<double>(state.pitch_enc_rad);
+        base_g_body_sum += Eigen::Vector3d(state.g_body[0], state.g_body[1],
+                                           state.g_body[2]);
+        ++base_count;
+        const double elapsed = std::chrono::duration<double>(now - phase_start).count();
+        const bool done = opts.offline_demo ? (base_count >= 30)
+                                            : (base_count >= 20 && elapsed >= 0.5);
+        if (done) {
+          const double inv = 1.0 / static_cast<double>(base_count);
+          yaw_imu_0 = base_yaw_imu_sum * inv;
+          pitch_imu_0 = base_pitch_imu_sum * inv;
+          yaw_enc_0 = base_yaw_enc_sum * inv;
+          pitch_enc_0 = base_pitch_enc_sum * inv;
+          g_body_0 = base_g_body_sum * inv;
+          std::cout << "[Step 1/3 DONE] baseline: yaw_imu=" << yaw_imu_0 * 180.0 / kPi
+                    << " deg pitch_imu=" << pitch_imu_0 * 180.0 / kPi
+                    << " deg yaw_enc=" << yaw_enc_0 * 180.0 / kPi
+                    << " deg pitch_enc=" << pitch_enc_0 * 180.0 / kPi
+                    << " deg g_body=[" << g_body_0.x() << ", " << g_body_0.y() << ", "
+                    << g_body_0.z() << "]\n";
+          phase = Phase::Yaw;
+          phase_start = now;
+          last_progress = now;
+          phase_packets = 0;
+          yaw_consecutive = 0;
+          std::cout << "[Step 2/3] Please rotate gimbal LEFT (CCW from above) by at "
+                       "least 20 deg...\n";
+        }
+      } else if (phase == Phase::Yaw) {
+        const double d_yaw_imu_deg = (yaw_imu_unwrapped - yaw_imu_0) * 180.0 / kPi;
+        const double d_yaw_enc_deg = (yaw_enc_unwrapped - yaw_enc_0) * 180.0 / kPi;
+        if (print_progress_due(now, last_progress)) {
+          std::cout << "[Step 2/3] d_yaw_imu=" << d_yaw_imu_deg
+                    << " deg | d_yaw_enc=" << d_yaw_enc_deg
+                    << " deg (target >= 20 deg)\n";
+        }
+        const bool cond =
+            std::abs(d_yaw_imu_deg) >= 20.0 || std::abs(d_yaw_enc_deg) >= 20.0;
+        yaw_consecutive = cond ? (yaw_consecutive + 1) : 0;
+        if (yaw_consecutive >= 5) {
+          locked_yaw_imu_deg = d_yaw_imu_deg;
+          locked_yaw_enc_deg = d_yaw_enc_deg;
+          yaw_imu_ok = (d_yaw_imu_deg >= 20.0);
+          yaw_enc_ok = (d_yaw_enc_deg >= 15.0);
+          if (d_yaw_enc_deg <= -15.0) yaw_enc_should_flip = true;
+          std::cout << "[Step 2/3 DONE] d_yaw_imu=" << locked_yaw_imu_deg
+                    << " deg yaw_imu_ok=" << (yaw_imu_ok ? 1 : 0)
+                    << " | d_yaw_enc=" << locked_yaw_enc_deg
+                    << " deg yaw_enc_ok=" << (yaw_enc_ok ? 1 : 0);
+          if (yaw_enc_should_flip) std::cout << " [sign_reverse_detected]";
+          std::cout << "\n";
+          phase = Phase::Pitch;
+          phase_start = now;
+          last_progress = now;
+          phase_packets = 0;
+          pitch_consecutive = 0;
+          std::cout << "[Step 3/3] Please tilt muzzle UP by at least 12 deg...\n";
+        }
+      } else if (phase == Phase::Pitch) {
+        const double d_pitch_imu_deg =
+            (static_cast<double>(state.pitch_imu_rad) - pitch_imu_0) * 180.0 / kPi;
+        const double d_pitch_enc_deg =
+            (static_cast<double>(state.pitch_enc_rad) - pitch_enc_0) * 180.0 / kPi;
+        const double d_g_body_x = static_cast<double>(state.g_body[0]) - g_body_0.x();
+        if (print_progress_due(now, last_progress)) {
+          std::cout << "[Step 3/3] d_pitch_imu=" << d_pitch_imu_deg
+                    << " deg | d_pitch_enc=" << d_pitch_enc_deg
+                    << " deg | d_g_body_x=" << d_g_body_x
+                    << " (target >= 12 deg)\n";
+        }
+        const bool cond =
+            std::abs(d_pitch_imu_deg) >= 12.0 || std::abs(d_pitch_enc_deg) >= 12.0;
+        pitch_consecutive = cond ? (pitch_consecutive + 1) : 0;
+        if (pitch_consecutive >= 5) {
+          locked_pitch_imu_deg = d_pitch_imu_deg;
+          locked_pitch_enc_deg = d_pitch_enc_deg;
+          locked_d_g_body_x = d_g_body_x;
+          pitch_imu_ok = (d_pitch_imu_deg >= 12.0);
+          pitch_enc_ok = (d_pitch_enc_deg >= 10.0);
+          if (d_pitch_enc_deg <= -10.0) pitch_enc_should_flip = true;
+          g_body_ok = (d_g_body_x <= -0.15);
+          std::cout << "[Step 3/3 DONE] d_pitch_imu=" << locked_pitch_imu_deg
+                    << " deg pitch_imu_ok=" << (pitch_imu_ok ? 1 : 0)
+                    << " | d_pitch_enc=" << locked_pitch_enc_deg
+                    << " deg pitch_enc_ok=" << (pitch_enc_ok ? 1 : 0)
+                    << " | d_g_body_x=" << locked_d_g_body_x
+                    << " g_body_ok=" << (g_body_ok ? 1 : 0);
+          if (pitch_enc_should_flip) std::cout << " [sign_reverse_detected]";
+          std::cout << "\n";
+          phase = Phase::Done;
+        }
+      }
+    }
+  }
+
+  std::cout << "=== check-signs summary ===\n";
+  std::cout << (yaw_imu_ok ? "[OK]" : "[FAIL]") << " yaw_imu d_yaw=" << locked_yaw_imu_deg
+            << " deg (need >= +20 deg)\n";
+  std::cout << (yaw_enc_ok ? "[OK]" : "[FAIL]") << " yaw_enc d_yaw=" << locked_yaw_enc_deg
+            << " deg (need >= +15 deg)\n";
+  std::cout << (pitch_imu_ok ? "[OK]" : "[FAIL]")
+            << " pitch_imu d_pitch=" << locked_pitch_imu_deg << " deg (need >= +12 deg)\n";
+  std::cout << (pitch_enc_ok ? "[OK]" : "[FAIL]")
+            << " pitch_enc d_pitch=" << locked_pitch_enc_deg << " deg (need >= +10 deg)\n";
+  std::cout << (g_body_ok ? "[OK]" : "[FAIL]") << " g_body.x d_gx=" << locked_d_g_body_x
+            << " (need <= -0.15)\n";
+
+  auto print_sign = [](const char* name, double value) {
+    std::cout << "    " << name << ": ";
+    if (std::abs(value - 1.0) < 1e-9) {
+      std::cout << "1";
+    } else if (std::abs(value + 1.0) < 1e-9) {
+      std::cout << "-1";
+    } else {
+      std::cout << value;
+    }
+    std::cout << "\n";
+  };
+  if (yaw_enc_should_flip || pitch_enc_should_flip) {
+    std::cout << "--- robot_calib.yaml extrinsics.encoders suggestion ---\n";
+    std::cout << "extrinsics:\n";
+    std::cout << "  encoders:\n";
+    const double yaw_suggest =
+        yaw_enc_should_flip ? -cfg.extrinsics.encoders.yaw_sign_to_std_ccw
+                            : cfg.extrinsics.encoders.yaw_sign_to_std_ccw;
+    const double pitch_suggest =
+        pitch_enc_should_flip ? -cfg.extrinsics.encoders.pitch_sign_to_std_elev_up
+                              : cfg.extrinsics.encoders.pitch_sign_to_std_elev_up;
+    print_sign("yaw_sign_to_std_ccw", yaw_suggest);
+    print_sign("pitch_sign_to_std_elev_up", pitch_suggest);
+  }
+  const bool all_ok =
+      yaw_imu_ok && yaw_enc_ok && pitch_imu_ok && pitch_enc_ok && g_body_ok;
+  return all_ok ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -273,6 +608,10 @@ int main(int argc, char** argv) {
     std::cerr << "--duration-s must be > 0\n";
     return 2;
   }
+  if (!(opts.step_timeout_s > 0.0)) {
+    std::cerr << "--step-timeout-s must be > 0\n";
+    return 2;
+  }
 
   real_aim::CalibConfig cfg;
   try {
@@ -283,9 +622,10 @@ int main(int argc, char** argv) {
   }
   print_config_header(cfg);
 
+  const bool check_signs_mode = (opts.mode == "check-signs");
   std::unique_ptr<real_comms::ByteTransport> transport;
   if (opts.offline_demo) {
-    transport = std::make_unique<DemoTransport>(cfg);
+    transport = std::make_unique<DemoTransport>(cfg, check_signs_mode);
   } else {
     transport = std::make_unique<real_comms::SerialTransport>(cfg);
   }
@@ -295,10 +635,14 @@ int main(int argc, char** argv) {
               << "\n";
     return 1;
   }
+  if (check_signs_mode) {
+    const int rc = run_check_signs_wizard(opts, cfg, *transport);
+    transport->close();
+    return rc;
+  }
 
   RawAccumulator acc;
-  const bool check_signs_mode = (opts.mode == "check-signs");
-  if (!acquire_packets(opts, cfg, *transport, check_signs_mode, acc)) {
+  if (!acquire_packets(opts, cfg, *transport, false, acc)) {
     transport->close();
     return 1;
   }
@@ -389,31 +733,5 @@ int main(int argc, char** argv) {
     return 0;
   }
 
-  // check-signs
-  if (!acc.has_last) {
-    std::cerr << "No valid MCU_TO_HOST snapshot received\n";
-    return 1;
-  }
-  std::cout << "mode: check-signs samples=" << acc.count << "\n";
-  std::cout << "state.valid=" << (state.valid ? 1 : 0) << "\n";
-  std::cout << "yaw_imu_rad: " << state.yaw_imu_rad << "\n";
-  std::cout << "pitch_imu_rad: " << state.pitch_imu_rad << "\n";
-  std::cout << "g_body: [" << state.g_body[0] << ", " << state.g_body[1] << ", "
-            << state.g_body[2] << "]\n";
-  std::cout << "yaw_enc_rad: " << state.yaw_enc_rad << "\n";
-  std::cout << "pitch_enc_rad: " << state.pitch_enc_rad << "\n";
-  std::cout << "sign conventions: turn left => +yaw_imu_rad; raise muzzle => +pitch_imu_rad "
-               "and g_body.x < 0\n";
-  if (std::abs(state.pitch_imu_rad) > 0.02f) {
-    if (state.pitch_imu_rad > 0.0f && state.g_body[0] < 0.0f) {
-      std::cout << "[OK] pitch up gives +pitch_imu_rad and g_body.x < 0\n";
-    } else if (state.pitch_imu_rad > 0.0f && state.g_body[0] >= 0.0f) {
-      std::cout << "[WARN] +pitch_imu_rad but g_body.x >= 0; check R_pitch_from_imu / IMU sign\n";
-    } else {
-      std::cout << "[INFO] pitch below horizontal; verify sign manually\n";
-    }
-  } else {
-    std::cout << "[INFO] pitch near 0; tilt muzzle up to verify g_body.x < 0\n";
-  }
-  return 0;
+  return 1;
 }

@@ -7,19 +7,14 @@
 
 namespace real_comms {
 
-constexpr uint8_t kSof0 = 0xA5;
-constexpr uint8_t kSof1 = 0x5A;
-constexpr uint8_t kEof0 = 0x0D;
-constexpr uint8_t kEof1 = 0x0A;
-
-constexpr uint8_t kMsgIdMcuToHost = 0x01;
-constexpr uint8_t kMsgIdHostToMcu = 0x02;
+constexpr uint8_t kSof = 0xA5;
+constexpr uint8_t kEof = 0x5A;
 
 constexpr uint8_t kFlagAimEnabled = 0x01;
 constexpr uint8_t kFlagImuValid = 0x02;
 constexpr uint8_t kFlagQuatValid = 0x04;
 
-constexpr std::size_t kFrameOverhead = 8;  // sof(2)+msg_id(1)+len(1)+crc(2)+eof(2)
+constexpr std::size_t kFrameOverhead = 2;  // sof(1) + eof(1)
 
 #pragma pack(push, 1)
 struct McuToHostPayload {
@@ -68,9 +63,6 @@ constexpr std::size_t kHostToMcuPayloadSize = sizeof(HostToMcuPayload);
 constexpr std::size_t kMcuToHostFrameSize = kFrameOverhead + kMcuToHostPayloadSize;
 constexpr std::size_t kHostToMcuFrameSize = kFrameOverhead + kHostToMcuPayloadSize;
 
-// CRC16-CCITT: poly 0x1021, init 0xFFFF, refin=false, refout=false, xorout=0.
-uint16_t crc16_ccitt(const uint8_t* data, std::size_t len);
-
 std::vector<uint8_t> encode_rx_frame(const McuToHostPayload& payload);
 std::vector<uint8_t> encode_tx_frame(const HostToMcuPayload& payload);
 
@@ -79,7 +71,6 @@ bool decode_tx_frame(const uint8_t* data, std::size_t len, HostToMcuPayload& out
 
 struct ParserStats {
   uint64_t rx_frames_ok = 0;
-  uint64_t rx_crc_errors = 0;
   uint64_t rx_eof_errors = 0;
 };
 
@@ -100,7 +91,6 @@ class StreamParser {
 
   const ParserStats& stats() const;
   uint64_t rx_frames_ok() const;
-  uint64_t rx_crc_errors() const;
   uint64_t rx_eof_errors() const;
 
  private:

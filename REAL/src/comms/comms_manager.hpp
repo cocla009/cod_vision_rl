@@ -11,7 +11,6 @@ namespace real_comms {
 
 struct CommsStats {
   uint64_t rx_frames_ok = 0;
-  uint64_t rx_crc_errors = 0;
   uint64_t rx_eof_errors = 0;
   uint64_t tx_frames_sent = 0;
   uint64_t tx_errors = 0;

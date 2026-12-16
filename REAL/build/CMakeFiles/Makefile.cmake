@@ -90,6 +90,8 @@ set(CMAKE_DEPEND_INFO_FILES
   "CMakeFiles/calib_handeye_verify.dir/DependInfo.cmake"
   "CMakeFiles/blackbox_inspect.dir/DependInfo.cmake"
   "CMakeFiles/calib_latency.dir/DependInfo.cmake"
+  "CMakeFiles/comms_test_tool.dir/DependInfo.cmake"
+  "CMakeFiles/calib_handeye.dir/DependInfo.cmake"
   "CMakeFiles/real_tools_tests.dir/DependInfo.cmake"
   "CMakeFiles/vision_debug_viewer.dir/DependInfo.cmake"
   )

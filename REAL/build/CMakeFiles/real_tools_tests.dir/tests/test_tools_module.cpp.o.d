@@ -506,6 +506,8 @@ CMakeFiles/real_tools_tests.dir/tests/test_tools_module.cpp.o: \
  /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/imgcodecs.hpp \
  /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/imgproc.hpp \
  /home/cocla009/tools/env/opencv_root/usr/include/opencv4/opencv2/imgproc/segmentation.hpp \
+ /home/cocla009/workspace/RL_aim/REAL/tools/calib_camera_quality.hpp \
+ /home/cocla009/workspace/RL_aim/REAL/tools/calib_handeye_solver.hpp \
  /home/cocla009/workspace/RL_aim/REAL/src/common/calib_config.hpp \
  /usr/include/c++/11/map /usr/include/c++/11/bits/stl_tree.h \
  /usr/include/c++/11/bits/stl_map.h \
