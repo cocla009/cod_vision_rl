@@ -1,0 +1,2 @@
+/usr/bin/ar qc libreal_control.a CMakeFiles/real_control.dir/src/control/safety_guard.cpp.o
+/usr/bin/ranlib libreal_control.a

@@ -1,0 +1,2 @@
+/usr/bin/ar qc libreal_policy.a CMakeFiles/real_policy.dir/src/policy/obs_assembler.cpp.o CMakeFiles/real_policy.dir/src/policy/ort_backend.cpp.o CMakeFiles/real_policy.dir/src/policy/openvino_backend.cpp.o CMakeFiles/real_policy.dir/src/policy/policy_runner.cpp.o
+/usr/bin/ranlib libreal_policy.a

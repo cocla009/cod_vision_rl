@@ -1,0 +1,355 @@
+# ==============================================================================
+# REAL/configs/robot_calib.yaml
+# 实机部署标定与运行配置（Model A v4.1-fix，78 维观测 / 685 维隐状态）
+#
+# 路径约定：相对路径均相对 REAL/ 根目录解析。
+# 归属标记：
+#   [contract] 模型 I/O 契约常量，不可随意改动（改动 = 改变模型语义）
+#   [host]     主机侧标定/运行时参数，改本文件即可生效（无需重导/重训）
+#   [reexport] 已固化在 ONNX 图内的标量；改值需从 .pt 零重训重导
+#   [safety]   主机安全护栏与降级策略
+#
+# 坐标系约定：
+#   pitch_link / body 系：+X 前、+Y 左、+Z 上；yaw +CCW（向左）；pitch/elev +向上。
+#   OpenCV 相机系：+X 右、+Y 下、+Z 前；经 R_pitch_from_camera 旋至 body 系。
+#   模型内部相机系 = pitch_link 轴向、原点在相机光心；
+#   像素投影：u = cx - fx*(y/x)，v = cy - fy*(z/x)（u 向右、v 向下）。
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 0. 元信息与模型选择
+# ------------------------------------------------------------------------------
+meta:
+  schema_version: 2
+  updated: "2026-12-16"
+  robot_name: "果冻布丁总装配"           # 按实车修改
+  active_model: "ff12_tuned"            # 可选: "ff12_tuned" | "raw_ff25"
+  models:
+    ff12_tuned:                         # 推荐：零重训闭环校准版
+      onnx_path: "model/v4_model_a_v41_fix/v3_final_ff12_tuned.onnx"
+      pt_path: "model/v4_model_a_v41_fix/v3_final.pt"
+      baked_scalars:                    # [reexport] 与该 ONNX 图内常量严格绑定
+        cam_off_pivot_m: [0.1650, -0.0524, -0.0097]
+        r_imu_pitch_m: [-0.0455, 0.0, 0.0031]
+        dt_aim_ff_ms: 12.0
+        fire_tau: { tau_near: 0.73, d0_m: 3.2, slope: 0.06, tau_min: 0.50, spin_boost: 0.01 }
+        ballistics: { muzzle_fwd_m: 0.236, v_nom_ms: 24.5, air_drag_k: 0.019, g_ms2: 9.81, pitch_hard_deg: [-10.0, 45.0] }
+        residual_limits_rad: { yaw: 0.05, pitch: 0.035 }
+    raw_ff25:                           # 备用：原版训练导出
+      onnx_path: "model/v4_model_a_v41_fix/v3_final.onnx"
+      pt_path: "model/v4_model_a_v41_fix/v3_final.pt"
+      baked_scalars:                    # [reexport]
+        cam_off_pivot_m: [0.1650, -0.0524, -0.0097]
+        r_imu_pitch_m: [-0.0455, 0.0, 0.0031]
+        dt_aim_ff_ms: 25.0
+        fire_tau: { tau_near: 0.75, d0_m: 3.5, slope: 0.06, tau_min: 0.48, spin_boost: 0.06 }
+        ballistics: { muzzle_fwd_m: 0.236, v_nom_ms: 24.5, air_drag_k: 0.019, g_ms2: 9.81, pitch_hard_deg: [-10.0, 45.0] }
+        residual_limits_rad: { yaw: 0.05, pitch: 0.035 }
+
+  calibration_status:                   # 每项标定完成后改为 true
+    camera: false
+    extrinsics_camera: false
+    extrinsics_imu: false
+    extrinsics_muzzle: false
+    encoders: false
+    timing_vision: false
+    timing_action_fire: false
+    ballistics: false
+    fire_threshold: false
+    aim_trim: false
+
+
+# ------------------------------------------------------------------------------
+# 1. 模型 I/O 与观测/动作契约 [contract]
+# ------------------------------------------------------------------------------
+model_contract:
+  onnx:
+    opset: 17
+    inputs:
+      obs:  { shape: [1, 78],     dtype: "float32" }
+      h_in: { shape: [1, 1, 685], dtype: "float32" }
+    outputs:
+      action_mean: { shape: [1, 3],     dtype: "float32" }
+      est_pred:    { shape: [1, 15],    dtype: "float32" }
+      h_out:       { shape: [1, 1, 685], dtype: "float32" }
+    obs_normalizer_in_graph: true       # RunningObsNormalizer 已烘焙在 ONNX 内，外部勿再归一化
+
+  hidden_state:
+    flat_hidden: 685                    # [0:640] 2x320 GRU + [640:685] P1a/m4/Kalata-KF 缓存
+    usage: "首拍全零；每拍将 h_out 原样回灌 h_in；仅在目标切换或视觉超时重置"
+
+  # 完整 78 维 obs 布局（写入前按 obs_scaling 缩放）：
+  #   [0:18]  Plate 1 (最正对): corners_norm(8), pnp_pos/8(3), pnp_rot6d(6), valid(1)
+  #   [18:36] Plate 2 (次正对): 同上；不可见整槽置 0
+  #   [36:54] Plate 3 (第 3 块): 同上；不可见整槽置 0
+  #   [54]    is_new_frame (1.0=本拍锁存新视觉帧, 0.0=沿用旧帧)
+  #   [55]    vision_age_norm = clamp(vision_age_s / 0.20, 0, 1)
+  #   [56]    armor_size (0.0=小装甲 135x125mm, 1.0=大装甲 230x127mm; Fire41 图内直接用!)
+  #   [57:60] cls_onehot: [infantry, sentry, hero]
+  #   [60:63] g_body = R_world_from_pitch^T @ [0, 0, -1] (单位向量，需姿态融合)
+  #   [63:66] gyro_body_rads * 0.2 (rad/s)
+  #   [66:69] accel_sf_body_ms2 * 0.1 (未扣重力的比力 m/s^2，静止水平时为 [0, 0, +9.81]*0.1)
+  #   [69:72] [pitch_enc_rad (相对底盘), sin(yaw_enc_rad), cos(yaw_enc_rad)]
+  #   [72]    v_prev_norm = (v_prev_ms - 24.5) / 1.0
+  #   [73]    fire_ready (1.0=冷却结束可开火, 0.0=冷却中)
+  #   [74]    cooldown_rem = cooldown_remaining_steps / 5.0
+  #   [75:78] prev_action (上一拍裁切到 [-1, 1] 后的 3 维动作)
+  obs_scaling:
+    corners_norm_def: "(u_undist - cx) / fx, (v_undist - cy) / fy"
+    pnp_pos_div_m: 8.0
+    vision_age_norm_s: 0.20
+    gyro_obs_scale: 0.2                 # 输入单位: rad/s
+    accel_obs_scale: 0.1                # 输入单位: m/s^2 (比力，静止水平 +9.81)
+    v_prev_center_ms: 24.5
+    v_prev_span_ms: 1.0
+    fire_cooldown_steps: 5              # 5 * 10ms = 50ms -> 20 Hz 硬上限
+
+  action_decode:
+    # 基准角为【当前惯性系云台姿态（IMU 融合 yaw/pitch）】，绝非 prev_cmd 或底盘编码器角！
+    #   yaw_cmd   = wrap_pi(yaw_imu + yaw_scale_rad * clip(act[0], -1, 1) + aim_trim.yaw_bias_rad)
+    #   pitch_cmd = clamp(pitch_imu + pitch_scale_rad * clip(act[1], -1, 1) + aim_trim.pitch_bias_rad,
+    #                     chassis_pitch_tilt + safety.pitch.soft_min_deg,
+    #                     chassis_pitch_tilt + safety.pitch.soft_max_deg)
+    reference_frame: "inertial_gimbal_imu"
+    yaw_scale_rad: 0.20
+    pitch_scale_rad: 0.15
+
+
+# ------------------------------------------------------------------------------
+# 2. 相机内参、装甲板几何与目标选择 [host]
+# ------------------------------------------------------------------------------
+camera:
+  calibrated: false
+  model: "HIKROBOT MV-CS016-10UC + 6mm"
+  resolution_px: [1440, 1080]
+  intrinsics:
+    fx: 1739.13
+    fy: 1739.13
+    cx: 720.0
+    cy: 540.0
+  distortion:
+    model: "plumb_bob"                  # OpenCV 5 参数
+    k1: 0.0
+    k2: 0.0
+    p1: 0.0
+    p2: 0.0
+    k3: 0.0
+  undistort_before_obs: true
+  # 4 角点顺时针：左上(-1,+1)、右上(+1,+1)、右下(+1,-1)、左下(-1,-1)
+  # 注意：仿真角点为【全装甲板】135x125 / 230x127 mm；若视觉检测输出灯条四点(高~55mm)，
+  # 写入 corners_norm 前须按 full_height / lightbar_height 外推至全板角点，否则纵向分布差一倍！
+  corner_order: "TL,TR,BR,BL"
+  extrapolate_lightbar_to_full_armor: true
+  capture:                              # 海康 MVS 采集参数
+    exposure_us: 2000.0                 # 实车按场地光照微调（推荐 1000~4000 us 抑运动模糊）
+    gain_db: 12.0
+    auto_exposure: false
+    trigger_mode: "continuous"          # "continuous" | "hardware_line0"
+
+vision_detector:                        # 识别后端配置（直接复用同济 sp_vision_25 权重）
+  backend: "yolo"                       # "yolo" | "traditional"
+  yolo:
+    yolo_name: "yolov5"                 # "yolov5" | "yolov8" | "yolo11"
+    model_path: "model/vision/yolov5.xml"
+    device: "CPU"                       # OpenVINO: "CPU" | "GPU" | "AUTO"
+    input_size_px: [640, 640]
+    # Verified against sp_vision_25 yolov5.hpp / yolo11.hpp defaults (0.7 / 0.3)
+    score_threshold: 0.70
+    nms_threshold: 0.30
+    use_traditional_refine: false       # true 时用传统灯条对 YOLO 4 角点做亚像素精修
+  traditional:                          # 备后端 / 角点精修参数
+    binary_threshold: 150
+    lightbar_min_ratio: 1.5
+    lightbar_max_ratio: 15.0
+    lightbar_max_tilt_deg: 35.0
+    classifier_model_path: "model/vision/tiny_resnet.onnx"
+    classifier_confidence_min: 0.70
+
+armor_geometry:                         # PnP 3D 尺寸 & obs[56:60] 映射
+  small_armor_m: { width: 0.135, height: 0.125, lightbar_height: 0.055 }
+  large_armor_m: { width: 0.230, height: 0.127, lightbar_height: 0.055 }
+  # pnp_rot6d = [normal_outward(3), horizontal_tangent(3)]；
+  # 正对相机示例：normal ≈ [-1, 0, 0]，tangent = normalize(cross(up_world_in_body, normal)) ≈ [0, -1, 0] (图像向右)
+  visibility_cos_inc_min: 0.342         # cos(70 deg) 名义
+  # 敌方识别 ID -> (armor_size: 0小/1大, cls_onehot: [infantry, sentry, hero])
+  id_to_target_class:
+    "1": { armor_size: 1.0, cls_onehot: [0.0, 0.0, 1.0] }  # 英雄
+    "2": { armor_size: 0.0, cls_onehot: [1.0, 0.0, 0.0] }  # 工程(归入小板步兵)
+    "3": { armor_size: 0.0, cls_onehot: [1.0, 0.0, 0.0] }  # 步兵
+    "4": { armor_size: 0.0, cls_onehot: [1.0, 0.0, 0.0] }  # 步兵
+    "5": { armor_size: 0.0, cls_onehot: [1.0, 0.0, 0.0] }  # 步兵
+    "7": { armor_size: 0.0, cls_onehot: [0.0, 1.0, 0.0] }  # 哨兵
+    default: { armor_size: 0.0, cls_onehot: [1.0, 0.0, 0.0] }
+
+target_selection:                       # 实车多目标锁定策略
+  enemy_color: "auto_from_referee"      # "red" | "blue" | "auto_from_referee"
+  priority_mode: "nearest_center"       # "nearest_center" | "nearest_dist" | "class_priority"
+  lock_hold_ms: 300.0                   # 目标切换防抖保持时间
+  max_plates_per_target: 3              # 同 ID 按 cos_inc 降序取 Top-3
+
+
+# ------------------------------------------------------------------------------
+# 3. 传感器外参、偏置与编码器标定 [host]
+# ------------------------------------------------------------------------------
+extrinsics:
+  camera_to_pitch_link:
+    calibrated: false
+    # OpenCV 相机系 (+X右,+Y下,+Z前) -> pitch_link body 系 (+X前,+Y左,+Z上)
+    R_pitch_from_camera:
+      - [0.0, 0.0, 1.0]
+      - [-1.0, 0.0, 0.0]
+      - [0.0, -1.0, 0.0]
+    # 实测相机光心在 pitch_link 系中相对俯仰转轴的位置 (m)
+    cam_off_true_m: [0.1650, -0.0524, -0.0097]
+    # 若与 active_model.baked_scalars.cam_off_pivot_m 不同，主机预补偿：
+    # p_fed_m = p_pnp_body_m + (cam_off_true_m - baked.cam_off_pivot_m)
+    apply_model_cam_off_compensation: true
+
+  imu_to_pitch_link:
+    calibrated: false
+    R_pitch_from_imu:
+      - [1.0, 0.0, 0.0]
+      - [0.0, 1.0, 0.0]
+      - [0.0, 0.0, 1.0]
+    r_imu_true_m: [-0.0455, 0.0001, 0.0031]
+    gyro_bias_rads: [0.0, 0.0, 0.0]
+    accel_bias_ms2: [0.0, 0.0, 0.0]
+    gyro_scale: [1.0, 1.0, 1.0]
+    accel_scale: [1.0, 1.0, 1.0]
+    # 顺序：先去偏/缩放并经 R_pitch_from_imu 旋到 body 系，再用已修正的 gyro_body 扣除向心项差值：
+    # a_fed = a_body - gyro_body x (gyro_body x (r_imu_true_m - baked.r_imu_pitch_m))
+    apply_model_r_imu_compensation: true
+    # g_body 须由陀螺+加计融合姿态生成，避免底盘加速比力污染
+    g_body_source: "imu_attitude"
+
+  muzzle_to_pitch_link:
+    calibrated: false
+    # 实测枪口相对俯仰转轴前伸量 (m)；若显著偏离 baked.ballistics.muzzle_fwd_m 需零重训重导
+    muzzle_fwd_true_m: 0.2360
+
+  encoders:
+    calibrated: false
+    # 原始编码器 -> 标准系 (+yaw CCW, +pitch 向上)
+    yaw_sign_to_std_ccw: -1
+    pitch_sign_to_std_elev_up: -1
+    yaw_zero_offset_rad: 0.0
+    pitch_zero_offset_rad: 0.0
+    pitch_enc_relative_to_chassis: true
+    chassis_pitch_tilt_source: "imu_estimate"  # Option A 相对底盘限位使用
+
+
+# ------------------------------------------------------------------------------
+# 4. 时序与延迟 [host]
+# ------------------------------------------------------------------------------
+timing:
+  policy_period_ms: 10.0                # 严格固定 100 Hz，视觉/IMU 只锁存最新包
+
+  vision:
+    calibrated: false
+    # "exposure_center" -> 直接用 vision_age_s = now - exposure_ts（不要再加下方 fallback 偏移！）
+    # "capture_start"   -> vision_age_s = now - ts + fallback_exposure_half_ms/1000
+    # "host_recv"       -> vision_age_s = fallback_total_delay_ms/1000
+    timestamp_source: "exposure_center"
+    fallback_exposure_half_ms: 1.5
+    fallback_total_delay_ms: 21.5
+    # 模型 P1a 5 槽对齐环要求【新帧到达时】龄期 <= 50ms (k_f <= 5)；持帧阶段超 50ms 由陀螺 hold_latched 维持
+    new_frame_max_age_ms: 50.0
+    stale_timeout_ms: 500.0             # 超过视为无视觉（valid=0）
+
+  imu:
+    calibrated: false
+    packet_rate_hz: 1000.0
+    stale_timeout_ms: 50.0
+
+  action_and_fire:                      # 实测记录，用于核对是否落在训练 DR 内
+    calibrated: false
+    host_to_mcu_ms: 6.0                 # 训练 DR: 3~9 ms
+    trigger_to_exit_delay_ms: 35.0      # 训练 DR: 28~42 ms
+
+  referee:
+    v_prev_init_ms: 24.5
+    v_prev_valid_range_ms: [15.0, 30.0] # 过滤裁判系统偶发 0 或异常跳变
+    heat_protection:
+      enabled: true
+      heat_margin: 20                   # 剩余热量 < heat_margin 时禁止发弹
+
+
+# ------------------------------------------------------------------------------
+# 5. 实测弹道核对（与 active_model.baked_scalars.ballistics 差异显著时需 [reexport]）
+# ------------------------------------------------------------------------------
+ballistics_measured:
+  calibrated: false
+  bullet_speed_range_ms: [24.0, 25.0]
+  air_drag_k_1_per_m: 0.019             # 训练 DR ±15%
+
+
+# ------------------------------------------------------------------------------
+# 6. 现场手动调试旋钮 [host]
+# ------------------------------------------------------------------------------
+tunables:
+  fire_control:
+    calibrated: false
+    enabled: true
+    # action_mean[2] > fire_logit_threshold 且冷却满、热量安全即开火
+    # 默认 0.0；负值=宽松(高HPS/低Hit)，正值=严格(高Hit/低HPS)；受限于 clamp((logit-logit_tau)*0.5,-1,1)
+    fire_logit_threshold: 0.0
+    threshold_bounds: [-1.0, 1.0]
+
+  aim_trim:
+    calibrated: false
+    # 小幅静态残差微调 (rad)：+yaw 向左，+pitch 向上；大偏差请先查外参/PnP
+    yaw_bias_rad: 0.0
+    pitch_bias_rad: 0.0
+    max_abs_bias_deg: 2.0
+
+  latency_trim:
+    calibrated: false
+    # 对实测视觉龄期的加性微调 (ms，正值=认为更旧)，写入 obs[55] 前叠加；
+    # 伺服滞后由 ONNX 内 dt_aim_ff 负责，勿在此重复叠加全局延迟
+    vision_age_bias_ms: 0.0
+
+
+# ------------------------------------------------------------------------------
+# 7. 运行时、通信、日志与安全护栏
+# ------------------------------------------------------------------------------
+runtime:                                # [host]
+  inference:
+    backend: "onnxruntime"              # "onnxruntime" | "openvino"
+    device: "cpu"                       # "cpu" | "cuda"
+    intra_op_threads: 1                 # 单线程实测 ~0.63ms，避免多线程调度抖动
+  comms:
+    transport: "serial"                 # "serial" | "usb_cdc" | "can"
+    device: "/dev/ttyACM0"
+    baudrate: 921600
+    rx_timeout_ms: 20.0
+  state_machine:
+    h_reset_on_target_switch: true
+    h_reset_on_vision_loss_ms: 500.0
+    cooldown_source: "host_steps"       # "host_steps"(与仿真一致) | "mcu_feedback"
+  blackbox_log:
+    enabled: true
+    output_dir: "logs/blackbox"
+    flush_interval_steps: 100
+
+safety:                                 # [safety]
+  pitch:
+    soft_min_deg: -9.5
+    soft_max_deg: 40.0
+    hard_min_deg: -10.0
+    hard_max_deg: 45.0
+    relative_to: "chassis_pitch_tilt"
+  fire:
+    max_hz: 20.0
+    min_interval_ms: 50.0               # 与 model_contract.obs_scaling.fire_cooldown_steps=5 保持一致
+  action:
+    clip_abs: 1.0
+    max_cmd_step_deg: { yaw: 12.0, pitch: 9.0 }  # 上车初调单拍硬限幅（≈0.20/0.15 rad）
+    reject_on_nan: true
+  yaw:
+    continuous: true
+    wrap_unit: "rad"
+  watchdog:
+    timeout_ms: 100.0
+    on_vision_loss: "hold_and_cease_fire"        # "hold_and_cease_fire" | "release_control"
+    on_imu_stale: "release_control"
+    on_nan_or_timeout: "release_control"

@@ -1,0 +1,26 @@
+colab/RL_aim_v36_code.tar.gz
+
+# Training runs: ignore raw checkpoints/logs by default, keep key milestone ONNX & JSON eval artifacts
+runs/*
+!runs/v3_model_a_v33/
+runs/v3_model_a_v33/*
+!runs/v3_model_a_v33/v3_final.onnx
+!runs/v3_model_a_v33/*.json
+
+!runs/v3_model_a_v34/
+runs/v3_model_a_v34/*
+!runs/v3_model_a_v34/v3_final.onnx
+!runs/v3_model_a_v34/*.json
+
+!runs/v3_model_a_v35/
+runs/v3_model_a_v35/*
+!runs/v3_model_a_v35/v3_final.onnx
+!runs/v3_model_a_v35/*.json
+
+!runs/l40s_v8_exp013/
+runs/l40s_v8_exp013/*
+!runs/l40s_v8_exp013/lead_head_v2s2.onnx
+
+!runs/l40s_v8_exp006/
+runs/l40s_v8_exp006/*
+!runs/l40s_v8_exp006/1175_top3pad.onnx

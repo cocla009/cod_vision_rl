@@ -1,0 +1,637 @@
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "common/calib_config.hpp"
+#include "common/types.hpp"
+#include "policy/obs_assembler.hpp"
+#include "policy/ort_backend.hpp"
+#include "policy/policy_backend.hpp"
+#include "policy/policy_runner.hpp"
+
+namespace {
+
+using real_aim::CalibConfig;
+using real_aim::PolicyOutput;
+using real_aim::RobotState;
+using real_aim::VisionPacket;
+using real_policy::ObsAssembler;
+using real_policy::PolicyBackend;
+using real_policy::PolicyRunner;
+
+#define CHECK(cond)                                                                      \
+  do {                                                                                   \
+    if (!(cond)) {                                                                       \
+      std::cerr << "FAIL " << __FILE__ << ":" << __LINE__ << "  " << #cond << "\n";     \
+      return false;                                                                      \
+    }                                                                                    \
+  } while (0)
+
+bool nearf(float a, float b, float tol = 1e-4f) {
+  return std::fabs(a - b) <= tol;
+}
+
+RobotState make_state(int64_t now_ns) {
+  RobotState s{};
+  s.rx_ts_ns = now_ns - 5'000'000LL;
+  s.valid = true;
+  s.yaw_imu_rad = 0.3f;
+  s.pitch_imu_rad = 0.1f;
+  s.chassis_pitch_tilt_rad = 0.0f;
+  s.g_body = {{0.0f, 0.0f, -1.0f}};
+  s.gyro_body_rads = {{0.0f, 0.0f, 0.0f}};
+  s.accel_sf_body_ms2 = {{0.0f, 0.0f, 9.81f}};
+  s.yaw_enc_rad = 0.0f;
+  s.pitch_enc_rad = 0.0f;
+  s.v_prev_ms = 24.5f;
+  s.heat_remaining = 100.0f;
+  s.enemy_color = real_aim::Color::RED;
+  s.aim_enabled = true;
+  return s;
+}
+
+VisionPacket make_fresh_vision(int64_t now_ns, uint64_t frame_seq) {
+  VisionPacket v{};
+  v.frame_seq = frame_seq;
+  v.exposure_ts_ns = now_ns - 20'000'000LL;
+  v.armor_size = 0.135f;
+  v.cls_onehot = {{1.0f, 0.0f, 0.0f}};
+  v.locked_id = real_aim::ArmorName::ONE;
+  v.target_epoch = 1;
+  v.has_valid_target = true;
+  v.plates[0].valid = 1.0f;
+  return v;
+}
+
+class MockPolicyBackend : public PolicyBackend {
+ public:
+  bool load(const CalibConfig&, std::string* error_msg) override {
+    ++load_calls;
+    if (error_msg) error_msg->clear();
+    loaded = true;
+    return true;
+  }
+
+  bool is_loaded() const override { return loaded; }
+
+  bool infer(const std::array<float, 78>& obs,
+             const std::array<float, 685>& h_in,
+             std::array<float, 3>& action_mean,
+             std::array<float, 15>& est_pred,
+             std::array<float, 685>& h_out) override {
+    ++infer_calls;
+    last_obs = obs;
+    last_h_in = h_in;
+    action_mean = next_action;
+    est_pred.fill(0.1f);
+    h_out.fill(1.0f);
+    if (nan_h_out) {
+      h_out[3] = std::numeric_limits<float>::quiet_NaN();
+    }
+    if (inf_h_out) {
+      h_out[4] = std::numeric_limits<float>::infinity();
+    }
+    return true;
+  }
+
+  bool loaded = false;
+  bool nan_h_out = false;
+  bool inf_h_out = false;
+  int load_calls = 0;
+  int infer_calls = 0;
+  std::array<float, 3> next_action{{0.0f, 0.0f, 0.0f}};
+  std::array<float, 78> last_obs{};
+  std::array<float, 685> last_h_in{};
+};
+
+bool test_obs_assembly(const CalibConfig& base) {
+  CalibConfig cfg = base;
+  auto mock = std::make_unique<MockPolicyBackend>();
+  MockPolicyBackend* raw = mock.get();
+  raw->next_action = {{0.5f, -0.25f, 1.5f}};
+  PolicyRunner runner(cfg, std::move(mock));
+  CHECK(runner.is_ready());
+  CHECK(raw->load_calls == 1);
+
+  int64_t now = 1'000'000'000LL;
+  VisionPacket vis = make_fresh_vision(now, 5);
+  vis.armor_size = 0.135f;
+  vis.cls_onehot = {{0.0f, 1.0f, 0.0f}};
+  auto& p0 = vis.plates[0];
+  for (int i = 0; i < 8; ++i) p0.corners_norm[i] = 0.1f * static_cast<float>(i + 1);
+  p0.pnp_pos_norm = {{0.125f, 0.25f, 0.5f}};
+  p0.pnp_rot6d = {{-1.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f}};
+  p0.valid = 1.0f;
+  auto& p1 = vis.plates[1];
+  for (int i = 0; i < 8; ++i) p1.corners_norm[i] = 0.2f + 0.05f * static_cast<float>(i);
+  p1.pnp_pos_norm = {{-0.1f, 0.2f, 0.3f}};
+  p1.pnp_rot6d = {{0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f}};
+  p1.valid = 1.0f;
+  vis.plates[2].clear();
+
+  RobotState st = make_state(now);
+  st.g_body = {{0.1f, 0.2f, -0.97f}};
+  st.gyro_body_rads = {{1.0f, 2.0f, 3.0f}};
+  st.accel_sf_body_ms2 = {{1.0f, 2.0f, 3.0f}};
+  st.pitch_enc_rad = 0.2f;
+  st.yaw_enc_rad = 0.5f;
+  st.v_prev_ms = 24.8f;
+
+  PolicyOutput out = runner.step(vis, st, now);
+  CHECK(raw->infer_calls == 1);
+  CHECK(out.fire_ready);
+  CHECK(out.cooldown_steps == 0);
+  CHECK(nearf(out.action_mean[0], 0.5f));
+  CHECK(nearf(out.action_mean[1], -0.25f));
+  CHECK(nearf(out.action_mean[2], 1.5f));
+  CHECK(nearf(out.est_pred[0], 0.1f));
+
+  const auto& obs = runner.last_obs();
+  for (int i = 0; i < 8; ++i) CHECK(nearf(obs[i], p0.corners_norm[i]));
+  for (int i = 0; i < 3; ++i) CHECK(nearf(obs[8 + i], p0.pnp_pos_norm[i]));
+  for (int i = 0; i < 6; ++i) CHECK(nearf(obs[11 + i], p0.pnp_rot6d[i]));
+  CHECK(nearf(obs[17], 1.0f));
+  for (int i = 0; i < 8; ++i) CHECK(nearf(obs[18 + i], p1.corners_norm[i]));
+  for (int i = 0; i < 3; ++i) CHECK(nearf(obs[26 + i], p1.pnp_pos_norm[i]));
+  for (int i = 0; i < 6; ++i) CHECK(nearf(obs[29 + i], p1.pnp_rot6d[i]));
+  CHECK(nearf(obs[35], 1.0f));
+  for (int i = 36; i < 54; ++i) CHECK(nearf(obs[i], 0.0f));
+
+  CHECK(nearf(obs[54], 1.0f));
+  const auto& sc = cfg.model_contract.obs_scaling;
+  const float expected_age = std::clamp(
+      0.020f / static_cast<float>(sc.vision_age_norm_s), 0.0f, 1.0f);
+  CHECK(nearf(obs[55], expected_age));
+  CHECK(nearf(obs[56], 0.135f));
+  CHECK(nearf(obs[57], 0.0f));
+  CHECK(nearf(obs[58], 1.0f));
+  CHECK(nearf(obs[59], 0.0f));
+  for (int i = 0; i < 3; ++i) CHECK(nearf(obs[60 + i], st.g_body[i]));
+  for (int i = 0; i < 3; ++i) {
+    CHECK(nearf(obs[63 + i], st.gyro_body_rads[i] * static_cast<float>(sc.gyro_obs_scale)));
+    CHECK(nearf(obs[66 + i], st.accel_sf_body_ms2[i] * static_cast<float>(sc.accel_obs_scale)));
+  }
+  CHECK(nearf(obs[69], 0.2f));
+  CHECK(nearf(obs[70], std::sin(0.5f)));
+  CHECK(nearf(obs[71], std::cos(0.5f)));
+  CHECK(nearf(obs[72], static_cast<float>((24.8 - sc.v_prev_center_ms) / sc.v_prev_span_ms)));
+  CHECK(nearf(obs[73], 1.0f));
+  CHECK(nearf(obs[74], 0.0f));
+  CHECK(nearf(obs[75], 0.0f));
+  CHECK(nearf(obs[76], 0.0f));
+  CHECK(nearf(obs[77], 0.0f));
+
+  // Same frame_seq -> is_new_frame 0, prev_action clipped to [-1,1].
+  int64_t now2 = now + 10'000'000LL;
+  st = make_state(now2);
+  out = runner.step(vis, st, now2);
+  const auto& obs2 = runner.last_obs();
+  CHECK(nearf(obs2[54], 0.0f));
+  CHECK(nearf(obs2[75], 0.5f));
+  CHECK(nearf(obs2[76], -0.25f));
+  CHECK(nearf(obs2[77], 1.0f));  // 1.5 clipped to 1.0
+
+  // New frame_seq -> is_new_frame 1.
+  int64_t now3 = now2 + 10'000'000LL;
+  VisionPacket vis3 = vis;
+  vis3.frame_seq = 6;
+  vis3.exposure_ts_ns = now3 - 20'000'000LL;
+  st = make_state(now3);
+  runner.step(vis3, st, now3);
+  CHECK(nearf(runner.last_obs()[54], 1.0f));
+
+  // Invalid plate with non-zero payload must occupy an all-zero slot.
+  ObsAssembler assembler(cfg);
+  VisionPacket bad_plate = vis;
+  bad_plate.plates[1].valid = 0.0f;
+  auto obs_bad = assembler.assemble(bad_plate, st, now3, 0, 0, {{0.0f, 0.0f, 0.0f}});
+  for (int i = 18; i < 36; ++i) CHECK(nearf(obs_bad[i], 0.0f));
+  return true;
+}
+
+bool test_vision_age_and_stale(const CalibConfig& base) {
+  int64_t now = 2'000'000'000LL;
+  VisionPacket vis = make_fresh_vision(now, 1);
+  vis.exposure_ts_ns = now - 40'000'000LL;
+  RobotState st = make_state(now);
+  const float age_norm = static_cast<float>(base.model_contract.obs_scaling.vision_age_norm_s);
+
+  // exposure_center
+  CalibConfig cfg = base;
+  cfg.vision.timing_vision.timestamp_source = "exposure_center";
+  cfg.tunables.latency_trim.vision_age_bias_ms = 0.0;
+  ObsAssembler a_ec(cfg);
+  auto obs = a_ec.assemble(vis, st, now, 0, 0, {{0.0f, 0.0f, 0.0f}});
+  CHECK(nearf(obs[55], std::clamp(0.040f / age_norm, 0.0f, 1.0f)));
+
+  // exposure_center + 10 ms bias
+  cfg.tunables.latency_trim.vision_age_bias_ms = 10.0;
+  ObsAssembler a_bias(cfg);
+  obs = a_bias.assemble(vis, st, now, 0, 0, {{0.0f, 0.0f, 0.0f}});
+  CHECK(nearf(obs[55], std::clamp((0.040f + 0.010f) / age_norm, 0.0f, 1.0f)));
+
+  // capture_start: raw + fallback_exposure_half_ms + bias
+  CalibConfig cfg_cap = base;
+  cfg_cap.vision.timing_vision.timestamp_source = "capture_start";
+  cfg_cap.vision.timing_vision.fallback_exposure_half_ms = 1.5;
+  cfg_cap.tunables.latency_trim.vision_age_bias_ms = 10.0;
+  ObsAssembler a_cap(cfg_cap);
+  obs = a_cap.assemble(vis, st, now, 0, 0, {{0.0f, 0.0f, 0.0f}});
+  CHECK(nearf(obs[55], std::clamp((0.040f + 0.0015f + 0.010f) / age_norm, 0.0f, 1.0f)));
+
+  // host_recv: fallback_total_delay_ms + bias, independent of exposure ts
+  CalibConfig cfg_host = base;
+  cfg_host.vision.timing_vision.timestamp_source = "host_recv";
+  cfg_host.vision.timing_vision.fallback_total_delay_ms = 21.5;
+  cfg_host.tunables.latency_trim.vision_age_bias_ms = 10.0;
+  ObsAssembler a_host(cfg_host);
+  VisionPacket vis_alt = vis;
+  vis_alt.exposure_ts_ns = now - 300'000'000LL;
+  obs = a_host.assemble(vis, st, now, 0, 0, {{0.0f, 0.0f, 0.0f}});
+  CHECK(nearf(obs[55], std::clamp((0.0215f + 0.010f) / age_norm, 0.0f, 1.0f)));
+  auto obs_alt = a_host.assemble(vis_alt, st, now, 0, 0, {{0.0f, 0.0f, 0.0f}});
+  CHECK(nearf(obs_alt[55], obs[55]));
+
+  // Age clamp at 1.0 without stale (300 ms < 500 ms)
+  CalibConfig cfg_clamp = base;
+  cfg_clamp.vision.timing_vision.timestamp_source = "exposure_center";
+  cfg_clamp.tunables.latency_trim.vision_age_bias_ms = 0.0;
+  ObsAssembler a_clamp(cfg_clamp);
+  VisionPacket vis_300 = vis;
+  vis_300.exposure_ts_ns = now - 300'000'000LL;
+  obs = a_clamp.assemble(vis_300, st, now, 0, 0, {{0.0f, 0.0f, 0.0f}});
+  CHECK(nearf(obs[55], 1.0f));
+  CHECK(a_clamp.is_vision_stale(vis_300, now) == false);
+
+  auto check_stale = [&](const VisionPacket& stale_vis) {
+    auto o = a_clamp.assemble(stale_vis, st, now, 0, 0, {{0.0f, 0.0f, 0.0f}});
+    for (int i = 0; i < 54; ++i) {
+      if (!nearf(o[i], 0.0f)) return false;
+    }
+    if (!nearf(o[54], 0.0f) || !nearf(o[55], 1.0f) || !nearf(o[56], 0.0f)) return false;
+    for (int i = 57; i < 60; ++i) {
+      if (!nearf(o[i], 0.0f)) return false;
+    }
+    return true;
+  };
+
+  VisionPacket v_seq0 = vis;
+  v_seq0.frame_seq = 0;
+  CHECK(check_stale(v_seq0));
+
+  VisionPacket v_exposure0 = vis;
+  v_exposure0.exposure_ts_ns = 0;
+  CHECK(check_stale(v_exposure0));
+
+  VisionPacket v_old = vis;
+  v_old.exposure_ts_ns = now - 501'000'000LL;
+  CHECK(a_clamp.is_vision_stale(v_old, now));
+  CHECK(check_stale(v_old));
+  return true;
+}
+
+bool test_hidden_reset(const CalibConfig& base) {
+  CalibConfig cfg = base;
+  cfg.runtime.state_machine.h_reset_on_target_switch = true;
+  cfg.runtime.state_machine.h_reset_on_vision_loss_ms = 500.0;
+  auto mock = std::make_unique<MockPolicyBackend>();
+  MockPolicyBackend* raw = mock.get();
+  raw->next_action = {{0.0f, 0.0f, 0.0f}};
+  PolicyRunner runner(cfg, std::move(mock));
+  CHECK(runner.is_ready());
+
+  int64_t t = 3'000'000'000LL;
+  VisionPacket vis = make_fresh_vision(t, 1);
+  vis.target_epoch = 1;
+  vis.has_valid_target = true;
+  RobotState st = make_state(t);
+  runner.step(vis, st, t);
+  CHECK(nearf(raw->last_h_in[0], 0.0f));  // initial h_state zero
+
+  // Next call observes previous h_out (all ones).
+  t += 10'000'000LL;
+  st = make_state(t);
+  vis.frame_seq = 2;
+  vis.exposure_ts_ns = t - 20'000'000LL;
+  runner.step(vis, st, t);
+  CHECK(nearf(raw->last_h_in[0], 1.0f));
+  CHECK(nearf(raw->last_h_in[684], 1.0f));
+
+  uint64_t count = runner.hidden_reset_count();
+  // Target epoch change -> immediate reset before inference.
+  t += 10'000'000LL;
+  st = make_state(t);
+  vis.frame_seq = 3;
+  vis.exposure_ts_ns = t - 20'000'000LL;
+  vis.target_epoch = 2;
+  runner.step(vis, st, t);
+  CHECK(nearf(raw->last_h_in[0], 0.0f));
+  CHECK(runner.hidden_reset_count() == count + 1);
+  count = runner.hidden_reset_count();
+
+  // Sustained vision loss timer starts at first loss observation.
+  int64_t t_loss = t + 10'000'000LL;
+  st = make_state(t_loss);
+  vis.frame_seq = 4;
+  vis.exposure_ts_ns = t_loss;  // fresh timestamp but no valid target
+  vis.has_valid_target = false;
+  vis.target_epoch = 2;
+  runner.step(vis, st, t_loss);
+  CHECK(nearf(raw->last_h_in[0], 1.0f));  // h_state from previous h_out (ones)
+  CHECK(runner.hidden_reset_count() == count);
+
+  const int64_t loss_offsets_ms[] = {50, 100, 150, 200, 250, 300, 350, 400, 450};
+  for (int offset_ms : loss_offsets_ms) {
+    int64_t ts = t_loss + static_cast<int64_t>(offset_ms) * 1'000'000LL;
+    st = make_state(ts);
+    runner.step(vis, st, ts);
+    CHECK(nearf(raw->last_h_in[0], 1.0f));  // no reset yet
+    CHECK(runner.hidden_reset_count() == count);
+  }
+
+  // At exactly 500 ms -> reset exactly once.
+  int64_t ts500 = t_loss + 500'000'000LL;
+  st = make_state(ts500);
+  runner.step(vis, st, ts500);
+  CHECK(nearf(raw->last_h_in[0], 0.0f));
+  CHECK(runner.hidden_reset_count() == count + 1);
+  count = runner.hidden_reset_count();
+
+  // Further loss ticks do not reset again.
+  int64_t ts600 = t_loss + 600'000'000LL;
+  st = make_state(ts600);
+  runner.step(vis, st, ts600);
+  CHECK(nearf(raw->last_h_in[0], 1.0f));
+  CHECK(runner.hidden_reset_count() == count);
+
+  // Fresh valid target resets the loss timer; subsequent loss can reset again.
+  int64_t t_fresh = t_loss + 610'000'000LL;
+  VisionPacket fresh = make_fresh_vision(t_fresh, 5);
+  fresh.target_epoch = 2;
+  st = make_state(t_fresh);
+  runner.step(fresh, st, t_fresh);
+  CHECK(nearf(raw->last_h_in[0], 1.0f));
+  CHECK(runner.hidden_reset_count() == count);
+
+  int64_t t_loss2 = t_fresh + 10'000'000LL;
+  VisionPacket lost2 = fresh;
+  lost2.frame_seq = 6;
+  lost2.exposure_ts_ns = t_loss2;
+  lost2.has_valid_target = false;
+  st = make_state(t_loss2);
+  runner.step(lost2, st, t_loss2);
+  int64_t ts2 = t_loss2 + 500'000'000LL;
+  st = make_state(ts2);
+  runner.step(lost2, st, ts2);
+  CHECK(nearf(raw->last_h_in[0], 0.0f));
+  CHECK(runner.hidden_reset_count() == count + 1);
+  return true;
+}
+
+bool test_cooldown_and_prev_action(const CalibConfig& base) {
+  CalibConfig cfg = base;
+  const int total = cfg.model_contract.obs_scaling.fire_cooldown_steps;
+  CHECK(total == 5);
+
+  auto mock = std::make_unique<MockPolicyBackend>();
+  MockPolicyBackend* raw = mock.get();
+  PolicyRunner runner(cfg, std::move(mock));
+  CHECK(runner.is_ready());
+
+  int64_t t = 4'000'000'000LL;
+  VisionPacket vis = make_fresh_vision(t, 1);
+  vis.target_epoch = 1;
+  RobotState st = make_state(t);
+
+  const int expected_ready[6] = {1, 0, 0, 0, 0, 1};
+  const float expected_rem[6] = {0.0f, 0.8f, 0.6f, 0.4f, 0.2f, 0.0f};
+
+  for (int i = 0; i < 6; ++i) {
+    vis.frame_seq = static_cast<uint64_t>(i + 1);
+    vis.exposure_ts_ns = t - 10'000'000LL;
+    st = make_state(t);
+    const bool even = (i % 2 == 0);
+    raw->next_action = {{0.5f, -0.25f, even ? 1.5f : -1.5f}};
+    PolicyOutput out = runner.step(vis, st, t);
+    const auto& obs = runner.last_obs();
+    CHECK(nearf(obs[73], static_cast<float>(expected_ready[i])));
+    CHECK(nearf(obs[74], expected_rem[i]));
+    CHECK(out.fire_ready == (expected_ready[i] == 1));
+    const int expected_cooldown = (i == 0) ? 0 : std::max(total - i, 0);
+    CHECK(out.cooldown_steps == expected_cooldown);
+    if (i == 0) {
+      runner.notify_fire_executed();
+    } else {
+      const bool prev_even = ((i - 1) % 2 == 0);
+      CHECK(nearf(obs[75], 0.5f));
+      CHECK(nearf(obs[76], -0.25f));
+      CHECK(nearf(obs[77], prev_even ? 1.0f : -1.0f));
+    }
+    t += 10'000'000LL;
+  }
+  return true;
+}
+
+bool test_nonfinite_protection(const CalibConfig& base) {
+  CalibConfig cfg = base;
+  ObsAssembler assembler(cfg);
+  int64_t now = 5'000'000'000LL;
+
+  RobotState bad = make_state(now);
+  bad.g_body = {{std::numeric_limits<float>::quiet_NaN(), 0.0f, -1.0f}};
+  bad.gyro_body_rads = {{std::numeric_limits<float>::infinity(), 1.0f, 2.0f}};
+  bad.accel_sf_body_ms2 = {{std::numeric_limits<float>::quiet_NaN(),
+                            std::numeric_limits<float>::quiet_NaN(),
+                            std::numeric_limits<float>::quiet_NaN()}};
+  bad.pitch_enc_rad = std::numeric_limits<float>::quiet_NaN();
+  bad.yaw_enc_rad = 0.5f;
+  bad.v_prev_ms = 5.0f;  // outside [15,30] -> fallback 24.5
+
+  VisionPacket vis = make_fresh_vision(now, 1);
+  vis.plates[0].valid = 1.0f;
+  vis.plates[0].corners_norm[3] = std::numeric_limits<float>::quiet_NaN();
+  vis.armor_size = std::numeric_limits<float>::quiet_NaN();
+  vis.cls_onehot = {{std::numeric_limits<float>::quiet_NaN(), 1.0f, 0.0f}};
+
+  auto obs = assembler.assemble(vis, bad, now, 0, 0,
+                                {{std::numeric_limits<float>::quiet_NaN(),
+                                  std::numeric_limits<float>::infinity(), 2.0f}});
+  for (float v : obs) CHECK(std::isfinite(v));
+  for (int i = 0; i < 18; ++i) CHECK(nearf(obs[i], 0.0f));
+  CHECK(nearf(obs[60], 0.0f));
+  CHECK(nearf(obs[61], 0.0f));
+  CHECK(nearf(obs[62], -1.0f));
+  CHECK(nearf(obs[63], 0.0f));
+  CHECK(nearf(obs[64], 0.0f));
+  CHECK(nearf(obs[65], 0.0f));
+  CHECK(nearf(obs[66], 0.0f));
+  CHECK(nearf(obs[67], 0.0f));
+  CHECK(nearf(obs[68],
+              9.81f * static_cast<float>(cfg.model_contract.obs_scaling.accel_obs_scale)));
+  CHECK(nearf(obs[69], 0.0f));
+  CHECK(nearf(obs[70], 0.0f));
+  CHECK(nearf(obs[71], 1.0f));
+  CHECK(nearf(obs[72], 0.0f));
+  CHECK(nearf(obs[56], 0.0f));
+  CHECK(nearf(obs[57], 0.0f));
+  CHECK(nearf(obs[58], 1.0f));
+  CHECK(nearf(obs[59], 0.0f));
+  CHECK(nearf(obs[75], 0.0f));
+  CHECK(nearf(obs[76], 0.0f));
+  CHECK(nearf(obs[77], 1.0f));
+
+  // Backend outputs with NaN hidden state: h_state must be cleared, raw action passes.
+  auto mock = std::make_unique<MockPolicyBackend>();
+  MockPolicyBackend* raw = mock.get();
+  raw->next_action = {{0.2f, 0.1f, 0.0f}};
+  raw->nan_h_out = true;
+  PolicyRunner runner(cfg, std::move(mock));
+  CHECK(runner.is_ready());
+
+  RobotState ok_state = make_state(now);
+  VisionPacket ok_vis = make_fresh_vision(now, 1);
+  ok_vis.target_epoch = 1;
+  PolicyOutput out = runner.step(ok_vis, ok_state, now);
+  CHECK(std::isfinite(out.action_mean[0]));
+  CHECK(std::isfinite(out.action_mean[1]));
+  CHECK(std::isfinite(out.action_mean[2]));
+  const float finite_dummy = out.infer_ms;
+  CHECK(std::isfinite(finite_dummy));
+
+  // Next step must see zero h_in (not poisoned by NaN h_out).
+  raw->nan_h_out = false;
+  raw->next_action = {{std::numeric_limits<float>::quiet_NaN(), 0.1f, 0.2f}};
+  raw->inf_h_out = true;
+  int64_t now2 = now + 10'000'000LL;
+  ok_state = make_state(now2);
+  ok_vis.frame_seq = 2;
+  ok_vis.exposure_ts_ns = now2 - 10'000'000LL;
+  out = runner.step(ok_vis, ok_state, now2);
+  CHECK(std::isfinite(raw->last_h_in[0]));
+  CHECK(std::isnan(raw->last_h_in[0]) == false);
+  CHECK(nearf(raw->last_h_in[0], 0.0f));
+  CHECK(nearf(raw->last_h_in[684], 0.0f));
+  // Raw action_mean with NaN is passed through untouched to control layer.
+  CHECK(std::isnan(out.action_mean[0]));
+  for (float v : runner.last_obs()) CHECK(std::isfinite(v));
+  return true;
+}
+
+#ifdef REAL_HAVE_ONNXRUNTIME
+bool test_real_onnx(const CalibConfig& base) {
+  CalibConfig cfg = base;
+  real_policy::OnnxRuntimeBackend backend;
+  std::string err;
+  if (!backend.load(cfg, &err)) {
+    std::cerr << "FAIL real ONNX load: " << err << "\n";
+    return false;
+  }
+  CHECK(backend.is_loaded());
+
+  std::array<float, 78> obs{};
+  obs.fill(0.0f);
+  obs[62] = -1.0f;   // g_body fallback
+  obs[73] = 1.0f;    // fire_ready
+  obs[71] = 1.0f;    // cos(yaw_enc)
+  obs[68] = 0.981f;  // accel z
+  std::array<float, 685> h{};
+  h.fill(0.0f);
+  std::array<float, 3> action{};
+  std::array<float, 15> est{};
+  std::array<float, 685> h_out{};
+  std::array<float, 685> prev_h{};
+  prev_h.fill(0.0f);
+
+  constexpr int kIters = 200;
+  std::vector<double> lat_ms;
+  lat_ms.reserve(kIters);
+  bool h_nonzero = false;
+  bool h_changed = false;
+
+  for (int i = 0; i < kIters; ++i) {
+    obs[55] = static_cast<float>((i % 20) * 0.01);
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = backend.infer(obs, h, action, est, h_out);
+    const auto t1 = std::chrono::steady_clock::now();
+    CHECK(ok);
+    for (float v : action) CHECK(std::isfinite(v));
+    for (float v : est) CHECK(std::isfinite(v));
+    for (std::size_t k = 0; k < h_out.size(); ++k) {
+      CHECK(std::isfinite(h_out[k]));
+      if (std::fabs(h_out[k]) > 1e-6f) h_nonzero = true;
+      if (std::fabs(h_out[k] - prev_h[k]) > 1e-9f) h_changed = true;
+    }
+    lat_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+    prev_h = h_out;
+    h = h_out;
+  }
+  CHECK(h_nonzero);
+  CHECK(h_changed);
+
+  std::sort(lat_ms.begin(), lat_ms.end());
+  double sum = 0.0;
+  for (double v : lat_ms) sum += v;
+  const double avg = sum / static_cast<double>(lat_ms.size());
+  const double p50 = lat_ms[lat_ms.size() / 2];
+  const double p95 = lat_ms[(lat_ms.size() * 95) / 100];
+  const double p99 = lat_ms[(lat_ms.size() * 99) / 100];
+  const double max_v = lat_ms.back();
+  std::cout << "[policy_module] real ONNX 200-step latency ms: avg=" << avg
+            << " P50=" << p50 << " P95=" << p95 << " P99=" << p99
+            << " Max=" << max_v << "\n";
+  CHECK(avg < 1.5);
+  return true;
+}
+#else
+bool test_real_onnx(const CalibConfig&) {
+  std::cout << "[policy_module] SKIP real ONNX inference test: REAL_HAVE_ONNXRUNTIME not defined\n";
+  return true;
+}
+#endif
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const std::string cfg_path = (argc > 1) ? argv[1] : "configs/robot_calib.yaml";
+  CalibConfig cfg;
+  try {
+    cfg = real_aim::load_calib_config(cfg_path);
+  } catch (const std::exception& e) {
+    std::cerr << "Failed to load config " << cfg_path << ": " << e.what() << "\n";
+    return 2;
+  }
+
+  struct Case {
+    const char* name;
+    bool (*fn)(const CalibConfig&);
+  };
+  const Case cases[] = {
+      {"obs_assembly", test_obs_assembly},
+      {"vision_age_and_stale", test_vision_age_and_stale},
+      {"hidden_reset", test_hidden_reset},
+      {"cooldown_and_prev_action", test_cooldown_and_prev_action},
+      {"nonfinite_protection", test_nonfinite_protection},
+      {"real_onnx", test_real_onnx},
+  };
+  int passed = 0;
+  int total = 0;
+  for (const auto& c : cases) {
+    ++total;
+    const bool ok = c.fn(cfg);
+    if (ok) {
+      ++passed;
+      std::cout << "[PASS] policy/" << c.name << "\n";
+    } else {
+      std::cerr << "[FAIL] policy/" << c.name << "\n";
+    }
+  }
+  std::cout << "policy_module: " << passed << "/" << total << " passed\n";
+  return (passed == total) ? 0 : 1;
+}
