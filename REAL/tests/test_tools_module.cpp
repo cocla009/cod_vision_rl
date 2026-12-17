@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -14,7 +15,9 @@
 #include <string>
 #include <vector>
 
+#include <csignal>
 #include <sys/wait.h>
+#include <unistd.h>
 
 #include <Eigen/Dense>
 #include <Eigen/Geometry>
@@ -23,8 +26,8 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
-#include "calib_camera_quality.hpp"
-#include "calib_handeye_solver.hpp"
+#include "calib/calib_camera_quality.hpp"
+#include "calib/calib_handeye_solver.hpp"
 #include "common/calib_config.hpp"
 #include "common/types.hpp"
 #include "telemetry/blackbox_logger.hpp"
@@ -158,7 +161,7 @@ bool test_preflight(const std::string& tool_dir, const std::string& config_path)
   const int rc_strict = run_tool(exe, {"--config", config_path, "--strict"}, &strict_out);
   CHECK(rc_strict != 0);
   CHECK(strict_out.find("[TODO]") != std::string::npos);
-  std::cout << "[PASS] tools/calib_preflight_check default=0 strict=" << rc_strict
+  std::cout << "[PASS] tools/calib/calib_preflight_check default=0 strict=" << rc_strict
             << " todo=10\n";
   return true;
 }
@@ -410,7 +413,7 @@ bool test_camera_quality_grading() {
   CHECK(canvas.size() == before);
   CHECK(canvas.type() == before_type);
 
-  std::cout << "[PASS] tools/calib_camera_quality grades EXCELLENT/DUPLICATE/BLUR/"
+  std::cout << "[PASS] tools/calib/calib_camera_quality grades EXCELLENT/DUPLICATE/BLUR/"
                "TOO_SMALL/NO_BOARD + HUD\n";
   return true;
 }
@@ -450,7 +453,7 @@ bool test_camera(const std::string& tool_dir, const std::string& /*config_path*/
   CHECK(out.find("width_px:") == std::string::npos);
   CHECK(out.find("--- per-image reprojection RMS ---") != std::string::npos);
   CHECK(out.find("[RMS]") != std::string::npos);
-  std::cout << "[PASS] tools/calib_camera synthetic chessboard RMS=" << rms
+  std::cout << "[PASS] tools/calib/calib_camera synthetic chessboard RMS=" << rms
             << " fx=" << fx << " fy=" << fy << " resolution_px=yes per_image_rms=yes\n";
   return true;
 }
@@ -513,7 +516,7 @@ bool test_imu_encoders(const std::string& tool_dir, const std::string& config_pa
     CHECK(out.find("[OK] g_body.x") != std::string::npos);
     CHECK(count_substr(out, "[OK]") == 5);
   }
-  std::cout << "[PASS] tools/calib_imu_encoders offline static + zero-offset + check-signs "
+  std::cout << "[PASS] tools/calib/calib_imu_encoders offline static + zero-offset + check-signs "
                "wizard\n";
   return true;
 }
@@ -535,7 +538,7 @@ bool test_handeye(const std::string& tool_dir, const std::string& config_path) {
   CHECK(out.find("cos_inc:") != std::string::npos);
   CHECK(out.find("n_body:") != std::string::npos);
   CHECK(out.find("t_body:") != std::string::npos);
-  std::cout << "[PASS] tools/calib_handeye_verify static demo image report OK\n";
+  std::cout << "[PASS] tools/calib/calib_handeye_verify static demo image report OK\n";
   return true;
 }
 
@@ -637,7 +640,7 @@ bool test_blackbox_inspect(const std::string& tool_dir, const std::string& confi
   }
   CHECK(data_rows == 40);
   CHECK(first_commas == 24);  // 25 columns
-  std::cout << "[PASS] tools/blackbox_inspect report + CSV rows=" << data_rows << "\n";
+  std::cout << "[PASS] tools/viz/blackbox_inspect report + CSV rows=" << data_rows << "\n";
   return true;
 }
 
@@ -778,7 +781,7 @@ bool test_calib_latency(const std::string& tool_dir, const std::string& config_p
     // Causal direction check: gimbal response lags command increment.
     CHECK(total_lag_ms > 0.0);
   }
-  std::cout << "[PASS] tools/calib_latency vision_age_bias_ms=" << vision_bias_ms
+  std::cout << "[PASS] tools/calib/calib_latency vision_age_bias_ms=" << vision_bias_ms
             << " host_to_mcu_ms=" << host_to_mcu_ms
             << " total_lag_ms=" << total_lag_ms << "\n";
   return true;
@@ -841,7 +844,7 @@ bool test_comms_test_tool(const std::string& tool_dir, const std::string& config
     CHECK(out.find(fc.expected_tag) != std::string::npos);
   }
 
-  std::cout << "[PASS] tools/comms_test_tool offline ones/raw-ones + RX_SILENCE/NO_SOF/"
+  std::cout << "[PASS] tools/comms/comms_test_tool offline ones/raw-ones + RX_SILENCE/NO_SOF/"
                "EOF_ERROR diagnostics\n";
   return true;
 }
@@ -1092,9 +1095,187 @@ bool test_calib_handeye(const std::string& tool_dir, const std::string& config_p
   CHECK(near(m_roll, truth_roll, 0.5));
   CHECK(near(m_pitch, truth_pitch, 0.5));
   CHECK(near(m_yaw, truth_yaw, 0.5));
-  std::cout << "[PASS] tools/calib_handeye solver+CLI rot_rms=" << rot_rms
+  std::cout << "[PASS] tools/calib/calib_handeye solver+CLI rot_rms=" << rot_rms
             << " mount(roll,pitch,yaw)=(" << m_roll << "," << m_pitch << "," << m_yaw
             << ")\n";
+  return true;
+}
+
+bool write_all_fd(int fd, const void* data, std::size_t size) {
+  const unsigned char* ptr = static_cast<const unsigned char*>(data);
+  std::size_t sent = 0;
+  while (sent < size) {
+    const ssize_t w = ::write(fd, ptr + sent, size - sent);
+    if (w > 0) {
+      sent += static_cast<std::size_t>(w);
+      continue;
+    }
+    if (w < 0 && errno == EINTR) continue;
+    return false;
+  }
+  return true;
+}
+
+bool read_all_fd(int fd, void* data, std::size_t size) {
+  unsigned char* ptr = static_cast<unsigned char*>(data);
+  std::size_t got = 0;
+  while (got < size) {
+    const ssize_t r = ::read(fd, ptr + got, size - got);
+    if (r > 0) {
+      got += static_cast<std::size_t>(r);
+      continue;
+    }
+    if (r == 0) return false;
+    if (errno == EINTR) continue;
+    return false;
+  }
+  return true;
+}
+
+struct BridgeChild {
+  pid_t pid = -1;
+  int to_child = -1;
+  int from_child = -1;
+  bool waited = false;
+
+  ~BridgeChild() {
+    if (to_child >= 0) ::close(to_child);
+    if (from_child >= 0) ::close(from_child);
+    if (pid > 0 && !waited) {
+      ::kill(pid, SIGKILL);
+      int status = 0;
+      (void)::waitpid(pid, &status, 0);
+    }
+  }
+};
+
+bool test_sim_closedloop_bridge(const std::string& tool_dir, const std::string& config_path) {
+  const auto exe = tool_exe(tool_dir, "sim_closedloop_bridge");
+  CHECK(std::filesystem::exists(exe));
+
+  int in_pipe[2] = {-1, -1};
+  int out_pipe[2] = {-1, -1};
+  CHECK(::pipe(in_pipe) == 0);
+  CHECK(::pipe(out_pipe) == 0);
+  const pid_t pid = ::fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    ::close(in_pipe[1]);
+    ::close(out_pipe[0]);
+    (void)::dup2(in_pipe[0], STDIN_FILENO);
+    (void)::dup2(out_pipe[1], STDOUT_FILENO);
+    ::close(in_pipe[0]);
+    ::close(out_pipe[1]);
+    ::execl(exe.c_str(), exe.c_str(), "--config", config_path.c_str(),
+            static_cast<char*>(nullptr));
+    ::_exit(127);
+  }
+  ::close(in_pipe[0]);
+  ::close(out_pipe[1]);
+  BridgeChild child;
+  child.pid = pid;
+  child.to_child = in_pipe[1];
+  child.from_child = out_pipe[0];
+
+  constexpr uint32_t kMagicReset = 0x52535431u;
+  constexpr uint32_t kMagicStep = 0x53545031u;
+  constexpr uint32_t kMagicQuit = 0x51554954u;
+  constexpr uint32_t kReplyOk = 0x4F4B3030u;
+  CHECK(sizeof(real_aim::VisionPacket) == 272);
+  CHECK(sizeof(real_aim::RobotState) == 80);
+  CHECK(sizeof(real_aim::GimbalCommand) == 16);
+  CHECK(sizeof(real_aim::PolicyOutput) == 84);
+
+  // RST1
+  {
+    uint32_t magic = kMagicReset;
+    CHECK(write_all_fd(child.to_child, &magic, sizeof(magic)));
+    uint32_t reply = 0;
+    CHECK(read_all_fd(child.from_child, &reply, sizeof(reply)));
+    CHECK(reply == kReplyOk);
+  }
+
+  auto make_vis = [](uint64_t seq, int64_t now_ns) {
+    real_aim::VisionPacket vis{};
+    vis.frame_seq = seq;
+    vis.exposure_ts_ns = now_ns - 20'000'000LL;
+    real_aim::PlateObs18& plate = vis.plates[0];
+    plate.corners_norm = {{-0.038f, 0.024f, 0.038f, 0.024f, 0.038f, -0.024f, -0.038f, -0.024f}};
+    plate.pnp_pos_norm = {{0.25f, 0.0f, -0.02f}};
+    plate.pnp_rot6d = {{-1.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f}};
+    plate.valid = 1.0f;
+    vis.armor_size = 0.0f;
+    vis.cls_onehot = {{1.0f, 0.0f, 0.0f}};
+    vis.locked_id = real_aim::ArmorName::THREE;
+    vis.target_epoch = 0;
+    vis.has_valid_target = true;
+    return vis;
+  };
+  auto make_state = [](int64_t now_ns, float yaw) {
+    real_aim::RobotState st{};
+    st.rx_ts_ns = now_ns;
+    st.valid = true;
+    st.yaw_imu_rad = yaw;
+    st.pitch_imu_rad = 0.02f;
+    st.chassis_pitch_tilt_rad = 0.0f;
+    st.g_body = {{0.0f, 0.0f, -1.0f}};
+    st.gyro_body_rads = {{0.0f, 0.0f, 0.1f}};
+    st.accel_sf_body_ms2 = {{0.0f, 0.0f, 9.81f}};
+    st.yaw_enc_rad = 0.01f;
+    st.pitch_enc_rad = 0.02f;
+    st.v_prev_ms = 24.5f;
+    st.heat_remaining = 100.0f;
+    st.enemy_color = real_aim::Color::RED;
+    st.aim_enabled = true;
+    return st;
+  };
+
+  for (int tick = 0; tick < 2; ++tick) {
+    const int64_t now_ns = 1'000'000'000LL + static_cast<int64_t>(tick) * 10'000'000LL;
+    uint32_t magic = kMagicStep;
+    const real_aim::VisionPacket vis = make_vis(static_cast<uint64_t>(tick + 1), now_ns);
+    const real_aim::RobotState st = make_state(now_ns, 0.01f * static_cast<float>(tick));
+    CHECK(write_all_fd(child.to_child, &magic, sizeof(magic)));
+    CHECK(write_all_fd(child.to_child, &now_ns, sizeof(now_ns)));
+    CHECK(write_all_fd(child.to_child, &vis, sizeof(vis)));
+    CHECK(write_all_fd(child.to_child, &st, sizeof(st)));
+
+    uint32_t ok = 0;
+    real_aim::GimbalCommand cmd{};
+    real_aim::PolicyOutput po{};
+    std::array<float, 78> obs{};
+    CHECK(read_all_fd(child.from_child, &ok, sizeof(ok)));
+    CHECK(ok == kReplyOk);
+    CHECK(read_all_fd(child.from_child, &cmd, sizeof(cmd)));
+    CHECK(read_all_fd(child.from_child, &po, sizeof(po)));
+    CHECK(read_all_fd(child.from_child, obs.data(), obs.size() * sizeof(float)));
+
+    CHECK(cmd.control_active);
+    CHECK(std::isfinite(cmd.yaw_cmd_rad));
+    CHECK(std::isfinite(cmd.pitch_cmd_rad));
+    CHECK(std::isfinite(po.infer_ms) && po.infer_ms >= 0.0f);
+    CHECK(po.cooldown_steps >= 0 && po.cooldown_steps <= 5);
+    for (float a : po.action_mean) CHECK(std::isfinite(a));
+    for (float e : po.est_pred) CHECK(std::isfinite(e));
+    for (float v : obs) CHECK(std::isfinite(v));
+  }
+
+  // QUIT
+  {
+    uint32_t magic = kMagicQuit;
+    CHECK(write_all_fd(child.to_child, &magic, sizeof(magic)));
+    ::close(child.to_child);
+    child.to_child = -1;
+    int status = 0;
+    CHECK(::waitpid(child.pid, &status, 0) == child.pid);
+    child.waited = true;
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+    ::close(child.from_child);
+    child.from_child = -1;
+  }
+
+  std::cout << "[PASS] tools/sim_verify/sim_closedloop_bridge RST1 + 2xSTP1 + QUIT protocol OK\n";
   return true;
 }
 
@@ -1102,10 +1283,10 @@ bool test_rerun_viewer(const std::string& /*tool_dir*/, const std::string& confi
   std::filesystem::path script_path;
   const std::filesystem::path cfg_path(config_path);
   const std::array<std::filesystem::path, 4> candidates = {
-      cfg_path.parent_path().parent_path() / "tools" / "rerun_viewer.py",
-      cfg_path.parent_path() / "tools" / "rerun_viewer.py",
-      std::filesystem::path("REAL") / "tools" / "rerun_viewer.py",
-      std::filesystem::path("tools") / "rerun_viewer.py",
+      cfg_path.parent_path().parent_path() / "tools" / "viz" / "rerun_viewer.py",
+      cfg_path.parent_path() / "tools" / "viz" / "rerun_viewer.py",
+      std::filesystem::path("REAL") / "tools" / "viz" / "rerun_viewer.py",
+      std::filesystem::path("tools") / "viz" / "rerun_viewer.py",
   };
   for (const auto& candidate : candidates) {
     std::error_code ec;
@@ -1230,7 +1411,7 @@ bool test_rerun_viewer(const std::string& /*tool_dir*/, const std::string& confi
     CHECK(extract_list3(out, "armor_plate_" + std::to_string(k) + "=", plate));
     for (double v : plate) CHECK(std::isfinite(v));
   }
-  std::cout << "[PASS] tools/rerun_viewer.py verify-bbx p_c=["
+  std::cout << "[PASS] tools/viz/rerun_viewer.py verify-bbx p_c=["
             << p_c[0] << "," << p_c[1] << "," << p_c[2] << "] omega=" << omega
             << " r_A=" << r_a << " r_B=" << r_b << " dz=" << dz
             << " plates=4\n";
@@ -1260,6 +1441,7 @@ int main(int argc, char** argv) {
       {"calib_latency", test_calib_latency},
       {"comms_test_tool", test_comms_test_tool},
       {"calib_handeye", test_calib_handeye},
+      {"sim_closedloop_bridge", test_sim_closedloop_bridge},
       {"rerun_viewer", test_rerun_viewer},
   };
   int passed = 0;

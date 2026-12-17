@@ -1,6 +1,6 @@
 file(REMOVE_RECURSE
-  "CMakeFiles/comms_test_tool.dir/tools/comms_test_tool.cpp.o"
-  "CMakeFiles/comms_test_tool.dir/tools/comms_test_tool.cpp.o.d"
+  "CMakeFiles/comms_test_tool.dir/tools/comms/comms_test_tool.cpp.o"
+  "CMakeFiles/comms_test_tool.dir/tools/comms/comms_test_tool.cpp.o.d"
   "comms_test_tool"
   "comms_test_tool.pdb"
 )

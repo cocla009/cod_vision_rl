@@ -282,56 +282,56 @@ endif()
 #   comms_test_tool        -> real_comms
 #   calib_handeye          -> real_vision + real_comms + Eigen3 + OpenCV
 # ------------------------------------------------------------------------------
-add_executable(calib_preflight_check tools/calib_preflight_check.cpp)
+add_executable(calib_preflight_check tools/calib/calib_preflight_check.cpp)
 target_link_libraries(calib_preflight_check PRIVATE real_common)
 target_compile_options(calib_preflight_check PRIVATE -Wall -Wextra -Wpedantic)
 if(REAL_VISION_WERROR)
   target_compile_options(calib_preflight_check PRIVATE -Werror)
 endif()
 
-add_executable(calib_camera tools/calib_camera.cpp tools/calib_camera_quality.cpp)
+add_executable(calib_camera tools/calib/calib_camera.cpp tools/calib/calib_camera_quality.cpp)
 target_link_libraries(calib_camera PRIVATE real_vision ${OpenCV_LIBS})
 target_compile_options(calib_camera PRIVATE -Wall -Wextra -Wpedantic)
 if(REAL_VISION_WERROR)
   target_compile_options(calib_camera PRIVATE -Werror)
 endif()
 
-add_executable(calib_imu_encoders tools/calib_imu_encoders.cpp)
+add_executable(calib_imu_encoders tools/calib/calib_imu_encoders.cpp)
 target_link_libraries(calib_imu_encoders PRIVATE real_comms)
 target_compile_options(calib_imu_encoders PRIVATE -Wall -Wextra -Wpedantic)
 if(REAL_VISION_WERROR)
   target_compile_options(calib_imu_encoders PRIVATE -Werror)
 endif()
 
-add_executable(calib_handeye_verify tools/calib_handeye_verify.cpp)
+add_executable(calib_handeye_verify tools/calib/calib_handeye_verify.cpp)
 target_link_libraries(calib_handeye_verify PRIVATE real_vision)
 target_compile_options(calib_handeye_verify PRIVATE -Wall -Wextra -Wpedantic)
 if(REAL_VISION_WERROR)
   target_compile_options(calib_handeye_verify PRIVATE -Werror)
 endif()
 
-add_executable(blackbox_inspect tools/blackbox_inspect.cpp)
+add_executable(blackbox_inspect tools/viz/blackbox_inspect.cpp)
 target_link_libraries(blackbox_inspect PRIVATE real_telemetry)
 target_compile_options(blackbox_inspect PRIVATE -Wall -Wextra -Wpedantic)
 if(REAL_VISION_WERROR)
   target_compile_options(blackbox_inspect PRIVATE -Werror)
 endif()
 
-add_executable(calib_latency tools/calib_latency.cpp)
+add_executable(calib_latency tools/calib/calib_latency.cpp)
 target_link_libraries(calib_latency PRIVATE real_telemetry)
 target_compile_options(calib_latency PRIVATE -Wall -Wextra -Wpedantic)
 if(REAL_VISION_WERROR)
   target_compile_options(calib_latency PRIVATE -Werror)
 endif()
 
-add_executable(comms_test_tool tools/comms_test_tool.cpp)
+add_executable(comms_test_tool tools/comms/comms_test_tool.cpp)
 target_link_libraries(comms_test_tool PRIVATE real_comms)
 target_compile_options(comms_test_tool PRIVATE -Wall -Wextra -Wpedantic)
 if(REAL_VISION_WERROR)
   target_compile_options(comms_test_tool PRIVATE -Werror)
 endif()
 
-add_executable(calib_handeye tools/calib_handeye.cpp tools/calib_handeye_solver.cpp)
+add_executable(calib_handeye tools/calib/calib_handeye.cpp tools/calib/calib_handeye_solver.cpp)
 target_link_libraries(calib_handeye PRIVATE
   real_vision
   real_comms
@@ -343,7 +343,18 @@ if(REAL_VISION_WERROR)
   target_compile_options(calib_handeye PRIVATE -Werror)
 endif()
 
-add_executable(real_tools_tests tests/test_tools_module.cpp tools/calib_camera_quality.cpp tools/calib_handeye_solver.cpp)
+add_executable(sim_closedloop_bridge tools/sim_verify/sim_closedloop_bridge.cpp)
+target_link_libraries(sim_closedloop_bridge PRIVATE
+  real_common
+  real_policy
+  real_control
+)
+target_compile_options(sim_closedloop_bridge PRIVATE -Wall -Wextra -Wpedantic)
+if(REAL_VISION_WERROR)
+  target_compile_options(sim_closedloop_bridge PRIVATE -Werror)
+endif()
+
+add_executable(real_tools_tests tests/test_tools_module.cpp tools/calib/calib_camera_quality.cpp tools/calib/calib_handeye_solver.cpp)
 target_include_directories(real_tools_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
 target_link_libraries(real_tools_tests PRIVATE real_common ${OpenCV_LIBS} real_telemetry)
 target_compile_options(real_tools_tests PRIVATE -Wall -Wextra -Wpedantic)
@@ -359,6 +370,7 @@ add_dependencies(real_tools_tests
   calib_latency
   comms_test_tool
   calib_handeye
+  sim_closedloop_bridge
 )
 
 enable_testing()
@@ -404,7 +416,7 @@ add_test(
 set_tests_properties(tools_module PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
 # Offline visualization / debugging tool
-add_executable(vision_debug_viewer tools/vision_debug_viewer.cpp)
+add_executable(vision_debug_viewer tools/viz/vision_debug_viewer.cpp)
 target_link_libraries(vision_debug_viewer PRIVATE real_vision)
 target_compile_options(vision_debug_viewer PRIVATE -Wall -Wextra -Wpedantic)
 if(REAL_VISION_WERROR)

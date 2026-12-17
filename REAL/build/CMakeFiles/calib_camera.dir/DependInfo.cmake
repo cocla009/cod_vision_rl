@@ -8,8 +8,8 @@ set(CMAKE_DEPENDS_LANGUAGES
 
 # The set of dependency files which are needed:
 set(CMAKE_DEPENDS_DEPENDENCY_FILES
-  "/home/cocla009/workspace/RL_aim/REAL/tools/calib_camera.cpp" "CMakeFiles/calib_camera.dir/tools/calib_camera.cpp.o" "gcc" "CMakeFiles/calib_camera.dir/tools/calib_camera.cpp.o.d"
-  "/home/cocla009/workspace/RL_aim/REAL/tools/calib_camera_quality.cpp" "CMakeFiles/calib_camera.dir/tools/calib_camera_quality.cpp.o" "gcc" "CMakeFiles/calib_camera.dir/tools/calib_camera_quality.cpp.o.d"
+  "/home/cocla009/workspace/RL_aim/REAL/tools/calib/calib_camera.cpp" "CMakeFiles/calib_camera.dir/tools/calib/calib_camera.cpp.o" "gcc" "CMakeFiles/calib_camera.dir/tools/calib/calib_camera.cpp.o.d"
+  "/home/cocla009/workspace/RL_aim/REAL/tools/calib/calib_camera_quality.cpp" "CMakeFiles/calib_camera.dir/tools/calib/calib_camera_quality.cpp.o" "gcc" "CMakeFiles/calib_camera.dir/tools/calib/calib_camera_quality.cpp.o.d"
   )
 
 # Targets to which this target links which contain Fortran sources.

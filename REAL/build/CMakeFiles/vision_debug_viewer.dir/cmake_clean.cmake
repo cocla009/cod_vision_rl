@@ -1,6 +1,6 @@
 file(REMOVE_RECURSE
-  "CMakeFiles/vision_debug_viewer.dir/tools/vision_debug_viewer.cpp.o"
-  "CMakeFiles/vision_debug_viewer.dir/tools/vision_debug_viewer.cpp.o.d"
+  "CMakeFiles/vision_debug_viewer.dir/tools/viz/vision_debug_viewer.cpp.o"
+  "CMakeFiles/vision_debug_viewer.dir/tools/viz/vision_debug_viewer.cpp.o.d"
   "vision_debug_viewer"
   "vision_debug_viewer.pdb"
 )

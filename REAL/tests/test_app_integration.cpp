@@ -3,8 +3,10 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cctype>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -18,8 +20,12 @@
 #include <utility>
 #include <vector>
 
+#include <sys/wait.h>
+
 #include <Eigen/Dense>
 #include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
+#include <opencv2/videoio.hpp>
 
 #include "common/calib_config.hpp"
 #include "common/types.hpp"
@@ -434,6 +440,160 @@ bool test_full_chain_integration(const CalibConfig& base) {
   return true;
 }
 
+struct TestPathCleanup {
+  std::filesystem::path dir;
+  std::string file;
+
+  ~TestPathCleanup() {
+    std::error_code ec;
+    if (!file.empty()) {
+      std::filesystem::remove(file, ec);
+    }
+    ec.clear();
+    if (!dir.empty()) {
+      std::filesystem::remove_all(dir, ec);
+    }
+  }
+};
+
+std::string shell_quote(const std::string& value) {
+  std::string out = "'";
+  for (char c : value) {
+    if (c == '\'') {
+      out += "'\\''";
+    } else {
+      out += c;
+    }
+  }
+  out += "'";
+  return out;
+}
+
+std::string extract_line_value(const std::string& text, const std::string& prefix) {
+  const std::size_t pos = text.find(prefix);
+  if (pos == std::string::npos) return {};
+  const std::size_t start = pos + prefix.size();
+  const std::size_t end = text.find('\n', start);
+  std::string value =
+      text.substr(start, end == std::string::npos ? std::string::npos : end - start);
+  while (!value.empty() &&
+         (value.back() == '\r' || value.back() == ' ' || value.back() == '\t')) {
+    value.pop_back();
+  }
+  return value;
+}
+
+bool write_synthetic_armor_video(const std::filesystem::path& path) {
+  cv::VideoWriter writer;
+  const int fourcc = cv::VideoWriter::fourcc('M', 'J', 'P', 'G');
+  const cv::Size size(640, 480);
+  if (!writer.open(path.string(), fourcc, 30.0, size) || !writer.isOpened()) {
+    return false;
+  }
+  for (int i = 0; i < 15; ++i) {
+    cv::Mat frame(size, CV_8UC3, cv::Scalar(24, 24, 28));
+    const int cx = 320 + (i - 7) * 2;
+    const int cy = 240;
+    const int bar_w = 16;
+    const int bar_h = 112;
+    const int gap = 84;
+    cv::rectangle(frame,
+                  cv::Rect(cx - gap / 2 - bar_w, cy - bar_h / 2, bar_w, bar_h),
+                  cv::Scalar(0, 0, 255), cv::FILLED);
+    cv::rectangle(frame, cv::Rect(cx + gap / 2, cy - bar_h / 2, bar_w, bar_h),
+                  cv::Scalar(0, 0, 255), cv::FILLED);
+    cv::rectangle(frame, cv::Rect(cx - gap / 2, cy - 36, gap, 72),
+                  cv::Scalar(25, 25, 85), cv::FILLED);
+    writer.write(frame);
+  }
+  writer.release();
+  std::error_code ec;
+  return std::filesystem::exists(path, ec) &&
+         std::filesystem::file_size(path, ec) > 0;
+}
+
+bool test_virtual_mcu_video_replay(const std::string& cfg_path,
+                                   const std::filesystem::path& app_bin) {
+  const std::filesystem::path tmp = make_temp_dir();
+  TestPathCleanup cleanup;
+  cleanup.dir = tmp;
+  const std::filesystem::path video_path = tmp / "synthetic_red_armor.avi";
+  CHECK(std::filesystem::exists(app_bin));
+  CHECK(write_synthetic_armor_video(video_path));
+
+  const std::string cmd =
+      shell_quote(app_bin.string()) + " --config " + shell_quote(cfg_path) +
+      " --virtual-mcu --enemy-color red --virtual-pitch-deg 5.0 --video " +
+      shell_quote(video_path.string()) +
+      " --video-fps 60 --steps 30 --session-tag video_test 2>&1";
+  FILE* pipe = popen(cmd.c_str(), "r");
+  CHECK(pipe != nullptr);
+  std::string output;
+  char buffer[512];
+  while (std::fgets(buffer, sizeof(buffer), pipe) != nullptr) {
+    output += buffer;
+  }
+  const int status = pclose(pipe);
+  if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0)) {
+    std::cerr << "real_aim_app failed (status=" << status << ")\n"
+              << output << "\n";
+    return false;
+  }
+
+  CHECK(output.find("video:") != std::string::npos);
+  const std::size_t frames_pos = output.find("vision: frames=");
+  CHECK(frames_pos != std::string::npos);
+  const std::size_t num_start = frames_pos + std::string("vision: frames=").size();
+  std::size_t num_end = num_start;
+  while (num_end < output.size() &&
+         std::isdigit(static_cast<unsigned char>(output[num_end]))) {
+    ++num_end;
+  }
+  CHECK(num_end > num_start);
+  const unsigned long long vision_frames =
+      std::stoull(output.substr(num_start, num_end - num_start));
+  CHECK(vision_frames > 0);
+
+  const std::string bbx_path =
+      extract_line_value(output, "blackbox logger started: ");
+  CHECK(!bbx_path.empty() && bbx_path != "(disabled)");
+  cleanup.file = bbx_path;
+  CHECK(std::filesystem::exists(bbx_path));
+
+  std::ifstream in(bbx_path, std::ios::binary);
+  CHECK(in.is_open());
+  real_telemetry::BlackBoxFileHeader hdr{};
+  in.read(reinterpret_cast<char*>(&hdr), static_cast<std::streamsize>(sizeof(hdr)));
+  CHECK(in.gcount() == static_cast<std::streamsize>(sizeof(hdr)));
+  CHECK(std::memcmp(hdr.magic, "RLAIMBB1", 8) == 0);
+  CHECK(hdr.version == real_telemetry::kBlackBoxVersion);
+  CHECK(hdr.record_size == sizeof(BlackBoxFrame));
+  const std::uintmax_t file_size = std::filesystem::file_size(bbx_path);
+  CHECK(file_size >= sizeof(real_telemetry::BlackBoxFileHeader));
+  CHECK((file_size - sizeof(real_telemetry::BlackBoxFileHeader)) %
+            sizeof(BlackBoxFrame) ==
+        0);
+  const std::uintmax_t frame_count =
+      (file_size - sizeof(real_telemetry::BlackBoxFileHeader)) /
+      sizeof(BlackBoxFrame);
+  CHECK(frame_count == 30);
+
+  int64_t prev_ts = 0;
+  for (std::uintmax_t i = 0; i < frame_count; ++i) {
+    BlackBoxFrame got{};
+    in.read(reinterpret_cast<char*>(&got), static_cast<std::streamsize>(sizeof(got)));
+    CHECK(in.gcount() == static_cast<std::streamsize>(sizeof(got)));
+    CHECK(got.now_ns > prev_ts);
+    CHECK(std::isfinite(got.gimbal_command.yaw_cmd_rad));
+    CHECK(std::isfinite(got.gimbal_command.pitch_cmd_rad));
+    prev_ts = got.now_ns;
+  }
+  char extra = 0;
+  in.read(&extra, 1);
+  CHECK(in.gcount() == 0);
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -445,13 +605,31 @@ int main(int argc, char** argv) {
     std::cerr << "Failed to load config " << cfg_path << ": " << e.what() << "\n";
     return 2;
   }
-  const bool ok = test_full_chain_integration(cfg);
-  if (ok) {
+  const bool full_chain_ok = test_full_chain_integration(cfg);
+  if (full_chain_ok) {
     std::cout << "[PASS] app_integration/full_chain_30_ticks\n";
-    std::cout << "app_integration: 1/1 passed\n";
-    return 0;
+  } else {
+    std::cerr << "[FAIL] app_integration/full_chain_30_ticks\n";
   }
-  std::cerr << "[FAIL] app_integration/full_chain_30_ticks\n";
-  std::cout << "app_integration: 0/1 passed\n";
-  return 1;
+
+  std::filesystem::path app_bin;
+  {
+    std::error_code ec;
+    app_bin = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (ec || app_bin.empty()) {
+      ec.clear();
+      app_bin = std::filesystem::absolute(argv[0], ec);
+    }
+    app_bin = app_bin.parent_path() / "real_aim_app";
+  }
+  const bool video_replay_ok = test_virtual_mcu_video_replay(cfg_path, app_bin);
+  if (video_replay_ok) {
+    std::cout << "[PASS] app_integration/virtual_mcu_video_replay\n";
+  } else {
+    std::cerr << "[FAIL] app_integration/virtual_mcu_video_replay\n";
+  }
+
+  const int passed = (full_chain_ok ? 1 : 0) + (video_replay_ok ? 1 : 0);
+  std::cout << "app_integration: " << passed << "/2 passed\n";
+  return (full_chain_ok && video_replay_ok) ? 0 : 1;
 }

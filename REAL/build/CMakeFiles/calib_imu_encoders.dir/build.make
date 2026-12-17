@@ -72,28 +72,28 @@ include CMakeFiles/calib_imu_encoders.dir/flags.make
 CMakeFiles/calib_imu_encoders.dir/codegen:
 .PHONY : CMakeFiles/calib_imu_encoders.dir/codegen
 
-CMakeFiles/calib_imu_encoders.dir/tools/calib_imu_encoders.cpp.o: CMakeFiles/calib_imu_encoders.dir/flags.make
-CMakeFiles/calib_imu_encoders.dir/tools/calib_imu_encoders.cpp.o: /home/cocla009/workspace/RL_aim/REAL/tools/calib_imu_encoders.cpp
-CMakeFiles/calib_imu_encoders.dir/tools/calib_imu_encoders.cpp.o: CMakeFiles/calib_imu_encoders.dir/compiler_depend.ts
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green --progress-dir=/home/cocla009/workspace/RL_aim/REAL/build/CMakeFiles --progress-num=$(CMAKE_PROGRESS_1) "Building CXX object CMakeFiles/calib_imu_encoders.dir/tools/calib_imu_encoders.cpp.o"
-	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -MD -MT CMakeFiles/calib_imu_encoders.dir/tools/calib_imu_encoders.cpp.o -MF CMakeFiles/calib_imu_encoders.dir/tools/calib_imu_encoders.cpp.o.d -o CMakeFiles/calib_imu_encoders.dir/tools/calib_imu_encoders.cpp.o -c /home/cocla009/workspace/RL_aim/REAL/tools/calib_imu_encoders.cpp
+CMakeFiles/calib_imu_encoders.dir/tools/calib/calib_imu_encoders.cpp.o: CMakeFiles/calib_imu_encoders.dir/flags.make
+CMakeFiles/calib_imu_encoders.dir/tools/calib/calib_imu_encoders.cpp.o: /home/cocla009/workspace/RL_aim/REAL/tools/calib/calib_imu_encoders.cpp
+CMakeFiles/calib_imu_encoders.dir/tools/calib/calib_imu_encoders.cpp.o: CMakeFiles/calib_imu_encoders.dir/compiler_depend.ts
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green --progress-dir=/home/cocla009/workspace/RL_aim/REAL/build/CMakeFiles --progress-num=$(CMAKE_PROGRESS_1) "Building CXX object CMakeFiles/calib_imu_encoders.dir/tools/calib/calib_imu_encoders.cpp.o"
+	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -MD -MT CMakeFiles/calib_imu_encoders.dir/tools/calib/calib_imu_encoders.cpp.o -MF CMakeFiles/calib_imu_encoders.dir/tools/calib/calib_imu_encoders.cpp.o.d -o CMakeFiles/calib_imu_encoders.dir/tools/calib/calib_imu_encoders.cpp.o -c /home/cocla009/workspace/RL_aim/REAL/tools/calib/calib_imu_encoders.cpp
 
-CMakeFiles/calib_imu_encoders.dir/tools/calib_imu_encoders.cpp.i: cmake_force
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Preprocessing CXX source to CMakeFiles/calib_imu_encoders.dir/tools/calib_imu_encoders.cpp.i"
-	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -E /home/cocla009/workspace/RL_aim/REAL/tools/calib_imu_encoders.cpp > CMakeFiles/calib_imu_encoders.dir/tools/calib_imu_encoders.cpp.i
+CMakeFiles/calib_imu_encoders.dir/tools/calib/calib_imu_encoders.cpp.i: cmake_force
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Preprocessing CXX source to CMakeFiles/calib_imu_encoders.dir/tools/calib/calib_imu_encoders.cpp.i"
+	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -E /home/cocla009/workspace/RL_aim/REAL/tools/calib/calib_imu_encoders.cpp > CMakeFiles/calib_imu_encoders.dir/tools/calib/calib_imu_encoders.cpp.i
 
-CMakeFiles/calib_imu_encoders.dir/tools/calib_imu_encoders.cpp.s: cmake_force
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Compiling CXX source to assembly CMakeFiles/calib_imu_encoders.dir/tools/calib_imu_encoders.cpp.s"
-	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -S /home/cocla009/workspace/RL_aim/REAL/tools/calib_imu_encoders.cpp -o CMakeFiles/calib_imu_encoders.dir/tools/calib_imu_encoders.cpp.s
+CMakeFiles/calib_imu_encoders.dir/tools/calib/calib_imu_encoders.cpp.s: cmake_force
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Compiling CXX source to assembly CMakeFiles/calib_imu_encoders.dir/tools/calib/calib_imu_encoders.cpp.s"
+	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -S /home/cocla009/workspace/RL_aim/REAL/tools/calib/calib_imu_encoders.cpp -o CMakeFiles/calib_imu_encoders.dir/tools/calib/calib_imu_encoders.cpp.s
 
 # Object files for target calib_imu_encoders
 calib_imu_encoders_OBJECTS = \
-"CMakeFiles/calib_imu_encoders.dir/tools/calib_imu_encoders.cpp.o"
+"CMakeFiles/calib_imu_encoders.dir/tools/calib/calib_imu_encoders.cpp.o"
 
 # External object files for target calib_imu_encoders
 calib_imu_encoders_EXTERNAL_OBJECTS =
 
-calib_imu_encoders: CMakeFiles/calib_imu_encoders.dir/tools/calib_imu_encoders.cpp.o
+calib_imu_encoders: CMakeFiles/calib_imu_encoders.dir/tools/calib/calib_imu_encoders.cpp.o
 calib_imu_encoders: CMakeFiles/calib_imu_encoders.dir/build.make
 calib_imu_encoders: libreal_comms.a
 calib_imu_encoders: libreal_common.a

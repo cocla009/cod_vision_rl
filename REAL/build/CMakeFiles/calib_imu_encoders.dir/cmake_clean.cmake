@@ -1,6 +1,6 @@
 file(REMOVE_RECURSE
-  "CMakeFiles/calib_imu_encoders.dir/tools/calib_imu_encoders.cpp.o"
-  "CMakeFiles/calib_imu_encoders.dir/tools/calib_imu_encoders.cpp.o.d"
+  "CMakeFiles/calib_imu_encoders.dir/tools/calib/calib_imu_encoders.cpp.o"
+  "CMakeFiles/calib_imu_encoders.dir/tools/calib/calib_imu_encoders.cpp.o.d"
   "calib_imu_encoders"
   "calib_imu_encoders.pdb"
 )

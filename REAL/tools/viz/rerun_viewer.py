@@ -8,8 +8,10 @@ The binary black-box decoder uses only the Python standard library so that
 
 import argparse
 import collections
+import errno
 import math
 import os
+import select
 import socket
 import struct
 import sys
@@ -246,7 +248,7 @@ def wrap_pi(angle):
     return wrapped - math.pi
 
 
-def reconstruct_enemy_geometry(frame, prev_theta0=None, dt_s=0.0):
+def reconstruct_enemy_geometry(frame, prev_theta0=None, dt_s=0.0, theta_alpha=1.0):
     rs = frame["robot_state"]
     vis = frame["vision"]
     enemy = decode_enemy_model(frame["policy_output"]["est_pred"])
@@ -259,9 +261,21 @@ def reconstruct_enemy_geometry(frame, prev_theta0=None, dt_s=0.0):
     if have_visual:
         n_body = plate0["pnp_rot6d"][0:3]
         n_world = mat_vec(R, n_body)
-        theta0 = math.atan2(n_world[1], n_world[0])
+        theta_vis = math.atan2(n_world[1], n_world[0])
+        if prev_theta0 is not None and 0.0 < theta_alpha < 1.0:
+            err = wrap_pi(theta_vis - prev_theta0)
+            if abs(err) > math.radians(60.0):
+                theta0 = theta_vis
+            else:
+                theta0 = wrap_pi(prev_theta0 + theta_alpha * err)
+        else:
+            theta0 = theta_vis
     elif prev_theta0 is not None:
-        theta0 = prev_theta0 + enemy["omega"] * dt_s
+        dt_clamped = clamp(dt_s, 0.0, 0.2)
+        if abs(enemy["omega"]) >= 0.4:
+            theta0 = wrap_pi(prev_theta0 + enemy["omega"] * dt_clamped)
+        else:
+            theta0 = prev_theta0
     else:
         theta0 = 0.0
 
@@ -411,14 +425,17 @@ def _lazy_viewer_imports():
 
 
 class RerunLogger:
-    def __init__(self, rr, np, save_path=None, headless=False):
+    def __init__(self, rr, np, save_path=None, headless=False, theta_alpha=0.2,
+                 memory_limit="256MB"):
         self.rr = rr
         self.np = np
         self.trail = collections.deque(maxlen=100)
         self.last_frame_now_ns = None
         self.theta0 = None
+        self.theta_alpha = float(theta_alpha)
+        self.memory_limit = memory_limit if memory_limit is not None else ""
         try:
-            rr.init("real_aim_rerun_viewer", spawn=not headless)
+            rr.init("real_aim_rerun_viewer", spawn=False)
         except TypeError:
             rr.init("real_aim_rerun_viewer")
         if save_path:
@@ -429,6 +446,18 @@ class RerunLogger:
                     rr.save(save_path, application_id="real_aim_rerun_viewer")
                 except Exception:
                     pass
+        if not headless:
+            if self.memory_limit and self.memory_limit != "0":
+                try:
+                    rr.spawn(memory_limit=self.memory_limit)
+                except TypeError as exc:
+                    print("[WARN] rr.spawn(memory_limit=...) unsupported (%s); "
+                          "falling back to rr.spawn()" % exc, flush=True)
+                    rr.spawn()
+            else:
+                rr.spawn()
+            print("[INFO] Rerun viewer spawned (memory_limit=%s)" % self.memory_limit,
+                  flush=True)
         self._log_static_scene()
 
     def _log_static_scene(self):
@@ -518,7 +547,7 @@ class RerunLogger:
         except Exception as exc:
             print("[WARN] log_image failed: %s" % exc, flush=True)
 
-    def log_frame(self, frame, t_sec=None):
+    def log_frame(self, frame, t_sec=None, loop_dt_ms_override=None):
         rr = self.rr
         rs = frame["robot_state"]
         po = frame["policy_output"]
@@ -527,7 +556,8 @@ class RerunLogger:
         if t_sec is None:
             t_sec = (now_ns - self.last_frame_now_ns) * 1e-9 if self.last_frame_now_ns else 0.0
         dt_s = 0.0 if self.last_frame_now_ns is None else (now_ns - self.last_frame_now_ns) * 1e-9
-        geom = reconstruct_enemy_geometry(frame, self.theta0, dt_s)
+        geom = reconstruct_enemy_geometry(frame, self.theta0, dt_s,
+                                          theta_alpha=self.theta_alpha)
         self.theta0 = geom["theta0"]
         self.last_frame_now_ns = now_ns
         self.set_time(t_sec)
@@ -553,7 +583,8 @@ class RerunLogger:
 
         age_ms = ((now_ns - frame["vision"]["exposure_ts_ns"]) * 1e-6
                   if frame["vision"]["exposure_ts_ns"] > 0 else 0.0)
-        loop_dt_ms = dt_s * 1e3
+        loop_dt_ms = (float(loop_dt_ms_override) if loop_dt_ms_override is not None
+                      else dt_s * 1e3)
         self.log_scalar("curves/timing/vision_age_ms", age_ms)
         self.log_scalar("curves/timing/infer_ms", po["infer_ms"])
         self.log_scalar("curves/timing/loop_dt_ms", loop_dt_ms)
@@ -638,6 +669,7 @@ class RerunLogger:
         if not has_enemy:
             self._clear_entity("world/enemy_model", recursive=True)
             self.trail.clear()
+            self.theta0 = None
             return
 
         self.trail.append(p_c_w)
@@ -713,7 +745,10 @@ def parse_listen_addr(text):
 
 def run_listen(args):
     rr, np = _lazy_viewer_imports()
-    logger = RerunLogger(rr, np, args.save, args.headless)
+    theta_alpha = getattr(args, "theta_smooth", 0.2)
+    logger = RerunLogger(rr, np, args.save, args.headless, theta_alpha=theta_alpha,
+                         memory_limit=getattr(args, "memory_limit", "256MB"))
+    ui_hz = float(getattr(args, "ui_hz", 20.0))
     host, port = parse_listen_addr(args.listen)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -722,15 +757,24 @@ def run_listen(args):
     except OSError:
         pass
     sock.bind((host, port))
-    sock.settimeout(0.25)
+    sock.setblocking(False)
     print("[INFO] listening on %s:%d" % (host, port), flush=True)
 
     pending = {}
     first_ts_ns = None
-    frames = 0
+    rx_frames = 0
+    ui_frames = 0
+    dropped_frames = 0
     raw_img = 0
     det_img = 0
+    raw_chunks = 0
+    det_chunks = 0
     incomplete_dropped = 0
+    prev_rx_now_ns = None
+    latest_frame = None
+    latest_raw_img = None
+    latest_det_img = None
+    last_log_mono = None
     last_stat = time.monotonic()
 
     def cleanup_pending(now):
@@ -745,79 +789,112 @@ def run_listen(args):
             del pending[oldest]
             incomplete_dropped += 1
 
-    def maybe_print_stat(now):
-        nonlocal last_stat
-        if now - last_stat >= 2.0:
-            print("[STAT] frames=%d raw_img=%d det_img=%d incomplete_img=%d"
-                  % (frames, raw_img, det_img, incomplete_dropped), flush=True)
-            last_stat = now
+    def print_stat():
+        print("[STAT] rx_frames=%d ui_frames=%d dropped_frames=%d raw_img=%d "
+              "det_img=%d raw_chunks=%d det_chunks=%d incomplete_img=%d"
+              % (rx_frames, ui_frames, dropped_frames, raw_img, det_img,
+                 raw_chunks, det_chunks, incomplete_dropped), flush=True)
 
     try:
         while True:
-            now = time.monotonic()
-            data = None
-            try:
-                data, _addr = sock.recvfrom(65535)
-            except socket.timeout:
-                data = None
-            if data is not None:
-                if len(data) >= RERUN_HEADER_STRUCT.size:
+            readable, _, _ = select.select([sock], [], [], 0.05)
+            if readable:
+                while True:
+                    try:
+                        data, _addr = sock.recvfrom(65535)
+                    except BlockingIOError:
+                        break
+                    except OSError as exc:
+                        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                            break
+                        print("[WARN] recvfrom failed: %s" % exc, flush=True)
+                        break
+                    if len(data) < RERUN_HEADER_STRUCT.size:
+                        continue
                     (magic, msg_type, channel, chunk_idx, total_chunks,
                      payload_len, seq_id, ts_ns) = RERUN_HEADER_STRUCT.unpack_from(data, 0)
-                    if (magic == b"RLRR" and payload_len <= 1200 and
-                            total_chunks >= 1 and chunk_idx < total_chunks and
-                            len(data) >= RERUN_HEADER_STRUCT.size + payload_len):
-                        key = (msg_type, channel, seq_id)
-                        entry = pending.get(key)
-                        if entry is None:
-                            if len(pending) >= 16:
-                                oldest = min(pending.keys(),
-                                             key=lambda k: pending[k]["last_update"])
-                                del pending[oldest]
-                                incomplete_dropped += 1
-                            entry = {"total": total_chunks, "parts": {},
-                                     "last_update": now}
-                            pending[key] = entry
-                        entry["last_update"] = now
-                        entry["parts"][chunk_idx] = data[
-                            RERUN_HEADER_STRUCT.size:
-                            RERUN_HEADER_STRUCT.size + payload_len]
-                        if (len(entry["parts"]) == entry["total"] and
-                                all(i in entry["parts"] for i in range(entry["total"]))):
-                            payload = b"".join(entry["parts"][i]
-                                               for i in range(entry["total"]))
-                            del pending[key]
+                    if (magic != b"RLRR" or payload_len > 1200 or
+                            total_chunks < 1 or chunk_idx >= total_chunks or
+                            len(data) < RERUN_HEADER_STRUCT.size + payload_len):
+                        continue
+                    if msg_type == 2:
+                        if channel == 0:
+                            raw_chunks += 1
+                        elif channel == 1:
+                            det_chunks += 1
+                    key = (msg_type, channel, seq_id)
+                    entry = pending.get(key)
+                    if entry is None:
+                        if len(pending) >= 16:
+                            oldest = min(pending.keys(),
+                                         key=lambda k: pending[k]["last_update"])
+                            del pending[oldest]
+                            incomplete_dropped += 1
+                        entry = {"total": total_chunks, "parts": {},
+                                 "last_update": time.monotonic()}
+                        pending[key] = entry
+                    entry["last_update"] = time.monotonic()
+                    entry["parts"][chunk_idx] = data[
+                        RERUN_HEADER_STRUCT.size:
+                        RERUN_HEADER_STRUCT.size + payload_len]
+                    if (len(entry["parts"]) == entry["total"] and
+                            all(i in entry["parts"] for i in range(entry["total"]))):
+                        payload = b"".join(entry["parts"][i]
+                                           for i in range(entry["total"]))
+                        del pending[key]
+                        if msg_type == 1 and len(payload) == FRAME_SIZE:
+                            try:
+                                frame = decode_frame(payload)
+                                if first_ts_ns is None:
+                                    first_ts_ns = frame["now_ns"]
+                                t_sec = (frame["now_ns"] - first_ts_ns) * 1e-9
+                                rx_frames += 1
+                                actual_dt_ms = 0.0
+                                if prev_rx_now_ns is not None:
+                                    actual_dt_ms = (frame["now_ns"] - prev_rx_now_ns) * 1e-6
+                                prev_rx_now_ns = frame["now_ns"]
+                                if latest_frame is not None:
+                                    dropped_frames += 1
+                                latest_frame = (frame, t_sec, actual_dt_ms)
+                            except Exception as exc:
+                                print("[WARN] frame decode failed: %s" % exc, flush=True)
+                        elif msg_type == 2:
                             if first_ts_ns is None:
-                                if msg_type == 1 and len(payload) == FRAME_SIZE:
-                                    first_ts_ns = struct.unpack_from("<q", payload, 0)[0]
-                                else:
-                                    first_ts_ns = ts_ns
-                            if msg_type == 1 and len(payload) == FRAME_SIZE:
-                                try:
-                                    frame = decode_frame(payload)
-                                    t_sec = (frame["now_ns"] - first_ts_ns) * 1e-9
-                                    logger.log_frame(frame, t_sec)
-                                    frames += 1
-                                except Exception as exc:
-                                    print("[WARN] frame decode/log failed: %s" % exc,
-                                          flush=True)
-                            elif msg_type == 2:
-                                if channel == 0:
-                                    logger.log_image(
-                                        "camera/raw", payload,
-                                        (ts_ns - first_ts_ns) * 1e-9)
-                                    raw_img += 1
-                                elif channel == 1:
-                                    logger.log_image(
-                                        "camera/detected", payload,
-                                        (ts_ns - first_ts_ns) * 1e-9)
-                                    det_img += 1
+                                first_ts_ns = ts_ns
+                            t_sec = (ts_ns - first_ts_ns) * 1e-9
+                            if channel == 0:
+                                latest_raw_img = (payload, t_sec)
+                                raw_img += 1
+                            elif channel == 1:
+                                latest_det_img = (payload, t_sec)
+                                det_img += 1
+
             now = time.monotonic()
             cleanup_pending(now)
-            maybe_print_stat(now)
+            if latest_frame is not None:
+                min_period = (1.0 / ui_hz) if ui_hz > 0.0 else 0.0
+                if (ui_hz <= 0.0 or last_log_mono is None or
+                        now - last_log_mono >= min_period):
+                    frame, t_sec, actual_dt_ms = latest_frame
+                    logger.log_frame(frame, t_sec, loop_dt_ms_override=actual_dt_ms)
+                    ui_frames += 1
+                    last_log_mono = now
+                    latest_frame = None
+            if latest_raw_img is not None:
+                payload, t_sec = latest_raw_img
+                logger.log_image("camera/raw", payload, t_sec)
+                latest_raw_img = None
+            if latest_det_img is not None:
+                payload, t_sec = latest_det_img
+                logger.log_image("camera/detected", payload, t_sec)
+                latest_det_img = None
+            if now - last_stat >= 2.0:
+                print_stat()
+                last_stat = now
     except KeyboardInterrupt:
         pass
     finally:
+        print_stat()
         sock.close()
     return 0
 
@@ -829,7 +906,9 @@ def run_bbx_viewer(args):
     except Exception as exc:
         sys.stderr.write("[ERROR] %s\n" % exc)
         return 1
-    logger = RerunLogger(rr, np, args.save, args.headless)
+    logger = RerunLogger(rr, np, args.save, args.headless,
+                         theta_alpha=getattr(args, "theta_smooth", 0.2),
+                         memory_limit=getattr(args, "memory_limit", "256MB"))
     if not frames:
         print("[WARN] bbx contains no frames")
         return 0
@@ -850,7 +929,15 @@ def main(argv=None):
     parser.add_argument("--save", help="optional save output .rrd path")
     parser.add_argument("--headless", action="store_true",
                         help="do not spawn Rerun viewer window")
+    parser.add_argument("--ui-hz", type=float, default=20.0,
+                        help="max live curves/world render rate in Hz (<=0 unlimited)")
+    parser.add_argument("--theta-smooth", type=float, default=0.2,
+                        help="3D enemy heading circular smoothing alpha in (0, 1]")
+    parser.add_argument("--memory-limit", type=str, default="256MB",
+                        help="Rerun viewer rolling memory limit (e.g. 256MB, 512MB, 1GB; 0/empty=default)")
     args = parser.parse_args(argv)
+    if not (0.0 < args.theta_smooth <= 1.0):
+        parser.error("--theta-smooth must be in (0, 1]")
 
     if args.verify_bbx:
         return run_verify_bbx(args.verify_bbx)

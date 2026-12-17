@@ -1,6 +1,6 @@
 file(REMOVE_RECURSE
-  "CMakeFiles/calib_handeye_verify.dir/tools/calib_handeye_verify.cpp.o"
-  "CMakeFiles/calib_handeye_verify.dir/tools/calib_handeye_verify.cpp.o.d"
+  "CMakeFiles/calib_handeye_verify.dir/tools/calib/calib_handeye_verify.cpp.o"
+  "CMakeFiles/calib_handeye_verify.dir/tools/calib/calib_handeye_verify.cpp.o.d"
   "calib_handeye_verify"
   "calib_handeye_verify.pdb"
 )

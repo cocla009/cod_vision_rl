@@ -16,6 +16,8 @@ using real_aim::CameraDistortion;
 using real_aim::CameraIntrinsics;
 using real_aim::VisionConfig;
 
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kArmorTiltRad = 15.0 * kPi / 180.0;
 constexpr double kMinCameraDepthM = 0.20;
 constexpr double kMinPositiveDepthM = 0.25;
 constexpr double kMinNormalProjectionNorm = 1e-4;
@@ -218,12 +220,17 @@ bool ArmorSolver::solve(Armor& armor, const Eigen::Vector3f& g_body) const {
   struct Candidate {
     Eigen::Matrix3d R_body_armor = Eigen::Matrix3d::Identity();
     Eigen::Vector3d p_body = Eigen::Vector3d::Zero();
+    Eigen::Vector3d n_cand_h = Eigen::Vector3d::Zero();
     double reproj_err = std::numeric_limits<double>::infinity();
     double score = std::numeric_limits<double>::infinity();
+    double up_align = -1.0;
+    double t_cv_z = 0.0;
     bool valid = false;
+    bool n_h_valid = false;
   };
 
   Candidate best;
+  std::vector<Candidate> candidates;
   const std::size_t n_cand = std::min(rvecs.size(), tvecs.size());
   for (std::size_t i = 0; i < n_cand; ++i) {
     if (rvecs[i].empty() || tvecs[i].empty()) {
@@ -261,7 +268,8 @@ bool ArmorSolver::solve(Armor& armor, const Eigen::Vector3f& g_body) const {
       continue;
     }
 
-    // Reprojection error in normalized image coordinates
+    // Reprojection error: sum of pixel-space L2 corner distances (same
+    // metric and units as the fixed-translation yaw cost below).
     double err = 0.0;
     bool reproj_ok = true;
     for (int k = 0; k < 4; ++k) {
@@ -272,9 +280,11 @@ bool ArmorSolver::solve(Armor& armor, const Eigen::Vector3f& g_body) const {
       }
       const double u = P_cv.x() / P_cv.z();
       const double v = P_cv.y() / P_cv.z();
-      const double du = u - pts_norm[static_cast<std::size_t>(k)].x();
-      const double dv = v - pts_norm[static_cast<std::size_t>(k)].y();
-      err += du * du + dv * dv;
+      const double dx = static_cast<double>(intr.fx) *
+                        (u - pts_norm[static_cast<std::size_t>(k)].x());
+      const double dy = static_cast<double>(intr.fy) *
+                        (v - pts_norm[static_cast<std::size_t>(k)].y());
+      err += std::hypot(dx, dy);
     }
     if (!reproj_ok || !std::isfinite(err)) {
       continue;
@@ -302,10 +312,18 @@ bool ArmorSolver::solve(Armor& armor, const Eigen::Vector3f& g_body) const {
     cand.p_body = p_body;
     cand.reproj_err = err;
     cand.score = err + 0.02 * (1.0 - up_align);
+    cand.up_align = up_align;
+    cand.t_cv_z = t_cv.z();
     cand.valid = (cos_raw > 0.0);
+    const Eigen::Vector3d n_h_raw = n_raw - n_raw.dot(up_body) * up_body;
+    cand.n_h_valid = (n_h_raw.norm() >= kMinNormalProjectionNorm);
+    if (cand.n_h_valid) {
+      cand.n_cand_h = n_h_raw.normalized();
+    }
     if (!cand.valid) {
       continue;
     }
+    candidates.push_back(cand);
     if (!best.valid || cand.score < best.score) {
       best = cand;
     }
@@ -316,30 +334,166 @@ bool ArmorSolver::solve(Armor& armor, const Eigen::Vector3f& g_body) const {
     return false;
   }
 
-  // 4. Transform to pitch_link body frame, remove armor 15-deg tilt by horizontal projection
-  Eigen::Vector3d n_raw = best.R_body_armor.col(2);
-  if (!finite_vec(n_raw) || n_raw.norm() < 1e-6) {
+  // 3b. Fixed-translation IMU-gravity-constrained 1-DoF yaw optimization.
+  // The camera-frame translation from the best IPPE/SQPnP candidate is fixed
+  // for the whole yaw scan so depth cannot trade against yaw near phi=0
+  // (aligned with sp_vision Solver::optimize_yaw).
+  const Eigen::Vector3d t_cv_fixed = R_pb.transpose() * best.p_body;
+  if (!finite_vec(t_cv_fixed) || t_cv_fixed.z() <= kMinCameraDepthM) {
     clear_solution(armor);
     return false;
-  }
-  n_raw.normalize();
-  const Eigen::Vector3d p_body = best.p_body;
-  if (n_raw.dot(-p_body) < 0.0) {
-    n_raw = -n_raw;
   }
 
-  Eigen::Vector3d n_proj = n_raw - n_raw.dot(up_body) * up_body;
-  if (n_proj.norm() < kMinNormalProjectionNorm) {
+  // Horizontal basis is fixed by up_body = -g; 15-degree armor tilt is kept.
+  const Eigen::Vector3d ex_seed(1.0, 0.0, 0.0);
+  Eigen::Vector3d e_x = ex_seed - ex_seed.dot(up_body) * up_body;
+  if (e_x.norm() < 1e-6) {
+    const Eigen::Vector3d ey_seed(0.0, 1.0, 0.0);
+    e_x = ey_seed - ey_seed.dot(up_body) * up_body;
+  }
+  if (e_x.norm() < 1e-6) {
     clear_solution(armor);
     return false;
   }
-  const Eigen::Vector3d n_body = n_proj.normalized();
-  Eigen::Vector3d t_body_vec = up_body.cross(n_body);
+  e_x.normalize();
+  Eigen::Vector3d e_y = up_body.cross(e_x);
+  if (e_y.norm() < 1e-6) {
+    clear_solution(armor);
+    return false;
+  }
+  e_y.normalize();
+
+  const double cos_tilt = std::cos(kArmorTiltRad);
+  const double sin_tilt = std::sin(kArmorTiltRad);
+  auto eval_phi_l2 = [&](double phi) -> double {
+    const Eigen::Vector3d n_h = std::cos(phi) * e_x + std::sin(phi) * e_y;
+    const Eigen::Vector3d t_h_raw = up_body.cross(n_h);
+    if (t_h_raw.norm() < kMinNormalProjectionNorm) {
+      return std::numeric_limits<double>::infinity();
+    }
+    const Eigen::Vector3d right_3d = t_h_raw.normalized();
+    const Eigen::Vector3d n_3d = cos_tilt * n_h + sin_tilt * up_body;
+    const Eigen::Vector3d up_3d_raw = n_3d.cross(right_3d);
+    if (up_3d_raw.norm() < kMinNormalProjectionNorm) {
+      return std::numeric_limits<double>::infinity();
+    }
+    const Eigen::Vector3d up_3d = up_3d_raw.normalized();
+    Eigen::Matrix3d R_body;
+    R_body.col(0) = right_3d;
+    R_body.col(1) = up_3d;
+    R_body.col(2) = n_3d;
+    const Eigen::Matrix3d R_cv = R_pb.transpose() * R_body;
+    if (!finite_mat(R_body) || !finite_mat(R_cv)) {
+      return std::numeric_limits<double>::infinity();
+    }
+
+    double err = 0.0;
+    for (std::size_t k = 0; k < 4; ++k) {
+      const Eigen::Vector3d P_cv = R_cv * obj_pts[k] + t_cv_fixed;
+      if (P_cv.z() <= 1e-6) {
+        return std::numeric_limits<double>::infinity();
+      }
+      const double dx = static_cast<double>(intr.fx) *
+                        (P_cv.x() / P_cv.z() - pts_norm[k].x());
+      const double dy = static_cast<double>(intr.fy) *
+                        (P_cv.y() / P_cv.z() - pts_norm[k].y());
+      err += std::hypot(dx, dy);
+    }
+    if (!std::isfinite(err)) {
+      return std::numeric_limits<double>::infinity();
+    }
+    return err;
+  };
+
+  const Eigen::Vector3d p_init = best.p_body;
+  const double phi_los = std::atan2((-p_init).dot(e_y), (-p_init).dot(e_x));
+  constexpr int kScanCount = 141;
+  const double scan_half = 70.0 * kPi / 180.0;
+  const double scan_step = 1.0 * kPi / 180.0;
+  const double phi_start = phi_los - scan_half;
+  std::array<double, kScanCount> errors{};
+  int best_i = -1;
+  double min_error = std::numeric_limits<double>::infinity();
+  for (int i = 0; i < kScanCount; ++i) {
+    const double phi = phi_start + static_cast<double>(i) * scan_step;
+    const double e = eval_phi_l2(phi);
+    errors[static_cast<std::size_t>(i)] = e;
+    if (e < min_error) {
+      min_error = e;
+      best_i = i;
+    }
+  }
+  if (best_i < 0 || !std::isfinite(min_error)) {
+    clear_solution(armor);
+    return false;
+  }
+
+  double phi_opt = phi_start + static_cast<double>(best_i) * scan_step;
+  if (best_i > 0 && best_i < kScanCount - 1) {
+    const double em = errors[static_cast<std::size_t>(best_i - 1)];
+    const double e0 = errors[static_cast<std::size_t>(best_i)];
+    const double ep = errors[static_cast<std::size_t>(best_i + 1)];
+    const double denom = 2.0 * (em - 2.0 * e0 + ep);
+    if (std::isfinite(em) && std::isfinite(e0) && std::isfinite(ep) &&
+        std::isfinite(denom) && denom > 1e-12) {
+      const double delta = std::clamp((em - ep) / denom, -0.5, 0.5);
+      const double phi_sub =
+          phi_start + (static_cast<double>(best_i) + delta) * scan_step;
+      const double e_sub = eval_phi_l2(phi_sub);
+      if (std::isfinite(e_sub) && e_sub < e0) {
+        phi_opt = phi_sub;
+      }
+    }
+  }
+
+  Eigen::Vector3d n_body_opt =
+      std::cos(phi_opt) * e_x + std::sin(phi_opt) * e_y;
+  if (!finite_vec(n_body_opt) || n_body_opt.norm() < kMinNormalProjectionNorm) {
+    clear_solution(armor);
+    return false;
+  }
+  n_body_opt.normalize();
+  Eigen::Vector3d t_body_vec = up_body.cross(n_body_opt);
   if (t_body_vec.norm() < kMinNormalProjectionNorm) {
     clear_solution(armor);
     return false;
   }
   t_body_vec.normalize();
+
+  // 3c. Default to the translation of the best candidate; if another valid
+  // IPPE/SQPnP candidate has a horizontal normal closer to n_body with close
+  // reprojection error and depth, prefer its p_body.
+  const double max_mirror_angle = 20.0 * kPi / 180.0;
+  const double depth_tol = 0.20 * std::max(t_cv_fixed.z(), 1.0);
+  const Candidate* chosen = nullptr;
+  double chosen_score = std::numeric_limits<double>::infinity();
+  for (const auto& cand : candidates) {
+    if (!cand.valid || !cand.n_h_valid || cand.up_align <= 0.0) {
+      continue;
+    }
+    const double dot = std::clamp(cand.n_cand_h.dot(n_body_opt), -1.0, 1.0);
+    const double angle = std::acos(dot);
+    if (!std::isfinite(angle) || angle > max_mirror_angle) {
+      continue;
+    }
+    if (std::abs(cand.t_cv_z - t_cv_fixed.z()) > depth_tol) {
+      continue;
+    }
+    const double score = cand.reproj_err + 0.02 * (1.0 - dot);
+    if (score < chosen_score) {
+      chosen_score = score;
+      chosen = &cand;
+    }
+  }
+  Eigen::Vector3d p_body = best.p_body;
+  if (chosen != nullptr) {
+    p_body = chosen->p_body;
+  }
+  if (!finite_vec(p_body)) {
+    clear_solution(armor);
+    return false;
+  }
+  const Eigen::Vector3d n_body = n_body_opt;
 
   // 5. Optional cam_off difference pre-compensation + visibility gate
   Eigen::Vector3d p_fed = p_body;

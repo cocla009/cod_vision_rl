@@ -1,8 +1,8 @@
 file(REMOVE_RECURSE
-  "CMakeFiles/calib_handeye.dir/tools/calib_handeye.cpp.o"
-  "CMakeFiles/calib_handeye.dir/tools/calib_handeye.cpp.o.d"
-  "CMakeFiles/calib_handeye.dir/tools/calib_handeye_solver.cpp.o"
-  "CMakeFiles/calib_handeye.dir/tools/calib_handeye_solver.cpp.o.d"
+  "CMakeFiles/calib_handeye.dir/tools/calib/calib_handeye.cpp.o"
+  "CMakeFiles/calib_handeye.dir/tools/calib/calib_handeye.cpp.o.d"
+  "CMakeFiles/calib_handeye.dir/tools/calib/calib_handeye_solver.cpp.o"
+  "CMakeFiles/calib_handeye.dir/tools/calib/calib_handeye_solver.cpp.o.d"
   "calib_handeye"
   "calib_handeye.pdb"
 )

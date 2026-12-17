@@ -400,6 +400,162 @@ bool test_degenerate_and_abnormal(const VisionConfig& cfg, const std::string& cf
   return true;
 }
 
+Eigen::Matrix3d tilted_yaw_orientation(double yaw_deg, double tilt_deg) {
+  const double yaw = yaw_deg * kPi / 180.0;
+  const Eigen::Matrix3d Rz =
+      Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  return Rz * tilted_orientation(tilt_deg);
+}
+
+bool test_pnp_1dof_yaw_no_mirror_flip(const VisionConfig& cfg) {
+  ArmorSolver solver(cfg);
+  const Eigen::Vector3f g_body(0.0f, 0.0f, -1.0f);
+  for (double yaw_deg : {0.0, 25.0}) {
+    SyntheticArmorSpec spec;
+    spec.p_body_m = Eigen::Vector3d(2.0, 0.0, 0.0);
+    spec.R_body_armor = tilted_yaw_orientation(yaw_deg, 15.0);
+    const Armor base = make_synthetic_armor(cfg, spec);
+    Eigen::Vector3d expected_n = spec.R_body_armor.col(2);
+    expected_n -= expected_n.dot(Eigen::Vector3d::UnitZ()) * Eigen::Vector3d::UnitZ();
+    expected_n.normalize();
+
+    uint32_t rng = (yaw_deg == 0.0) ? 0xA1B2C3D4u : 0x5EED1234u;
+    auto next_uniform = [&]() {
+      rng = rng * 1664525u + 1013904223u;
+      return static_cast<double>((rng >> 8) & 0xFFFFFFu) / 16777216.0;
+    };
+    constexpr int kSamples = 100;
+    int solved = 0;
+    std::vector<double> normal_errs_deg;
+    std::vector<double> depths_m;
+    for (int sample = 0; sample < kSamples; ++sample) {
+      Armor armor = base;
+      for (std::size_t k = 0; k < 4; ++k) {
+        const double angle = next_uniform() * 2.0 * kPi;
+        const double radius = 1.5 * std::sqrt(next_uniform());
+        armor.lightbar_pts_px[k].x += static_cast<float>(radius * std::cos(angle));
+        armor.lightbar_pts_px[k].y += static_cast<float>(radius * std::sin(angle));
+      }
+      if (!solver.solve(armor, g_body) || !armor.pnp_valid) {
+        continue;
+      }
+      ++solved;
+      const Eigen::Vector3d n(armor.n_body.x(), armor.n_body.y(), armor.n_body.z());
+      const double dot = std::clamp(n.dot(expected_n), -1.0, 1.0);
+      normal_errs_deg.push_back(std::acos(dot) * 180.0 / kPi);
+      depths_m.push_back(static_cast<double>(armor.p_body_m.x()));
+    }
+    CHECK(solved == kSamples, "all 100 noisy 1-DoF samples must solve successfully");
+    double max_err = 0.0;
+    double sum_err = 0.0;
+    for (double e : normal_errs_deg) {
+      max_err = std::max(max_err, e);
+      sum_err += e;
+    }
+    const double mean_err = sum_err / static_cast<double>(normal_errs_deg.size());
+    double var_err = 0.0;
+    for (double e : normal_errs_deg) {
+      const double d = e - mean_err;
+      var_err += d * d;
+    }
+    const double std_err = std::sqrt(var_err / static_cast<double>(normal_errs_deg.size()));
+    double sum_d = 0.0;
+    for (double d : depths_m) sum_d += d;
+    const double mean_depth = sum_d / static_cast<double>(depths_m.size());
+    double var_depth = 0.0;
+    for (double d : depths_m) {
+      const double dd = d - mean_depth;
+      var_depth += dd * dd;
+    }
+    const double std_depth = std::sqrt(var_depth / static_cast<double>(depths_m.size()));
+    std::cout << "[INFO] PnP 1-DoF yaw=" << yaw_deg
+              << "deg: max_norm_err=" << max_err << "deg norm_std=" << std_err
+              << "deg depth_std=" << std_depth << "m mean_depth=" << mean_depth << "m\n";
+    CHECK(max_err < 10.0, "max horizontal normal error must be < 10 deg (no mirror flip)");
+    CHECK(std_err < 5.0, "horizontal normal std must be < 5 deg");
+    CHECK(std_depth < 0.04, "depth std must be < 0.04 m");
+  }
+  std::cout << "[PASS] test_pnp_1dof_yaw_no_mirror_flip | 2 yaw cases x 100 samples\n";
+  return true;
+}
+
+bool test_traditional_refine_subpixel_and_outlier_rejection(const VisionConfig& cfg) {
+  TraditionalDetector detector(cfg);
+  cv::Mat img(200, 260, CV_8UC3, cv::Scalar(0, 0, 0));
+  // Realistic lightbars: bright white core (7 px wide, 70 px tall) surrounded
+  // by a 4 px red/blue halo. BGR2GRAY puts the halo far below threshold 150.
+  cv::rectangle(img, cv::Rect(93, 56, 15, 78), cv::Scalar(0, 0, 200), cv::FILLED);
+  cv::rectangle(img, cv::Rect(153, 56, 15, 78), cv::Scalar(200, 0, 0), cv::FILLED);
+  cv::rectangle(img, cv::Rect(97, 60, 7, 70), cv::Scalar(220, 220, 255), cv::FILLED);
+  cv::rectangle(img, cv::Rect(157, 60, 7, 70), cv::Scalar(220, 220, 255), cv::FILLED);
+  // Bright nuisance reflection point close to the left lightbar.
+  cv::circle(img, cv::Point(112, 95), 3, cv::Scalar(255, 255, 255), cv::FILLED);
+
+  Armor armor;
+  armor.color = Color::RED;
+  armor.type = ArmorType::SMALL;
+  armor.name = ArmorName::THREE;
+  // YOLO coarse corners shifted by +2 px in x relative to true white-core centers.
+  const std::array<cv::Point2f, 4> coarse = {
+      cv::Point2f(102.0f, 60.0f), cv::Point2f(162.0f, 60.0f),
+      cv::Point2f(162.0f, 129.0f), cv::Point2f(102.0f, 129.0f)};
+  const std::array<cv::Point2f, 4> truth = {
+      cv::Point2f(100.0f, 60.0f), cv::Point2f(160.0f, 60.0f),
+      cv::Point2f(160.0f, 129.0f), cv::Point2f(100.0f, 129.0f)};
+  armor.lightbar_pts_px = coarse;
+
+  double init_sum = 0.0;
+  for (std::size_t k = 0; k < 4; ++k) {
+    init_sum += std::hypot(static_cast<double>(coarse[k].x - truth[k].x),
+                           static_cast<double>(coarse[k].y - truth[k].y));
+  }
+  const double init_avg = init_sum / 4.0;
+  CHECK(detector.refine_armor_corners(armor, img), "refine_armor_corners failed");
+  double refined_sum = 0.0;
+  double refined_max = 0.0;
+  for (std::size_t k = 0; k < 4; ++k) {
+    const double e = std::hypot(
+        static_cast<double>(armor.lightbar_pts_px[k].x - truth[k].x),
+        static_cast<double>(armor.lightbar_pts_px[k].y - truth[k].y));
+    refined_sum += e;
+    refined_max = std::max(refined_max, e);
+    CHECK(std::isfinite(e), "refined corner must be finite");
+  }
+  const double refined_avg = refined_sum / 4.0;
+  const double truth_height = std::hypot(
+      static_cast<double>(truth[3].x - truth[0].x),
+      static_cast<double>(truth[3].y - truth[0].y));
+  const double left_height = std::hypot(
+      static_cast<double>(armor.lightbar_pts_px[3].x - armor.lightbar_pts_px[0].x),
+      static_cast<double>(armor.lightbar_pts_px[3].y - armor.lightbar_pts_px[0].y));
+  const double right_height = std::hypot(
+      static_cast<double>(armor.lightbar_pts_px[2].x - armor.lightbar_pts_px[1].x),
+      static_cast<double>(armor.lightbar_pts_px[2].y - armor.lightbar_pts_px[1].y));
+  const double height_err_left = std::abs(left_height - truth_height);
+  const double height_err_right = std::abs(right_height - truth_height);
+  // The refined corners must stay on the white core, not snap to the halo or spot.
+  CHECK(std::abs(armor.lightbar_pts_px[0].x - 100.0f) < 1.5f,
+        "left top corner must not snap to distractor spot");
+  CHECK(std::abs(armor.lightbar_pts_px[3].x - 100.0f) < 1.5f,
+        "left bottom corner must not snap to distractor spot");
+  CHECK(std::abs(armor.lightbar_pts_px[1].x - 160.0f) < 1.5f,
+        "right top corner must be refined to blue lightbar");
+  CHECK(std::abs(armor.lightbar_pts_px[2].x - 160.0f) < 1.5f,
+        "right bottom corner must be refined to blue lightbar");
+  CHECK(refined_avg < 1.0, "refined corner average error must be < 1.0 px");
+  CHECK(height_err_left < 2.0, "left refined lightbar height must match white core within 2 px");
+  CHECK(height_err_right < 2.0, "right refined lightbar height must match white core within 2 px");
+  CHECK(refined_avg < init_avg * 0.5, "refined corner error must be significantly smaller than 2 px offset");
+  std::cout << "[INFO] traditional refine: init_avg=" << init_avg
+            << "px refined_avg=" << refined_avg << "px refined_max=" << refined_max
+            << "px truth_h=" << truth_height << "px left_h=" << left_height
+            << "px right_h=" << right_height << "px height_err_max="
+            << std::max(height_err_left, height_err_right) << "px\n";
+  std::cout << "[PASS] test_traditional_refine_subpixel_and_outlier_rejection | "
+               "refined_avg=" << refined_avg << "px\n";
+  return true;
+}
+
 #ifdef REAL_HAVE_OPENVINO
 bool test_openvino_yolo_real_model(const VisionConfig& cfg) {
   YoloDetector detector;
@@ -572,6 +728,8 @@ int main(int argc, char** argv) {
     ok = ok && test_timestamps_and_latency(cfg, cfg_path);
     ok = ok && test_target_switch(cfg, cfg_path);
     ok = ok && test_degenerate_and_abnormal(cfg, cfg_path);
+    ok = ok && test_pnp_1dof_yaw_no_mirror_flip(cfg);
+    ok = ok && test_traditional_refine_subpixel_and_outlier_rejection(cfg);
 #ifdef REAL_HAVE_OPENVINO
     ok = ok && test_openvino_yolo_real_model(cfg);
     ok = ok && test_classifier_tiny_resnet(cfg);

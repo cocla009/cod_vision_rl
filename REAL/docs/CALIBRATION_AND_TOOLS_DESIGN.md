@@ -12,15 +12,15 @@
 
 | 工具可执行文件 | 源码文件 | 链接库 | 对应 `calibration_status` / 用途 | 当前状态 |
 | --- | --- | --- | --- | --- |
-| `vision_debug_viewer` | `tools/vision_debug_viewer.cpp` | `real_vision` | 离线/视频可视化叠加外推框、`p_body`、`cos_inc`、Top-3 槽位 | `Verified`（已有） |
-| `calib_preflight_check` | `tools/calib_preflight_check.cpp` | `real_common` | **一键上车前体检**：校验 10 项标定状态、旋转矩阵正交性、模型文件、安全不变量与烘焙标量漂移 | `Verified` |
-| `calib_camera` | `tools/calib_camera.cpp` + `tools/calib_camera_quality.hpp/.cpp` | `real_vision` + OpenCV (`highgui`) | `camera`：两阶段工具——① 实时开相机评估每帧质量（`EXCELLENT/MEDIUM/POOR`）并按 `S` 保存原图；② 基于已保存多张图计算内参 `fx/fy/cx/cy` 与 5 参数畸变并输出 YAML | `Verified` |
-| `calib_imu_encoders` | `tools/calib_imu_encoders.cpp` | `real_comms` | `extrinsics_imu` + `encoders`：静态零偏估计、方向符号核验（`+yaw CCW / +pitch UP / g_body`）、零位偏移标定 | `Verified` |
-| `calib_handeye` | `tools/calib_handeye.cpp` + `tools/calib_handeye_solver.hpp/.cpp` | `real_vision` + `real_comms` + OpenCV (`highgui`) | `extrinsics_camera`：**相机-云台手眼标定**——两阶段同步采集静止棋盘格图像 + IMU 四元数，闭式+SO(3)优化求解精确 `R_pitch_from_camera`（消除安装 Roll/Pitch/Yaw 偏角） | `Verified` |
-| `calib_handeye_verify` | `tools/calib_handeye_verify.cpp` | `real_vision` | `extrinsics_camera` + `aim_trim`：静态已知距离装甲板测距/法向/15° 倾角残差核验与微调建议 | `Verified` |
-| `blackbox_inspect` | `tools/blackbox_inspect.cpp` | `real_telemetry` | `timing_vision` / `timing_action_fire` / `ballistics` / `fire_threshold`：`.bbx` 二进制解析、全链路统计报告与 CSV 导出 | `Verified` |
-| `calib_latency` | `tools/calib_latency.cpp` | `real_telemetry` | `timing_vision` + `timing_action_fire` + `latency_trim`：代码/推理/串口/视觉内部延迟分解、视觉-IMU 时间戳偏置互相关标定、通信纯滞后与云台伺服跟踪延迟辨识 | `Verified` |
-| `comms_test_tool` | `tools/comms_test_tool.cpp` | `real_comms` | **串口双向通信联调与故障诊断**：持续打印解码后的下位机上行包、周期下发固定测试数据（如全 1 协议帧/原始字节）、分层精准诊断通信失败原因 | `Verified` |
+| `vision_debug_viewer` | `tools/viz/vision_debug_viewer.cpp` | `real_vision` | 离线/视频可视化叠加外推框、`p_body`、`cos_inc`、Top-3 槽位 | `Verified`（已有） |
+| `calib_preflight_check` | `tools/calib/calib_preflight_check.cpp` | `real_common` | **一键上车前体检**：校验 10 项标定状态、旋转矩阵正交性、模型文件、安全不变量与烘焙标量漂移 | `Verified` |
+| `calib_camera` | `tools/calib/calib_camera.cpp` + `tools/calib/calib_camera_quality.hpp/.cpp` | `real_vision` + OpenCV (`highgui`) | `camera`：两阶段工具——① 实时开相机评估每帧质量（`EXCELLENT/MEDIUM/POOR`）并按 `S` 保存原图；② 基于已保存多张图计算内参 `fx/fy/cx/cy` 与 5 参数畸变并输出 YAML | `Verified` |
+| `calib_imu_encoders` | `tools/calib/calib_imu_encoders.cpp` | `real_comms` | `extrinsics_imu` + `encoders`：静态零偏估计、方向符号核验（`+yaw CCW / +pitch UP / g_body`）、零位偏移标定 | `Verified` |
+| `calib_handeye` | `tools/calib/calib_handeye.cpp` + `tools/calib/calib_handeye_solver.hpp/.cpp` | `real_vision` + `real_comms` + OpenCV (`highgui`) | `extrinsics_camera`：**相机-云台手眼标定**——两阶段同步采集静止棋盘格图像 + IMU 四元数，闭式+SO(3)优化求解精确 `R_pitch_from_camera`（消除安装 Roll/Pitch/Yaw 偏角） | `Verified` |
+| `calib_handeye_verify` | `tools/calib/calib_handeye_verify.cpp` | `real_vision` | `extrinsics_camera` + `aim_trim`：静态已知距离装甲板测距/法向/15° 倾角残差核验与微调建议 | `Verified` |
+| `blackbox_inspect` | `tools/viz/blackbox_inspect.cpp` | `real_telemetry` | `timing_vision` / `timing_action_fire` / `ballistics` / `fire_threshold`：`.bbx` 二进制解析、全链路统计报告与 CSV 导出 | `Verified` |
+| `calib_latency` | `tools/calib/calib_latency.cpp` | `real_telemetry` | `timing_vision` + `timing_action_fire` + `latency_trim`：代码/推理/串口/视觉内部延迟分解、视觉-IMU 时间戳偏置互相关标定、通信纯滞后与云台伺服跟踪延迟辨识 | `Verified` |
+| `comms_test_tool` | `tools/comms/comms_test_tool.cpp` | `real_comms` | **串口双向通信联调与故障诊断**：持续打印解码后的下位机上行包、周期下发固定测试数据（如全 1 协议帧/原始字节）、分层精准诊断通信失败原因 | `Verified` |
 
 > **为什么 `blackbox_inspect` 采用 C++ 实现？**  
 > `.bbx` 直接写入 `real_aim::BlackBoxFrame` 的原始二进制内存布局。用 C++ 工具直接包含 `common/types.hpp` 与 `telemetry/blackbox_format.hpp`，可在编译期 100% 保证结构对齐零偏差，同时通过 `--export-csv` 输出扁平 CSV 供任意 Python / Excel 脚本画图分析。
@@ -268,7 +268,7 @@ flowchart LR
   - 打印总体 `rot_rms_deg`、`rot_max_deg`（超过 `--max-rot-rms-deg` 返回退出码 `1`）；
   - 打印相对名义前视外参 `[[0,0,1],[-1,0,0],[0,-1,0]]` 的安装偏角 `(roll_deg, pitch_deg, yaw_deg)`；
   - 输出可直接粘贴至 `robot_calib.yaml` 的 `extrinsics.camera_to_pitch_link.R_pitch_from_camera` YAML 片段。
-- **无 GUI 算法分离**：纯 Eigen3 求解器独立于 `tools/calib_handeye_solver.hpp/.cpp`（零 OpenCV / highgui / comms 依赖），便于离线单元测试直接验证精度。
+- **无 GUI 算法分离**：纯 Eigen3 求解器独立于 `tools/calib/calib_handeye_solver.hpp/.cpp`（零 OpenCV / highgui / comms 依赖），便于离线单元测试直接验证精度。
 
 ---
 

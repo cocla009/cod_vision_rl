@@ -157,7 +157,11 @@ REAL/
 │   ├── telemetry/              # real_telemetry：仅依赖 real_common
 │   └── app/                    # main.cpp（薄壳编排）
 ├── tests/                      # 各模块离线单元测试（CTest 统一运行）
-└── tools/                      # 离线可视化、黑匣子回放等工具
+└── tools/                      # 工具集（按职责分类）
+    ├── calib/                  # 实车标定与上车体检
+    ├── comms/                  # 串口通信联调与故障诊断
+    ├── viz/                    # 可视化、调试与黑匣子复盘
+    └── sim_verify/             # Sim2Real 闭环等价性验证
 ```
 
 ### 当前已声明的 CMake 构建选项（以 `REAL/CMakeLists.txt` 为准）

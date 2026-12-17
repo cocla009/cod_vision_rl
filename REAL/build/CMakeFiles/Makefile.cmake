@@ -92,6 +92,7 @@ set(CMAKE_DEPEND_INFO_FILES
   "CMakeFiles/calib_latency.dir/DependInfo.cmake"
   "CMakeFiles/comms_test_tool.dir/DependInfo.cmake"
   "CMakeFiles/calib_handeye.dir/DependInfo.cmake"
+  "CMakeFiles/sim_closedloop_bridge.dir/DependInfo.cmake"
   "CMakeFiles/real_tools_tests.dir/DependInfo.cmake"
   "CMakeFiles/vision_debug_viewer.dir/DependInfo.cmake"
   )

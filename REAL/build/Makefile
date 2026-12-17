@@ -413,6 +413,19 @@ calib_handeye/fast:
 .PHONY : calib_handeye/fast
 
 #=============================================================================
+# Target rules for targets named sim_closedloop_bridge
+
+# Build rule for target.
+sim_closedloop_bridge: cmake_check_build_system
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/Makefile2 sim_closedloop_bridge
+.PHONY : sim_closedloop_bridge
+
+# fast build rule for target.
+sim_closedloop_bridge/fast:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/sim_closedloop_bridge.dir/build.make CMakeFiles/sim_closedloop_bridge.dir/build
+.PHONY : sim_closedloop_bridge/fast
+
+#=============================================================================
 # Target rules for targets named real_tools_tests
 
 # Build rule for target.
@@ -1110,275 +1123,299 @@ tests/test_vision_module.cpp.s:
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/real_vision_tests.dir/build.make CMakeFiles/real_vision_tests.dir/tests/test_vision_module.cpp.s
 .PHONY : tests/test_vision_module.cpp.s
 
-tools/blackbox_inspect.o: tools/blackbox_inspect.cpp.o
-.PHONY : tools/blackbox_inspect.o
+tools/calib/calib_camera.o: tools/calib/calib_camera.cpp.o
+.PHONY : tools/calib/calib_camera.o
 
 # target to build an object file
-tools/blackbox_inspect.cpp.o:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/blackbox_inspect.dir/build.make CMakeFiles/blackbox_inspect.dir/tools/blackbox_inspect.cpp.o
-.PHONY : tools/blackbox_inspect.cpp.o
+tools/calib/calib_camera.cpp.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_camera.dir/build.make CMakeFiles/calib_camera.dir/tools/calib/calib_camera.cpp.o
+.PHONY : tools/calib/calib_camera.cpp.o
 
-tools/blackbox_inspect.i: tools/blackbox_inspect.cpp.i
-.PHONY : tools/blackbox_inspect.i
+tools/calib/calib_camera.i: tools/calib/calib_camera.cpp.i
+.PHONY : tools/calib/calib_camera.i
 
 # target to preprocess a source file
-tools/blackbox_inspect.cpp.i:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/blackbox_inspect.dir/build.make CMakeFiles/blackbox_inspect.dir/tools/blackbox_inspect.cpp.i
-.PHONY : tools/blackbox_inspect.cpp.i
+tools/calib/calib_camera.cpp.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_camera.dir/build.make CMakeFiles/calib_camera.dir/tools/calib/calib_camera.cpp.i
+.PHONY : tools/calib/calib_camera.cpp.i
 
-tools/blackbox_inspect.s: tools/blackbox_inspect.cpp.s
-.PHONY : tools/blackbox_inspect.s
+tools/calib/calib_camera.s: tools/calib/calib_camera.cpp.s
+.PHONY : tools/calib/calib_camera.s
 
 # target to generate assembly for a file
-tools/blackbox_inspect.cpp.s:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/blackbox_inspect.dir/build.make CMakeFiles/blackbox_inspect.dir/tools/blackbox_inspect.cpp.s
-.PHONY : tools/blackbox_inspect.cpp.s
+tools/calib/calib_camera.cpp.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_camera.dir/build.make CMakeFiles/calib_camera.dir/tools/calib/calib_camera.cpp.s
+.PHONY : tools/calib/calib_camera.cpp.s
 
-tools/calib_camera.o: tools/calib_camera.cpp.o
-.PHONY : tools/calib_camera.o
+tools/calib/calib_camera_quality.o: tools/calib/calib_camera_quality.cpp.o
+.PHONY : tools/calib/calib_camera_quality.o
 
 # target to build an object file
-tools/calib_camera.cpp.o:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_camera.dir/build.make CMakeFiles/calib_camera.dir/tools/calib_camera.cpp.o
-.PHONY : tools/calib_camera.cpp.o
+tools/calib/calib_camera_quality.cpp.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_camera.dir/build.make CMakeFiles/calib_camera.dir/tools/calib/calib_camera_quality.cpp.o
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/real_tools_tests.dir/build.make CMakeFiles/real_tools_tests.dir/tools/calib/calib_camera_quality.cpp.o
+.PHONY : tools/calib/calib_camera_quality.cpp.o
 
-tools/calib_camera.i: tools/calib_camera.cpp.i
-.PHONY : tools/calib_camera.i
+tools/calib/calib_camera_quality.i: tools/calib/calib_camera_quality.cpp.i
+.PHONY : tools/calib/calib_camera_quality.i
 
 # target to preprocess a source file
-tools/calib_camera.cpp.i:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_camera.dir/build.make CMakeFiles/calib_camera.dir/tools/calib_camera.cpp.i
-.PHONY : tools/calib_camera.cpp.i
+tools/calib/calib_camera_quality.cpp.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_camera.dir/build.make CMakeFiles/calib_camera.dir/tools/calib/calib_camera_quality.cpp.i
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/real_tools_tests.dir/build.make CMakeFiles/real_tools_tests.dir/tools/calib/calib_camera_quality.cpp.i
+.PHONY : tools/calib/calib_camera_quality.cpp.i
 
-tools/calib_camera.s: tools/calib_camera.cpp.s
-.PHONY : tools/calib_camera.s
+tools/calib/calib_camera_quality.s: tools/calib/calib_camera_quality.cpp.s
+.PHONY : tools/calib/calib_camera_quality.s
 
 # target to generate assembly for a file
-tools/calib_camera.cpp.s:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_camera.dir/build.make CMakeFiles/calib_camera.dir/tools/calib_camera.cpp.s
-.PHONY : tools/calib_camera.cpp.s
+tools/calib/calib_camera_quality.cpp.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_camera.dir/build.make CMakeFiles/calib_camera.dir/tools/calib/calib_camera_quality.cpp.s
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/real_tools_tests.dir/build.make CMakeFiles/real_tools_tests.dir/tools/calib/calib_camera_quality.cpp.s
+.PHONY : tools/calib/calib_camera_quality.cpp.s
 
-tools/calib_camera_quality.o: tools/calib_camera_quality.cpp.o
-.PHONY : tools/calib_camera_quality.o
+tools/calib/calib_handeye.o: tools/calib/calib_handeye.cpp.o
+.PHONY : tools/calib/calib_handeye.o
 
 # target to build an object file
-tools/calib_camera_quality.cpp.o:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_camera.dir/build.make CMakeFiles/calib_camera.dir/tools/calib_camera_quality.cpp.o
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/real_tools_tests.dir/build.make CMakeFiles/real_tools_tests.dir/tools/calib_camera_quality.cpp.o
-.PHONY : tools/calib_camera_quality.cpp.o
+tools/calib/calib_handeye.cpp.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye.dir/build.make CMakeFiles/calib_handeye.dir/tools/calib/calib_handeye.cpp.o
+.PHONY : tools/calib/calib_handeye.cpp.o
 
-tools/calib_camera_quality.i: tools/calib_camera_quality.cpp.i
-.PHONY : tools/calib_camera_quality.i
+tools/calib/calib_handeye.i: tools/calib/calib_handeye.cpp.i
+.PHONY : tools/calib/calib_handeye.i
 
 # target to preprocess a source file
-tools/calib_camera_quality.cpp.i:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_camera.dir/build.make CMakeFiles/calib_camera.dir/tools/calib_camera_quality.cpp.i
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/real_tools_tests.dir/build.make CMakeFiles/real_tools_tests.dir/tools/calib_camera_quality.cpp.i
-.PHONY : tools/calib_camera_quality.cpp.i
+tools/calib/calib_handeye.cpp.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye.dir/build.make CMakeFiles/calib_handeye.dir/tools/calib/calib_handeye.cpp.i
+.PHONY : tools/calib/calib_handeye.cpp.i
 
-tools/calib_camera_quality.s: tools/calib_camera_quality.cpp.s
-.PHONY : tools/calib_camera_quality.s
+tools/calib/calib_handeye.s: tools/calib/calib_handeye.cpp.s
+.PHONY : tools/calib/calib_handeye.s
 
 # target to generate assembly for a file
-tools/calib_camera_quality.cpp.s:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_camera.dir/build.make CMakeFiles/calib_camera.dir/tools/calib_camera_quality.cpp.s
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/real_tools_tests.dir/build.make CMakeFiles/real_tools_tests.dir/tools/calib_camera_quality.cpp.s
-.PHONY : tools/calib_camera_quality.cpp.s
+tools/calib/calib_handeye.cpp.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye.dir/build.make CMakeFiles/calib_handeye.dir/tools/calib/calib_handeye.cpp.s
+.PHONY : tools/calib/calib_handeye.cpp.s
 
-tools/calib_handeye.o: tools/calib_handeye.cpp.o
-.PHONY : tools/calib_handeye.o
+tools/calib/calib_handeye_solver.o: tools/calib/calib_handeye_solver.cpp.o
+.PHONY : tools/calib/calib_handeye_solver.o
 
 # target to build an object file
-tools/calib_handeye.cpp.o:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye.dir/build.make CMakeFiles/calib_handeye.dir/tools/calib_handeye.cpp.o
-.PHONY : tools/calib_handeye.cpp.o
+tools/calib/calib_handeye_solver.cpp.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye.dir/build.make CMakeFiles/calib_handeye.dir/tools/calib/calib_handeye_solver.cpp.o
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/real_tools_tests.dir/build.make CMakeFiles/real_tools_tests.dir/tools/calib/calib_handeye_solver.cpp.o
+.PHONY : tools/calib/calib_handeye_solver.cpp.o
 
-tools/calib_handeye.i: tools/calib_handeye.cpp.i
-.PHONY : tools/calib_handeye.i
+tools/calib/calib_handeye_solver.i: tools/calib/calib_handeye_solver.cpp.i
+.PHONY : tools/calib/calib_handeye_solver.i
 
 # target to preprocess a source file
-tools/calib_handeye.cpp.i:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye.dir/build.make CMakeFiles/calib_handeye.dir/tools/calib_handeye.cpp.i
-.PHONY : tools/calib_handeye.cpp.i
+tools/calib/calib_handeye_solver.cpp.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye.dir/build.make CMakeFiles/calib_handeye.dir/tools/calib/calib_handeye_solver.cpp.i
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/real_tools_tests.dir/build.make CMakeFiles/real_tools_tests.dir/tools/calib/calib_handeye_solver.cpp.i
+.PHONY : tools/calib/calib_handeye_solver.cpp.i
 
-tools/calib_handeye.s: tools/calib_handeye.cpp.s
-.PHONY : tools/calib_handeye.s
+tools/calib/calib_handeye_solver.s: tools/calib/calib_handeye_solver.cpp.s
+.PHONY : tools/calib/calib_handeye_solver.s
 
 # target to generate assembly for a file
-tools/calib_handeye.cpp.s:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye.dir/build.make CMakeFiles/calib_handeye.dir/tools/calib_handeye.cpp.s
-.PHONY : tools/calib_handeye.cpp.s
+tools/calib/calib_handeye_solver.cpp.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye.dir/build.make CMakeFiles/calib_handeye.dir/tools/calib/calib_handeye_solver.cpp.s
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/real_tools_tests.dir/build.make CMakeFiles/real_tools_tests.dir/tools/calib/calib_handeye_solver.cpp.s
+.PHONY : tools/calib/calib_handeye_solver.cpp.s
 
-tools/calib_handeye_solver.o: tools/calib_handeye_solver.cpp.o
-.PHONY : tools/calib_handeye_solver.o
+tools/calib/calib_handeye_verify.o: tools/calib/calib_handeye_verify.cpp.o
+.PHONY : tools/calib/calib_handeye_verify.o
 
 # target to build an object file
-tools/calib_handeye_solver.cpp.o:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye.dir/build.make CMakeFiles/calib_handeye.dir/tools/calib_handeye_solver.cpp.o
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/real_tools_tests.dir/build.make CMakeFiles/real_tools_tests.dir/tools/calib_handeye_solver.cpp.o
-.PHONY : tools/calib_handeye_solver.cpp.o
+tools/calib/calib_handeye_verify.cpp.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye_verify.dir/build.make CMakeFiles/calib_handeye_verify.dir/tools/calib/calib_handeye_verify.cpp.o
+.PHONY : tools/calib/calib_handeye_verify.cpp.o
 
-tools/calib_handeye_solver.i: tools/calib_handeye_solver.cpp.i
-.PHONY : tools/calib_handeye_solver.i
+tools/calib/calib_handeye_verify.i: tools/calib/calib_handeye_verify.cpp.i
+.PHONY : tools/calib/calib_handeye_verify.i
 
 # target to preprocess a source file
-tools/calib_handeye_solver.cpp.i:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye.dir/build.make CMakeFiles/calib_handeye.dir/tools/calib_handeye_solver.cpp.i
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/real_tools_tests.dir/build.make CMakeFiles/real_tools_tests.dir/tools/calib_handeye_solver.cpp.i
-.PHONY : tools/calib_handeye_solver.cpp.i
+tools/calib/calib_handeye_verify.cpp.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye_verify.dir/build.make CMakeFiles/calib_handeye_verify.dir/tools/calib/calib_handeye_verify.cpp.i
+.PHONY : tools/calib/calib_handeye_verify.cpp.i
 
-tools/calib_handeye_solver.s: tools/calib_handeye_solver.cpp.s
-.PHONY : tools/calib_handeye_solver.s
+tools/calib/calib_handeye_verify.s: tools/calib/calib_handeye_verify.cpp.s
+.PHONY : tools/calib/calib_handeye_verify.s
 
 # target to generate assembly for a file
-tools/calib_handeye_solver.cpp.s:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye.dir/build.make CMakeFiles/calib_handeye.dir/tools/calib_handeye_solver.cpp.s
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/real_tools_tests.dir/build.make CMakeFiles/real_tools_tests.dir/tools/calib_handeye_solver.cpp.s
-.PHONY : tools/calib_handeye_solver.cpp.s
+tools/calib/calib_handeye_verify.cpp.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye_verify.dir/build.make CMakeFiles/calib_handeye_verify.dir/tools/calib/calib_handeye_verify.cpp.s
+.PHONY : tools/calib/calib_handeye_verify.cpp.s
 
-tools/calib_handeye_verify.o: tools/calib_handeye_verify.cpp.o
-.PHONY : tools/calib_handeye_verify.o
+tools/calib/calib_imu_encoders.o: tools/calib/calib_imu_encoders.cpp.o
+.PHONY : tools/calib/calib_imu_encoders.o
 
 # target to build an object file
-tools/calib_handeye_verify.cpp.o:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye_verify.dir/build.make CMakeFiles/calib_handeye_verify.dir/tools/calib_handeye_verify.cpp.o
-.PHONY : tools/calib_handeye_verify.cpp.o
+tools/calib/calib_imu_encoders.cpp.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_imu_encoders.dir/build.make CMakeFiles/calib_imu_encoders.dir/tools/calib/calib_imu_encoders.cpp.o
+.PHONY : tools/calib/calib_imu_encoders.cpp.o
 
-tools/calib_handeye_verify.i: tools/calib_handeye_verify.cpp.i
-.PHONY : tools/calib_handeye_verify.i
+tools/calib/calib_imu_encoders.i: tools/calib/calib_imu_encoders.cpp.i
+.PHONY : tools/calib/calib_imu_encoders.i
 
 # target to preprocess a source file
-tools/calib_handeye_verify.cpp.i:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye_verify.dir/build.make CMakeFiles/calib_handeye_verify.dir/tools/calib_handeye_verify.cpp.i
-.PHONY : tools/calib_handeye_verify.cpp.i
+tools/calib/calib_imu_encoders.cpp.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_imu_encoders.dir/build.make CMakeFiles/calib_imu_encoders.dir/tools/calib/calib_imu_encoders.cpp.i
+.PHONY : tools/calib/calib_imu_encoders.cpp.i
 
-tools/calib_handeye_verify.s: tools/calib_handeye_verify.cpp.s
-.PHONY : tools/calib_handeye_verify.s
+tools/calib/calib_imu_encoders.s: tools/calib/calib_imu_encoders.cpp.s
+.PHONY : tools/calib/calib_imu_encoders.s
 
 # target to generate assembly for a file
-tools/calib_handeye_verify.cpp.s:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_handeye_verify.dir/build.make CMakeFiles/calib_handeye_verify.dir/tools/calib_handeye_verify.cpp.s
-.PHONY : tools/calib_handeye_verify.cpp.s
+tools/calib/calib_imu_encoders.cpp.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_imu_encoders.dir/build.make CMakeFiles/calib_imu_encoders.dir/tools/calib/calib_imu_encoders.cpp.s
+.PHONY : tools/calib/calib_imu_encoders.cpp.s
 
-tools/calib_imu_encoders.o: tools/calib_imu_encoders.cpp.o
-.PHONY : tools/calib_imu_encoders.o
+tools/calib/calib_latency.o: tools/calib/calib_latency.cpp.o
+.PHONY : tools/calib/calib_latency.o
 
 # target to build an object file
-tools/calib_imu_encoders.cpp.o:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_imu_encoders.dir/build.make CMakeFiles/calib_imu_encoders.dir/tools/calib_imu_encoders.cpp.o
-.PHONY : tools/calib_imu_encoders.cpp.o
+tools/calib/calib_latency.cpp.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_latency.dir/build.make CMakeFiles/calib_latency.dir/tools/calib/calib_latency.cpp.o
+.PHONY : tools/calib/calib_latency.cpp.o
 
-tools/calib_imu_encoders.i: tools/calib_imu_encoders.cpp.i
-.PHONY : tools/calib_imu_encoders.i
+tools/calib/calib_latency.i: tools/calib/calib_latency.cpp.i
+.PHONY : tools/calib/calib_latency.i
 
 # target to preprocess a source file
-tools/calib_imu_encoders.cpp.i:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_imu_encoders.dir/build.make CMakeFiles/calib_imu_encoders.dir/tools/calib_imu_encoders.cpp.i
-.PHONY : tools/calib_imu_encoders.cpp.i
+tools/calib/calib_latency.cpp.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_latency.dir/build.make CMakeFiles/calib_latency.dir/tools/calib/calib_latency.cpp.i
+.PHONY : tools/calib/calib_latency.cpp.i
 
-tools/calib_imu_encoders.s: tools/calib_imu_encoders.cpp.s
-.PHONY : tools/calib_imu_encoders.s
+tools/calib/calib_latency.s: tools/calib/calib_latency.cpp.s
+.PHONY : tools/calib/calib_latency.s
 
 # target to generate assembly for a file
-tools/calib_imu_encoders.cpp.s:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_imu_encoders.dir/build.make CMakeFiles/calib_imu_encoders.dir/tools/calib_imu_encoders.cpp.s
-.PHONY : tools/calib_imu_encoders.cpp.s
+tools/calib/calib_latency.cpp.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_latency.dir/build.make CMakeFiles/calib_latency.dir/tools/calib/calib_latency.cpp.s
+.PHONY : tools/calib/calib_latency.cpp.s
 
-tools/calib_latency.o: tools/calib_latency.cpp.o
-.PHONY : tools/calib_latency.o
+tools/calib/calib_preflight_check.o: tools/calib/calib_preflight_check.cpp.o
+.PHONY : tools/calib/calib_preflight_check.o
 
 # target to build an object file
-tools/calib_latency.cpp.o:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_latency.dir/build.make CMakeFiles/calib_latency.dir/tools/calib_latency.cpp.o
-.PHONY : tools/calib_latency.cpp.o
+tools/calib/calib_preflight_check.cpp.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_preflight_check.dir/build.make CMakeFiles/calib_preflight_check.dir/tools/calib/calib_preflight_check.cpp.o
+.PHONY : tools/calib/calib_preflight_check.cpp.o
 
-tools/calib_latency.i: tools/calib_latency.cpp.i
-.PHONY : tools/calib_latency.i
+tools/calib/calib_preflight_check.i: tools/calib/calib_preflight_check.cpp.i
+.PHONY : tools/calib/calib_preflight_check.i
 
 # target to preprocess a source file
-tools/calib_latency.cpp.i:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_latency.dir/build.make CMakeFiles/calib_latency.dir/tools/calib_latency.cpp.i
-.PHONY : tools/calib_latency.cpp.i
+tools/calib/calib_preflight_check.cpp.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_preflight_check.dir/build.make CMakeFiles/calib_preflight_check.dir/tools/calib/calib_preflight_check.cpp.i
+.PHONY : tools/calib/calib_preflight_check.cpp.i
 
-tools/calib_latency.s: tools/calib_latency.cpp.s
-.PHONY : tools/calib_latency.s
+tools/calib/calib_preflight_check.s: tools/calib/calib_preflight_check.cpp.s
+.PHONY : tools/calib/calib_preflight_check.s
 
 # target to generate assembly for a file
-tools/calib_latency.cpp.s:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_latency.dir/build.make CMakeFiles/calib_latency.dir/tools/calib_latency.cpp.s
-.PHONY : tools/calib_latency.cpp.s
+tools/calib/calib_preflight_check.cpp.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_preflight_check.dir/build.make CMakeFiles/calib_preflight_check.dir/tools/calib/calib_preflight_check.cpp.s
+.PHONY : tools/calib/calib_preflight_check.cpp.s
 
-tools/calib_preflight_check.o: tools/calib_preflight_check.cpp.o
-.PHONY : tools/calib_preflight_check.o
+tools/comms/comms_test_tool.o: tools/comms/comms_test_tool.cpp.o
+.PHONY : tools/comms/comms_test_tool.o
 
 # target to build an object file
-tools/calib_preflight_check.cpp.o:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_preflight_check.dir/build.make CMakeFiles/calib_preflight_check.dir/tools/calib_preflight_check.cpp.o
-.PHONY : tools/calib_preflight_check.cpp.o
+tools/comms/comms_test_tool.cpp.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/comms_test_tool.dir/build.make CMakeFiles/comms_test_tool.dir/tools/comms/comms_test_tool.cpp.o
+.PHONY : tools/comms/comms_test_tool.cpp.o
 
-tools/calib_preflight_check.i: tools/calib_preflight_check.cpp.i
-.PHONY : tools/calib_preflight_check.i
+tools/comms/comms_test_tool.i: tools/comms/comms_test_tool.cpp.i
+.PHONY : tools/comms/comms_test_tool.i
 
 # target to preprocess a source file
-tools/calib_preflight_check.cpp.i:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_preflight_check.dir/build.make CMakeFiles/calib_preflight_check.dir/tools/calib_preflight_check.cpp.i
-.PHONY : tools/calib_preflight_check.cpp.i
+tools/comms/comms_test_tool.cpp.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/comms_test_tool.dir/build.make CMakeFiles/comms_test_tool.dir/tools/comms/comms_test_tool.cpp.i
+.PHONY : tools/comms/comms_test_tool.cpp.i
 
-tools/calib_preflight_check.s: tools/calib_preflight_check.cpp.s
-.PHONY : tools/calib_preflight_check.s
+tools/comms/comms_test_tool.s: tools/comms/comms_test_tool.cpp.s
+.PHONY : tools/comms/comms_test_tool.s
 
 # target to generate assembly for a file
-tools/calib_preflight_check.cpp.s:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/calib_preflight_check.dir/build.make CMakeFiles/calib_preflight_check.dir/tools/calib_preflight_check.cpp.s
-.PHONY : tools/calib_preflight_check.cpp.s
+tools/comms/comms_test_tool.cpp.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/comms_test_tool.dir/build.make CMakeFiles/comms_test_tool.dir/tools/comms/comms_test_tool.cpp.s
+.PHONY : tools/comms/comms_test_tool.cpp.s
 
-tools/comms_test_tool.o: tools/comms_test_tool.cpp.o
-.PHONY : tools/comms_test_tool.o
+tools/sim_verify/sim_closedloop_bridge.o: tools/sim_verify/sim_closedloop_bridge.cpp.o
+.PHONY : tools/sim_verify/sim_closedloop_bridge.o
 
 # target to build an object file
-tools/comms_test_tool.cpp.o:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/comms_test_tool.dir/build.make CMakeFiles/comms_test_tool.dir/tools/comms_test_tool.cpp.o
-.PHONY : tools/comms_test_tool.cpp.o
+tools/sim_verify/sim_closedloop_bridge.cpp.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/sim_closedloop_bridge.dir/build.make CMakeFiles/sim_closedloop_bridge.dir/tools/sim_verify/sim_closedloop_bridge.cpp.o
+.PHONY : tools/sim_verify/sim_closedloop_bridge.cpp.o
 
-tools/comms_test_tool.i: tools/comms_test_tool.cpp.i
-.PHONY : tools/comms_test_tool.i
+tools/sim_verify/sim_closedloop_bridge.i: tools/sim_verify/sim_closedloop_bridge.cpp.i
+.PHONY : tools/sim_verify/sim_closedloop_bridge.i
 
 # target to preprocess a source file
-tools/comms_test_tool.cpp.i:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/comms_test_tool.dir/build.make CMakeFiles/comms_test_tool.dir/tools/comms_test_tool.cpp.i
-.PHONY : tools/comms_test_tool.cpp.i
+tools/sim_verify/sim_closedloop_bridge.cpp.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/sim_closedloop_bridge.dir/build.make CMakeFiles/sim_closedloop_bridge.dir/tools/sim_verify/sim_closedloop_bridge.cpp.i
+.PHONY : tools/sim_verify/sim_closedloop_bridge.cpp.i
 
-tools/comms_test_tool.s: tools/comms_test_tool.cpp.s
-.PHONY : tools/comms_test_tool.s
+tools/sim_verify/sim_closedloop_bridge.s: tools/sim_verify/sim_closedloop_bridge.cpp.s
+.PHONY : tools/sim_verify/sim_closedloop_bridge.s
 
 # target to generate assembly for a file
-tools/comms_test_tool.cpp.s:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/comms_test_tool.dir/build.make CMakeFiles/comms_test_tool.dir/tools/comms_test_tool.cpp.s
-.PHONY : tools/comms_test_tool.cpp.s
+tools/sim_verify/sim_closedloop_bridge.cpp.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/sim_closedloop_bridge.dir/build.make CMakeFiles/sim_closedloop_bridge.dir/tools/sim_verify/sim_closedloop_bridge.cpp.s
+.PHONY : tools/sim_verify/sim_closedloop_bridge.cpp.s
 
-tools/vision_debug_viewer.o: tools/vision_debug_viewer.cpp.o
-.PHONY : tools/vision_debug_viewer.o
+tools/viz/blackbox_inspect.o: tools/viz/blackbox_inspect.cpp.o
+.PHONY : tools/viz/blackbox_inspect.o
 
 # target to build an object file
-tools/vision_debug_viewer.cpp.o:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/vision_debug_viewer.dir/build.make CMakeFiles/vision_debug_viewer.dir/tools/vision_debug_viewer.cpp.o
-.PHONY : tools/vision_debug_viewer.cpp.o
+tools/viz/blackbox_inspect.cpp.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/blackbox_inspect.dir/build.make CMakeFiles/blackbox_inspect.dir/tools/viz/blackbox_inspect.cpp.o
+.PHONY : tools/viz/blackbox_inspect.cpp.o
 
-tools/vision_debug_viewer.i: tools/vision_debug_viewer.cpp.i
-.PHONY : tools/vision_debug_viewer.i
+tools/viz/blackbox_inspect.i: tools/viz/blackbox_inspect.cpp.i
+.PHONY : tools/viz/blackbox_inspect.i
 
 # target to preprocess a source file
-tools/vision_debug_viewer.cpp.i:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/vision_debug_viewer.dir/build.make CMakeFiles/vision_debug_viewer.dir/tools/vision_debug_viewer.cpp.i
-.PHONY : tools/vision_debug_viewer.cpp.i
+tools/viz/blackbox_inspect.cpp.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/blackbox_inspect.dir/build.make CMakeFiles/blackbox_inspect.dir/tools/viz/blackbox_inspect.cpp.i
+.PHONY : tools/viz/blackbox_inspect.cpp.i
 
-tools/vision_debug_viewer.s: tools/vision_debug_viewer.cpp.s
-.PHONY : tools/vision_debug_viewer.s
+tools/viz/blackbox_inspect.s: tools/viz/blackbox_inspect.cpp.s
+.PHONY : tools/viz/blackbox_inspect.s
 
 # target to generate assembly for a file
-tools/vision_debug_viewer.cpp.s:
-	$(MAKE) $(MAKESILENT) -f CMakeFiles/vision_debug_viewer.dir/build.make CMakeFiles/vision_debug_viewer.dir/tools/vision_debug_viewer.cpp.s
-.PHONY : tools/vision_debug_viewer.cpp.s
+tools/viz/blackbox_inspect.cpp.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/blackbox_inspect.dir/build.make CMakeFiles/blackbox_inspect.dir/tools/viz/blackbox_inspect.cpp.s
+.PHONY : tools/viz/blackbox_inspect.cpp.s
+
+tools/viz/vision_debug_viewer.o: tools/viz/vision_debug_viewer.cpp.o
+.PHONY : tools/viz/vision_debug_viewer.o
+
+# target to build an object file
+tools/viz/vision_debug_viewer.cpp.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/vision_debug_viewer.dir/build.make CMakeFiles/vision_debug_viewer.dir/tools/viz/vision_debug_viewer.cpp.o
+.PHONY : tools/viz/vision_debug_viewer.cpp.o
+
+tools/viz/vision_debug_viewer.i: tools/viz/vision_debug_viewer.cpp.i
+.PHONY : tools/viz/vision_debug_viewer.i
+
+# target to preprocess a source file
+tools/viz/vision_debug_viewer.cpp.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/vision_debug_viewer.dir/build.make CMakeFiles/vision_debug_viewer.dir/tools/viz/vision_debug_viewer.cpp.i
+.PHONY : tools/viz/vision_debug_viewer.cpp.i
+
+tools/viz/vision_debug_viewer.s: tools/viz/vision_debug_viewer.cpp.s
+.PHONY : tools/viz/vision_debug_viewer.s
+
+# target to generate assembly for a file
+tools/viz/vision_debug_viewer.cpp.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/vision_debug_viewer.dir/build.make CMakeFiles/vision_debug_viewer.dir/tools/viz/vision_debug_viewer.cpp.s
+.PHONY : tools/viz/vision_debug_viewer.cpp.s
 
 # Help Target
 help:
@@ -1412,6 +1449,7 @@ help:
 	@echo "... real_tools_tests"
 	@echo "... real_vision"
 	@echo "... real_vision_tests"
+	@echo "... sim_closedloop_bridge"
 	@echo "... vision_debug_viewer"
 	@echo "... src/app/main.o"
 	@echo "... src/app/main.i"
@@ -1497,39 +1535,42 @@ help:
 	@echo "... tests/test_vision_module.o"
 	@echo "... tests/test_vision_module.i"
 	@echo "... tests/test_vision_module.s"
-	@echo "... tools/blackbox_inspect.o"
-	@echo "... tools/blackbox_inspect.i"
-	@echo "... tools/blackbox_inspect.s"
-	@echo "... tools/calib_camera.o"
-	@echo "... tools/calib_camera.i"
-	@echo "... tools/calib_camera.s"
-	@echo "... tools/calib_camera_quality.o"
-	@echo "... tools/calib_camera_quality.i"
-	@echo "... tools/calib_camera_quality.s"
-	@echo "... tools/calib_handeye.o"
-	@echo "... tools/calib_handeye.i"
-	@echo "... tools/calib_handeye.s"
-	@echo "... tools/calib_handeye_solver.o"
-	@echo "... tools/calib_handeye_solver.i"
-	@echo "... tools/calib_handeye_solver.s"
-	@echo "... tools/calib_handeye_verify.o"
-	@echo "... tools/calib_handeye_verify.i"
-	@echo "... tools/calib_handeye_verify.s"
-	@echo "... tools/calib_imu_encoders.o"
-	@echo "... tools/calib_imu_encoders.i"
-	@echo "... tools/calib_imu_encoders.s"
-	@echo "... tools/calib_latency.o"
-	@echo "... tools/calib_latency.i"
-	@echo "... tools/calib_latency.s"
-	@echo "... tools/calib_preflight_check.o"
-	@echo "... tools/calib_preflight_check.i"
-	@echo "... tools/calib_preflight_check.s"
-	@echo "... tools/comms_test_tool.o"
-	@echo "... tools/comms_test_tool.i"
-	@echo "... tools/comms_test_tool.s"
-	@echo "... tools/vision_debug_viewer.o"
-	@echo "... tools/vision_debug_viewer.i"
-	@echo "... tools/vision_debug_viewer.s"
+	@echo "... tools/calib/calib_camera.o"
+	@echo "... tools/calib/calib_camera.i"
+	@echo "... tools/calib/calib_camera.s"
+	@echo "... tools/calib/calib_camera_quality.o"
+	@echo "... tools/calib/calib_camera_quality.i"
+	@echo "... tools/calib/calib_camera_quality.s"
+	@echo "... tools/calib/calib_handeye.o"
+	@echo "... tools/calib/calib_handeye.i"
+	@echo "... tools/calib/calib_handeye.s"
+	@echo "... tools/calib/calib_handeye_solver.o"
+	@echo "... tools/calib/calib_handeye_solver.i"
+	@echo "... tools/calib/calib_handeye_solver.s"
+	@echo "... tools/calib/calib_handeye_verify.o"
+	@echo "... tools/calib/calib_handeye_verify.i"
+	@echo "... tools/calib/calib_handeye_verify.s"
+	@echo "... tools/calib/calib_imu_encoders.o"
+	@echo "... tools/calib/calib_imu_encoders.i"
+	@echo "... tools/calib/calib_imu_encoders.s"
+	@echo "... tools/calib/calib_latency.o"
+	@echo "... tools/calib/calib_latency.i"
+	@echo "... tools/calib/calib_latency.s"
+	@echo "... tools/calib/calib_preflight_check.o"
+	@echo "... tools/calib/calib_preflight_check.i"
+	@echo "... tools/calib/calib_preflight_check.s"
+	@echo "... tools/comms/comms_test_tool.o"
+	@echo "... tools/comms/comms_test_tool.i"
+	@echo "... tools/comms/comms_test_tool.s"
+	@echo "... tools/sim_verify/sim_closedloop_bridge.o"
+	@echo "... tools/sim_verify/sim_closedloop_bridge.i"
+	@echo "... tools/sim_verify/sim_closedloop_bridge.s"
+	@echo "... tools/viz/blackbox_inspect.o"
+	@echo "... tools/viz/blackbox_inspect.i"
+	@echo "... tools/viz/blackbox_inspect.s"
+	@echo "... tools/viz/vision_debug_viewer.o"
+	@echo "... tools/viz/vision_debug_viewer.i"
+	@echo "... tools/viz/vision_debug_viewer.s"
 .PHONY : help
 
 

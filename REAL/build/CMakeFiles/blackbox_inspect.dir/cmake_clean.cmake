@@ -1,6 +1,6 @@
 file(REMOVE_RECURSE
-  "CMakeFiles/blackbox_inspect.dir/tools/blackbox_inspect.cpp.o"
-  "CMakeFiles/blackbox_inspect.dir/tools/blackbox_inspect.cpp.o.d"
+  "CMakeFiles/blackbox_inspect.dir/tools/viz/blackbox_inspect.cpp.o"
+  "CMakeFiles/blackbox_inspect.dir/tools/viz/blackbox_inspect.cpp.o.d"
   "blackbox_inspect"
   "blackbox_inspect.pdb"
 )

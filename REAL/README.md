@@ -4,6 +4,8 @@
 
 - 详细架构设计：[docs/SYSTEM_ARCHITECTURE.md](docs/SYSTEM_ARCHITECTURE.md)
 - 当前进度与实测记录：[docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)
+- 下位机控制算法规范：[docs/MCU_CONTROL_ALGORITHM_SPEC.md](docs/MCU_CONTROL_ALGORITHM_SPEC.md)
+- Rerun 可视化与 3D 建模设计：[docs/RERUN_VISUALIZATION_DESIGN.md](docs/RERUN_VISUALIZATION_DESIGN.md)
 - 唯一配置与标定源：[configs/robot_calib.yaml](configs/robot_calib.yaml)
 
 ---
@@ -45,13 +47,13 @@ flowchart LR
 | 模块 / 目录 | CMake 目标 | 职责说明 |
 | --- | --- | --- |
 | `src/common/` | `real_common` | 纯值语义公共数据包（`VisionPacket` / `RobotState` / `PolicyOutput` / `GimbalCommand` / `BlackBoxFrame`）与 `robot_calib.yaml` 全量解析（零 OpenCV / 推理 / 硬件依赖） |
-| `src/vision/` | `real_vision` | 海康 MVS 相机驱动、同济 `sp_vision_25` OpenVINO YOLOv5/YOLO11 4-KP 检测、传统灯条 + `tiny_resnet.onnx` 兜底、去畸变 + 全板外推 + IPPE PnP + 15° 倾角投影 + 同 ID Top-3 排序 |
+| `src/vision/` | `real_vision` | 海康 MVS 相机驱动、同济 `sp_vision_25` OpenVINO YOLOv5/YOLO11 4-KP 检测、`BGR2GRAY` 灯条白芯精修 + `tiny_resnet.onnx` 兜底、去畸变 + 全板外推 + IPPE PnP + IMU 重力约束 1-DoF Yaw 优化 + 同 ID Top-3 排序 |
 | `src/policy/` | `real_policy` | 78 维 `obs` 拼装与缩放、视觉龄期与超时清零、ONNXRuntime 单线程推理、685 维隐状态维护与 5 步发弹冷却 |
 | `src/control/` | `real_control` | 惯性系增量解码、`aim_trim`、单拍步长限幅、Option A 相对底盘俯仰限位、20 Hz 物理硬锁、热量保护与 5 级安全降级 |
 | `src/comms/` | `real_comms` | 极简自定义二进制协议（`0xA5` + payload + `0x5A`，上行 74 B / 下行 18 B）、流式解包、IMU/编码器/弹速标定变换、Linux POSIX 串口与自动重连 |
-| `src/telemetry/` | `real_telemetry` | 无锁 SPSC 环形队列（队列满即丢弃不阻塞主循环）、64 字节头定长二进制 `.bbx` 落盘与 `P50/P95/P99/Max` 延迟统计 |
-| `src/app/main.cpp` | `real_aim_app` | 100 Hz 星型主控薄壳，负责串联 5 个业务库、信号安全退出与下发释放控制安全帧 |
-| `tools/` | 7 个命令行工具 | 实车标定（内参/IMU/编码器/手眼/全链路延迟）、视觉可视化、上车前一键体检与黑匣子 `.bbx` 复盘分析工具集 |
+| `src/telemetry/` | `real_telemetry` | 无锁 SPSC 环形队列（队列满即丢弃不阻塞主循环）、64 字节头定长二进制 `.bbx` 落盘、`P50/P95/P99/Max` 延迟统计与 Rerun UDP 异步推流桥（`RerunBridge`） |
+| `src/app/main.cpp` | `real_aim_app` | 100 Hz 星型主控薄壳，支持真机、纯串口、离线 `--dry-run` 与 `--virtual-mcu + --video` 离线视频全链路调参模式 |
+| `tools/` | C++ / Python 工具集 | 按职责分为 4 类子目录：`tools/calib/`（实车标定与上车体检）、`tools/comms/`（串口通信联调与诊断）、`tools/viz/`（Rerun/黑匣子/视觉可视化复盘）、`tools/sim_verify/`（`SIM/` 闭环等价性验证）；C++ 可执行目标输出仍统一在 `REAL/build/` |
 | `configs/robot_calib.yaml` | — | 全系统唯一配置与标定文件（包含模型契约、内外参、安全限位与 10 项 `calibration_status`） |
 | `model/` | — | RL 策略 ONNX（`model/v4_model_a_v41_fix/`）与视觉权重（`model/vision/`，含 `SOURCES.md` 溯源） |
 
@@ -59,79 +61,173 @@ flowchart LR
 
 ---
 
-## 2. 环境配置
+## 2. 环境配置与通用编译部署
 
-### 2.1 系统基础依赖（Ubuntu 20.04 / 22.04 x86_64）
+本章提供**与具体机器和用户名无关**的通用配置与编译流程，适用于开发机、实车工控机（MiniPC / NUC）以及无 `root` 权限的隔离环境。
+
+### 2.1 依赖总览
+
+| 依赖项 | 最低 / 推荐版本 | 必需性 | 用途 | CMake 自动发现 / 指定变量 |
+| --- | --- | :---: | --- | --- |
+| GCC / Clang + CMake | GCC ≥ 9 (C++17), CMake ≥ 3.16 | 必需 | 编译构建 | 系统默认 |
+| Eigen3 & yaml-cpp | Eigen ≥ 3.3, yaml-cpp ≥ 0.6 | 必需 | 数学矩阵与 `robot_calib.yaml` 解析 | 系统 APT 自动发现 |
+| OpenCV | 4.x（含 `calib3d/imgproc/videoio/highgui`） | 必需 | 视觉预处理、PnP 与标定工具 | 系统 APT 自动发现，或 `-DOpenCV_DIR=<path>` |
+| ONNXRuntime C++ SDK | 1.18+（实测 `1.26.0`） | 必需（推理） | RL 策略 ONNX 单线程推理（缺失则退化为桩） | `-DONNXRUNTIME_ROOT=<path>` |
+| OpenVINO C++ Runtime | 2023.3+（实测 `2025.3.0`） | 必需（视觉） | YOLO 4-KP 装甲板检测（缺失则退化为桩） | `-DOPENVINO_ROOT=<path>` 或 `-DOpenVINO_DIR=<path>` |
+| 海康 MVS SDK | Linux 2.1+ | 仅实车相机 | 海康工业相机采集（离线开发可关） | `-DENABLE_HIK_CAMERA=ON` + `-DMVCAMERA_*` |
+| Python 3 + `rerun-sdk` | Python ≥ 3.8, `rerun-sdk` | 可选（看图端） | Rerun 3D 可视化客户端（仅看图电脑需安装） | `pip install rerun-sdk` |
+
+---
+
+### 2.2 安装系统基础依赖与硬件权限（Ubuntu 20.04 / 22.04）
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y \
-  build-essential cmake pkg-config git \
+  build-essential cmake pkg-config git wget \
   libeigen3-dev libyaml-cpp-dev libopencv-dev
 ```
 
-> 若系统未安装全局 OpenCV，也可使用独立目录（如 `/home/cocla009/tools/env/opencv_root`），在 `cmake` 时通过 `-DOpenCV_DIR=...` 指定。
-
-### 2.2 安装 ONNXRuntime C++ SDK（RL 策略推理）
+若本机需要连接下位机串口（`/dev/ttyACM*` 或 `/dev/ttyUSB*`），添加串口读写权限并**重新登录**：
 
 ```bash
-mkdir -p ~/tools/env/onnxruntime
-# 从 https://github.com/microsoft/onnxruntime/releases 下载 Linux x64 tgz 后解压至 ~/tools/env/onnxruntime
-# 确保目录内包含 include/onnxruntime_cxx_api.h 与 lib/libonnxruntime.so
+sudo usermod -aG dialout "$USER"
 ```
 
-### 2.3 安装 OpenVINO C++ Runtime（视觉 YOLO 推理）
+> 若仅用于远程看图（运行 `REAL/tools/viz/rerun_viewer.py`），只需在看图端安装：`pip install rerun-sdk`。
+
+---
+
+### 2.3 安装第三方推理 SDK 与海康驱动
+
+推荐统一规划一个第三方依赖根目录（例如 `export DEPS_ROOT="$HOME/deps"`，也可放在 `/opt/rl_aim_deps`；若 SDK 已通过包管理器装入系统 `/usr` 或 `/usr/local`，则可跳过对应小节）。
 
 ```bash
-mkdir -p ~/tools/env/openvino
-# 从 Intel OpenVINO 官网下载 Linux x86_64 Runtime tgz 后解压至 ~/tools/env/openvino
-# 确保目录内包含 runtime/cmake/OpenVINOConfig.cmake 与 runtime/lib/intel64/libopenvino.so
+export DEPS_ROOT="${DEPS_ROOT:-$HOME/deps}"
+mkdir -p "$DEPS_ROOT"
 ```
 
-### 2.4 安装海康 MVS SDK（仅实车采集需要）
+#### 1) ONNXRuntime C++ SDK（RL 策略推理）
 
-- 离线开发与测试无需安装 MVS（保持 `-DENABLE_HIK_CAMERA=OFF`）。
-- 实车部署时从海康机器人官网下载 Linux x86_64 MVS SDK 安装至 `/opt/MVS`，并确认当前用户具备 USB / 串口权限：
+从 [ONNXRuntime Releases](https://github.com/microsoft/onnxruntime/releases) 下载对应架构的 `onnxruntime-linux-x64-<ver>.tgz`（ARM64 请选 `aarch64`），解压至 `$DEPS_ROOT/onnxruntime`：
 
 ```bash
-sudo usermod -aG dialout $USER
-# 注销重新登录后生效，确保 /dev/ttyACM0 或 /dev/ttyUSB0 可读写
+ORT_VER=1.20.1   # 按需替换为最新稳定版（实测 1.26.0 同样兼容）
+wget -O /tmp/ort.tgz "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-x64-${ORT_VER}.tgz"
+mkdir -p "$DEPS_ROOT/onnxruntime"
+tar -xzf /tmp/ort.tgz --strip-components=1 -C "$DEPS_ROOT/onnxruntime"
+rm -f /tmp/ort.tgz
+
+# 校验目录结构（应能看到以下两个文件）
+ls "$DEPS_ROOT/onnxruntime/include/onnxruntime_cxx_api.h" "$DEPS_ROOT/onnxruntime/lib/libonnxruntime.so"
 ```
 
-### 2.5 编译项目
+#### 2) OpenVINO C++ Runtime（视觉 YOLO 推理）
 
-在仓库根目录 `/home/cocla009/workspace/RL_aim` 下执行：
+- **方式 A（推荐，解压即用，不污染系统）**：从 [Intel OpenVINO Archive](https://storage.openvinotoolkit.org/repositories/openvino/packages/) 下载对应 Ubuntu 版本的 `openvino_toolkit_ubuntu*_x86_64.tgz`，解压至 `$DEPS_ROOT/openvino`：
+  ```bash
+  mkdir -p "$DEPS_ROOT/openvino"
+  tar -xzf /path/to/openvino_toolkit_*.tgz --strip-components=1 -C "$DEPS_ROOT/openvino"
+
+  # 校验目录结构（应能看到以下两个文件）
+  ls "$DEPS_ROOT/openvino/runtime/cmake/OpenVINOConfig.cmake" \
+     "$DEPS_ROOT/openvino/runtime/lib/intel64/libopenvino.so"
+  ```
+- **方式 B（系统 APT 安装）**：按 Intel 官方文档通过 `apt install openvino` 安装后，CMake 会自动从系统路径发现，无需手动传 `-DOPENVINO_ROOT`。
+
+#### 3) 海康 MVS SDK（仅实车海康相机需要）
+
+- 离线开发、视频回放调参与单元测试无需安装 MVS（编译时保持 `-DENABLE_HIK_CAMERA=OFF`）。
+- 实车部署时，从海康机器人官网下载 Linux MVS SDK 安装包（默认安装至 `/opt/MVS`）：
+  - `x86_64` 工控机库路径为 `/opt/MVS/lib/64/libMvCameraControl.so`；
+  - `aarch64`（如 Jetson）库路径为 `/opt/MVS/lib/aarch64/libMvCameraControl.so`；
+  - 头文件目录均为 `/opt/MVS/include`。
+
+---
+
+### 2.4 配置通用环境变量（编译与运行共用）
+
+建议在仓库根目录（或 `~/.bashrc`）保存如下环境变量模板，将路径改为本机实际位置。之后无论迁移到哪台电脑，只需改这几行即可，后续所有编译与运行命令**完全不用改**：
 
 ```bash
-# 1) 离线开发 / 无海康相机编译（开启 ONNXRuntime + OpenVINO + 零警告检查）
+# 按本机实际安装位置修改（若依赖已装在系统默认路径，对应变量可留空）
+export DEPS_ROOT="${DEPS_ROOT:-$HOME/deps}"
+export ONNXRUNTIME_ROOT="$DEPS_ROOT/onnxruntime"
+export OPENVINO_ROOT="$DEPS_ROOT/openvino"
+export MVS_ROOT="/opt/MVS"
+# 若系统未装 libopencv-dev 而使用独立 OpenCV，再取消下一行注释：
+# export OPENCV_ROOT="$DEPS_ROOT/opencv"
+
+# 拼接运行时动态库搜索路径（自动适配存在的目录）
+for _d in \
+  "${OPENCV_ROOT:+$OPENCV_ROOT/lib}" \
+  "${OPENCV_ROOT:+$OPENCV_ROOT/usr/lib/x86_64-linux-gnu}" \
+  "${OPENVINO_ROOT:+$OPENVINO_ROOT/runtime/lib/intel64}" \
+  "${ONNXRUNTIME_ROOT:+$ONNXRUNTIME_ROOT/lib}" \
+  "${MVS_ROOT:+$MVS_ROOT/lib/64}" \
+  "${MVS_ROOT:+$MVS_ROOT/lib/aarch64}"; do
+  [ -d "$_d" ] && export LD_LIBRARY_PATH="${_d}:${LD_LIBRARY_PATH:-}"
+done
+unset _d
+```
+
+> **提示**：可将上述片段写入 `~/.bashrc` 末尾，或保存为本地 `env.local.sh`（不要提交到 Git），每次打开终端执行 `source env.local.sh` 即可。
+
+---
+
+### 2.5 通用编译项目（适用于任意路径与机器）
+
+在**任意位置的仓库根目录**下执行以下任一方案（前提：已按 2.4 节导出环境变量；若依赖装在系统默认路径，可省略对应的 `-D` 参数）：
+
+#### 场景 A：离线开发 / 无海康相机编译（开发机、视频回放调参）
+
+```bash
 cmake -S REAL -B REAL/build \
   -DCMAKE_BUILD_TYPE=Release \
   -DENABLE_HIK_CAMERA=OFF \
   -DREAL_VISION_WERROR=ON \
-  -DONNXRUNTIME_ROOT=/home/cocla009/tools/env/onnxruntime \
-  -DOpenVINO_DIR=/home/cocla009/tools/env/openvino/runtime/cmake
-cmake --build REAL/build -j
+  ${ONNXRUNTIME_ROOT:+-DONNXRUNTIME_ROOT="$ONNXRUNTIME_ROOT"} \
+  ${OPENVINO_ROOT:+-DOPENVINO_ROOT="$OPENVINO_ROOT"} \
+  ${OPENCV_ROOT:+-DOpenCV_DIR="$OPENCV_ROOT/lib/cmake/opencv4"}
+
+cmake --build REAL/build -j"$(nproc)"
 ```
 
-若使用独立 `opencv_root`，在 `cmake` 中追加 `-DOpenCV_DIR=/home/cocla009/tools/env/opencv_root/usr/lib/x86_64-linux-gnu/cmake/opencv4`。
+#### 场景 B：实车部署编译（启用海康 MVS 相机）
 
 ```bash
-# 2) 实车带海康相机编译（已安装 /opt/MVS）
+# x86_64 工控机使用 lib/64；ARM64/Jetson 请将 lib/64 改为 lib/aarch64
+MVS_LIB_DIR="${MVS_ROOT:-/opt/MVS}/lib/64"
+
 cmake -S REAL -B REAL/build \
   -DCMAKE_BUILD_TYPE=Release \
   -DENABLE_HIK_CAMERA=ON \
-  -DMVCAMERA_INCLUDE_DIR=/opt/MVS/include \
-  -DMVCAMERA_LIBRARY=/opt/MVS/lib/64/libMvCameraControl.so \
-  -DONNXRUNTIME_ROOT=/home/cocla009/tools/env/onnxruntime \
-  -DOpenVINO_DIR=/home/cocla009/tools/env/openvino/runtime/cmake
-cmake --build REAL/build -j
+  -DMVCAMERA_INCLUDE_DIR="${MVS_ROOT:-/opt/MVS}/include" \
+  -DMVCAMERA_LIBRARY="${MVS_LIB_DIR}/libMvCameraControl.so" \
+  ${ONNXRUNTIME_ROOT:+-DONNXRUNTIME_ROOT="$ONNXRUNTIME_ROOT"} \
+  ${OPENVINO_ROOT:+-DOPENVINO_ROOT="$OPENVINO_ROOT"} \
+  ${OPENCV_ROOT:+-DOpenCV_DIR="$OPENCV_ROOT/lib/cmake/opencv4"}
+
+cmake --build REAL/build -j"$(nproc)"
 ```
+
+#### 编译后自检与常见问题排查
+
+- **检查 CMake 摘要输出**：配置阶段应看到以下两条状态日志（说明推理与视觉真后端均已启用，未退化为 stub）：
+  - `real_policy: ONNXRuntime found - REAL_HAVE_ONNXRUNTIME enabled`
+  - `real_vision: OpenVINO runtime found - YOLO backend enabled`
+- **常见排查**：
+  - `OpenCVConfig.cmake not found`：安装 `libopencv-dev`，或用 `find "$OPENCV_ROOT" -name OpenCVConfig.cmake` 查出实际目录传给 `-DOpenCV_DIR=...`。
+  - `OpenVINO not found`：确认 `$OPENVINO_ROOT/runtime/cmake/OpenVINOConfig.cmake` 存在，或直接改传 `-DOpenVINO_DIR=/实际/cmake/路径`。
+  - 运行时报 `error while loading shared libraries: libopenvino.so / libonnxruntime.so / libMvCameraControl.so`：未加载 2.4 节的 `LD_LIBRARY_PATH`，执行 `ldd REAL/build/real_aim_app | grep "not found"` 即可定位缺失库目录。
+
+---
 
 ### 2.6 运行全套单元测试（验证环境就绪）
 
-```bash
-export LD_LIBRARY_PATH="/home/cocla009/tools/env/opencv_root/usr/lib/x86_64-linux-gnu:/home/cocla009/tools/env/openvino/runtime/lib/intel64:/home/cocla009/tools/env/onnxruntime/lib:${LD_LIBRARY_PATH:-}"
+确保已加载 2.4 节的 `LD_LIBRARY_PATH`，在仓库根目录执行：
 
+```bash
 ctest --test-dir REAL/build --output-on-failure -V
 ```
 
@@ -141,7 +237,7 @@ ctest --test-dir REAL/build --output-on-failure -V
 
 ## 3. 如何使用
 
-> **环境变量提示**：若使用局部目录的 OpenCV / OpenVINO / ONNXRuntime，运行下述命令前请先 `export LD_LIBRARY_PATH`（同第 2.6 节），或写入 `~/.bashrc`。以下所有命令默认在仓库根目录执行。
+> **环境变量提示**：运行下述命令前请先加载第 2.4 节的环境变量（`source env.local.sh` 或已写入 `~/.bashrc`）。以下所有命令默认在仓库根目录执行。
 
 ### 3.1 标定（按顺序逐项完成 `robot_calib.yaml` 标定）
 
@@ -371,26 +467,77 @@ ctest --test-dir REAL/build --output-on-failure -V
 
 #### 5) Rerun 实时可视化与 3D 敌方建模调试（原图/识别图 + 实时曲线 + 3D 车体）
 
-详细设计见 [RERUN_VISUALIZATION_DESIGN.md](docs/RERUN_VISUALIZATION_DESIGN.md)。支持**局域网跨机实时查看**（笔记本看小电脑，不影响 100 Hz 实时性）与 **`.bbx` 黑匣子离线全时间轴回放**：
+详细设计见 [RERUN_VISUALIZATION_DESIGN.md](docs/RERUN_VISUALIZATION_DESIGN.md)。支持**局域网跨机实时查看**（笔记本看小电脑，非阻塞排空 UDP 队列防积压、支持滚动内存上限不越跑越卡）与 **`.bbx` 黑匣子离线全时间轴回放**：
 
 ```bash
 # 1) 在看图端（笔记本/桌面端）安装依赖
 pip install rerun-sdk numpy
 
-# 2) 看图端启动实时监听（自动弹出 Rerun 窗口）
-python3 REAL/tools/rerun_viewer.py --listen 0.0.0.0:9876
+# 2) 看图端启动实时监听（推荐带 --ui-hz 20 渲染限频与 --memory-limit 256MB 滚动内存淘汰）
+#    --theta-smooth 0.2 为 3D 敌方朝向圆周平滑系数（1.0 关闭平滑）
+python3 REAL/tools/viz/rerun_viewer.py \
+  --listen 0.0.0.0:9876 \
+  --ui-hz 20 \
+  --memory-limit 256MB \
+  --theta-smooth 0.2
 
 # 3) 小电脑启动主程序并开启 Rerun 异步推流（将 IP 替换为看图端局域网 IP；本机观看用 127.0.0.1）
+#    推荐 --rerun-img-hz 6~10 兼顾清晰度与局域网流畅度
 ./REAL/build/real_aim_app \
   --config REAL/configs/robot_calib.yaml \
   --session-tag field_run_01 \
-  --rerun-addr 192.168.50.100:9876 \
-  --rerun-img-hz 15
+  --rerun-addr 192.168.50.51:9876 \
+  --rerun-img-hz 8
 
 # 4) 离线回放任意 .bbx 黑匣子（完整曲线 + 3D 敌方车体建模 + 我方指向射线）
-python3 REAL/tools/rerun_viewer.py \
-  --bbx REAL/logs/blackbox/blackbox_field_run_01_<ts>.bbx
+python3 REAL/tools/viz/rerun_viewer.py \
+  --bbx REAL/logs/blackbox/blackbox_field_run_01_<ts>.bbx \
+  --memory-limit 512MB
 ```
+
+- 看图端每 2 秒打印 `[STAT] rx_frames=... ui_frames=... dropped_frames=... raw_img=... det_img=... raw_chunks=... det_chunks=... incomplete_img=...`，便于一眼确认网络与分片重组状态。
+
+#### 6) 离线视频回放 + 虚拟下位机全链路调参（无下位机 / 上车前调参）
+
+没有下位机时，可用相机实拍视频配合内置 1000 Hz 虚拟下位机（`--virtual-mcu`）直接跑通完整 `VisionPipeline -> PolicyRunner -> SafetyGuard -> BlackBox + Rerun` 链路，在线调整 `robot_calib.yaml` 中的识别与模型参数：
+
+```bash
+# 终端 1：启动 Rerun 可视化
+python3 REAL/tools/viz/rerun_viewer.py --listen 0.0.0.0:9876 --ui-hz 20 --memory-limit 256MB
+
+# 终端 2：实拍视频 + 虚拟下位机驱动全链路（接真相机仅无下位机时去掉 --video 与 --video-loop）
+./REAL/build/real_aim_app \
+  --config REAL/configs/robot_calib.yaml \
+  --virtual-mcu \
+  --enemy-color red \
+  --virtual-pitch-deg 0.0 \
+  --video Video_20261217061617486.avi \
+  --video-loop \
+  --rerun-addr 127.0.0.1:9876 \
+  --rerun-img-hz 10
+```
+
+- **常用参数说明**：
+  - `--enemy-color red|blue`：虚拟下位机上报的敌方颜色；
+  - `--virtual-pitch-deg <deg>`：模拟拍视频时相机的仰/俯角（保证 1-DoF PnP 重力约束正确）；
+  - `--video-fps <hz>`：手动覆盖视频播放帧率（默认自动读取视频帧率）；不加 `--video-loop` 则播完自动保存 `.bbx` 并退出；
+  - **推荐视觉调参基线**（对齐同济 `sp_vision`）：`camera.capture.exposure_us: 2500.0`、`vision_detector.yolo.score_threshold: 0.40`、`vision_detector.yolo.use_traditional_refine: true`。
+- 若需单独测试真实串口收发或 `comms_test_tool`，可用 `socat -d -d pty,raw,echo=0,link=/tmp/ttyV0 pty,raw,echo=0,link=/tmp/ttyV1` 创建成对虚拟串口。
+
+#### 7) C++ 部署栈 vs `SIM/` 仿真闭环等价性验证（上车前核验零隐藏 Bug）
+
+直接用 `SIM/sim/auto_aim_env.py` 物理仿真驱动真实的 C++ `ObsAssembler + PolicyRunner + SafetyGuard`（经 `sim_closedloop_bridge`），逐拍核对 78 维观测/动作误差，并在 Stage 0/1/2/4 下对比 Python ONNX 与 REAL C++ 的闭环打靶命中率：
+
+```bash
+# 需先激活安装了 PyTorch + onnxruntime + pyyaml 的 SIM Python 环境（并已加载 2.4 节 LD_LIBRARY_PATH）
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  python -u REAL/tools/sim_verify/verify_sim_closedloop.py \
+    --config REAL/configs/robot_calib.yaml \
+    --bridge REAL/build/sim_closedloop_bridge \
+    --stages 0,1,2,4 --episodes 4 --steps 500
+```
+
+- **通过标准**：Stage A 开环逐拍 `max |obs_cpp - obs_sim| < 1e-4`、`max |action| < 1e-4`、`max |est_pred| < 1e-4`；Stage B 闭环命中率偏差 `< 5.0%`（实测 `0.00%`）且 `FireMaxHz <= 20.0 Hz`。
 
 导出 CSV 后可直接用 Python / Excel 绘制云台跟踪曲线、视觉龄期分布与开火时序。
 
@@ -402,22 +549,114 @@ python3 REAL/tools/rerun_viewer.py \
 
 ### 4.1 核心采集数据与对应 SIM 参数映射
 
-| 优先级 | 数据类别 | 需获取的实车数据 / 指标 | 获取方式（复用现有工具） | 反哺 SIM 的目标参数（`SIM/configs/`） |
+| 优先级 | 数据类别 | 需获取的实车数据 / 指标 | 对应采集工况与命令 | 反哺 SIM 的目标参数（`SIM/configs/`） |
 | :---: | --- | --- | --- | --- |
-| **P0** | **云台动力学与伺服滞后** | `yaw_cmd / pitch_cmd` vs `yaw_imu / pitch_imu` 与 `gyro_body_rads` 时序（覆盖阶跃、正弦跟踪、小陀螺耦合）；`total_lag_ms`、`host_to_mcu_ms`、`tau_motor_ms` | 录制 `.bbx` + `calib_latency --mode gimbal-cmd` + `blackbox_inspect --export-csv` | `train_config.yaml`：`kp/kd`、`coulomb_friction`、`viscous_damping`、`backlash_rad`、`slip_ring_coupling_coeff`、`action_delay_ms`；以及 ONNX 烘焙 `dt_aim_ff_ms` |
-| **P0** | **全链路时序与延迟分布** | `vision_new_frame_age_ms`（P50/P95/P99）、相机实测 FPS 与丢帧率、`vision_age_bias_ms`、`host_to_mcu_ms`、240 fps 慢动作实测 `trigger_to_exit_delay_ms` | `calib_latency --mode all` + `blackbox_inspect` + 手机 240 fps 慢动作拍“击发灯亮→弹丸出膛” | `train_config.yaml`：`vision_fps_range`（`[50,120]`）、`vision_delay_ms`（`[14,26]`）、`action_delay_ms`（`[3,9]`）、`fire_delay_ms`（`[28,42]`）、`vision_dropout_prob` |
-| **P0** | **视觉 PnP 噪声与退化特性** | 不同距离（1.5/3/5/7 m）与小陀螺转速下的 `corners_norm`、`pnp_pos_norm`、`pnp_rot6d`、`valid` 序列；静态角点抖动 std、大偏角（`>45°`）PnP 翻转概率、实际可见极限角、双板同时可见率 | 不同距离/转速录制 `.bbx`（建议同步保存原始视频或 `vision_debug_viewer` 叠加视频以便核对漏检/误检） | `train_config.yaml`：`corner_noise_base_px`、`corner_noise_omega_gain`、`pnp_flip_angle_deg`、`pnp_flip_prob_max`、`visible_angle_limit_deg`、`extrinsic_rot/pos_err` |
-| **P1** | **IMU 噪声与摩擦轮振动** | **摩擦轮关闭 vs 全速开启**两种静止水平工况下的 `gyro_body_rads` 与 `accel_sf_body_ms2` 均值/标准差、`g_body` 漂移、编码器噪声 std | `calib_imu_encoders --mode static` + 两种工况各录 10 s `.bbx` | `train_config.yaml`：`gyro_noise_std_rads`、`accel_noise_std_ms2`（重点核查摩擦轮高频振动是否超出 `[0.2, 1.5] m/s²`）、`encoder_noise_std_rad` |
-| **P1** | **实弹弹道与火控命中闭环** | 裁判系统 `v_prev_ms` 实测分布；已知距离（2/4/6 m）定靶散布（1-sigma 角度）与实测弹道下坠（反推 `air_drag_k`）；实战/打靶每发 `action_mean[2]`、`est_pred` 与人工/裁判统计的真实命中率 `Hit%` / `HPS` | `blackbox_inspect` + 靶纸/裁判系统命中统计记录 | `train_config.yaml` & `ballistics.py`：`bullet_speed_range_ms`、`air_drag_k`、`muzzle_spread_deg`；以及 ONNX 烘焙 `fire_tau` 阈值曲线 |
-| **P2** | **实装几何与标定终值** | 标定完成后的 `robot_calib.yaml` 全量文件（`cam_off_true_m`、`r_imu_true_m`、`muzzle_fwd_true_m`、实测 `fx/fy/cx/cy`、实际俯仰限位） | 完成 3.1 节标定并跑过 `calib_preflight_check --strict` | `SIM/configs/robot_config.yaml`（若实装外参/弹道偏离烘焙值较大，优先从 `.pt` 零重训重导 ONNX，再决定是否重训） |
+| **P0** | **云台动力学与伺服滞后** | `yaw_cmd / pitch_cmd` vs `yaw_imu / pitch_imu` 与 `gyro_body_rads` 时序；`total_lag_ms`、`host_to_mcu_ms`、`tau_motor_ms` | 见 **4.2 工况 C**（`real_aim_app` 录 `.bbx` → `calib_latency --mode gimbal-cmd` + `blackbox_inspect --export-csv`） | `train_config.yaml`：`kp/kd`、`coulomb_friction`、`viscous_damping`、`backlash_rad`、`action_delay_ms`；ONNX 烘焙 `dt_aim_ff_ms` |
+| **P0** | **全链路时序与延迟分布** | `vision_new_frame_age_ms`（P50/P95/P99）、相机 FPS、`vision_age_bias_ms`、`host_to_mcu_ms`、`trigger_to_exit_delay_ms` | 见 **4.2 工况 B + C**（`calib_latency --mode all`）+ 手机 240 fps 慢动作拍出膛 | `train_config.yaml`：`vision_fps_range`、`vision_delay_ms`、`action_delay_ms`、`fire_delay_ms`、`vision_dropout_prob` |
+| **P0** | **视觉 PnP 噪声与退化特性** | 不同距离/转速下的 `pnp_x/y/z` 抖动 std、`pnp_yaw` 抖动 std、双板同时可见率、`est_omega` 波动 | 见 **4.2 工况 A + D**（`real_aim_app` 录 `.bbx` → Python 黑匣子统计命令） | `train_config.yaml`：`corner_noise_base_px`、`corner_noise_omega_gain`、`pnp_flip_angle_deg`、`pnp_flip_prob_max`、`visible_angle_limit_deg` |
+| **P1** | **IMU 噪声与摩擦轮振动** | 摩擦轮**关闭 vs 开启**两种静止工况下的 `gyro_std`、`accel_std`、`g_body` 漂移 | 见 **4.2 工况 A**（`calib_imu_encoders --mode static` + `.bbx` 统计） | `train_config.yaml`：`gyro_noise_std_rads`、`accel_noise_std_ms2`、`encoder_noise_std_rad` |
+| **P1** | **实弹弹道与火控命中闭环** | 裁判系统 `v_prev_ms` 实测分布、定靶散布与下坠、真实命中率 `Hit%` / `HPS` | 见 **4.2 工况 E**（开火录 `.bbx` → `blackbox_inspect` + 人工/裁判计命中） | `train_config.yaml` & `ballistics.py`：`bullet_speed_range_ms`、`air_drag_k`、`muzzle_spread_deg`；ONNX 烘焙 `fire_tau` |
+| **P2** | **实装几何与标定终值** | 完整标定后的 `robot_calib.yaml`（内外参、枪口前伸量、俯仰限位） | 完成 3.1 节并执行 `calib_preflight_check --strict` | `SIM/configs/robot_config.yaml`（偏差大时优先从 `.pt` 零重训重导 ONNX） |
 
-### 4.2 推荐的 5 组标准实车采数工况（每次上车录包即可）
+---
 
-1. **工况 A（静止噪声对照，20 s）**：云台静止水平、面向静止装甲板（2–3 m），前 10 s 关摩擦轮、后 10 s 开摩擦轮 → 提取 IMU 振动噪声、静态角点/PnP 抖动。
-2. **工况 B（视觉-IMU 时间对齐，10 s）**：装甲板静止，手动左右晃动云台（`±20°~30°`）→ 给 `calib_latency --mode vision-imu` 标定时间戳偏置。
-3. **工况 C（云台伺服辨识，15 s）**：开启自瞄禁火，跟踪静止与慢速移动目标（含切换目标阶跃）→ 给 `calib_latency --mode gimbal-cmd` 辨识通信纯滞后与云台动力学。
-4. **工况 D（高速小陀螺视觉退化，20 s）**：目标开启小陀螺（多档转速，2–5 m），禁火跟踪录制 `.bbx` + 原视频 → 提取大偏角 PnP 翻转、运动模糊角点噪声与掉帧分布。
-5. **工况 E（实弹闭环打靶，30 s）**：开启火控对静止/移动/小陀螺靶实弹射击，记录裁判系统命中数与 `.bbx` → 校准弹速、散布、阻力系数与开火阈值 `fire_tau`。
+### 4.2 分步采集与提取命令手册（直接复制执行）
+
+> **准备**：工况 A~D 均无需发弹，先在 `REAL/configs/robot_calib.yaml` 中将 `tunables.fire_control.enabled: false`（禁火）；工况 E 实弹测试时再改为 `true`。以下命令均在仓库根目录执行。
+
+#### 工况 A：静止噪声与摩擦轮振动对照（获取 IMU 振动噪声 + 静态 PnP 抖动）
+- **实车动作**：车体水平静止、正对 2–3 m 处静止装甲板。
+- **第 1 步：分别在“关摩擦轮”和“开摩擦轮”下测 IMU 静止噪声（各 5 秒）**：
+  ```bash
+  # A1. 摩擦轮关闭（静止 5s，记录 gyro_std / accel_body_mean）
+  ./REAL/build/calib_imu_encoders --config REAL/configs/robot_calib.yaml --mode static --duration-s 5.0
+
+  # A2. 摩擦轮全速开启（保持静止 5s，对比 gyro_std / accel 振动增幅）
+  ./REAL/build/calib_imu_encoders --config REAL/configs/robot_calib.yaml --mode static --duration-s 5.0
+  ```
+- **第 2 步：录 15 秒静止黑匣子并提取静态 PnP / 加计标准差**：
+  ```bash
+  # 录制 15 秒后按 Ctrl+C
+  ./REAL/build/real_aim_app --config REAL/configs/robot_calib.yaml --session-tag r2s_A_static
+
+  # 自动提取最新黑匣子的静止 PnP 测距/法向抖动与加计噪声
+  BBX=$(ls -t REAL/logs/blackbox/blackbox_r2s_A_static_*.bbx | head -n 1)
+  python3 - "$BBX" <<'PY'
+  import math, statistics, sys
+  sys.path.insert(0, "REAL/tools/viz")
+  import rerun_viewer as rv
+  _, frames = rv.read_bbx(sys.argv[1])
+  px = [f["vision"]["plates"][0]["pnp_pos_norm"][0]*8 for f in frames if f["vision"]["plates"][0]["valid"]>0.5]
+  yaw = [math.degrees(math.atan2(f["vision"]["plates"][0]["pnp_rot6d"][1], f["vision"]["plates"][0]["pnp_rot6d"][0])) for f in frames if f["vision"]["plates"][0]["valid"]>0.5]
+  az = [f["robot_state"]["accel_sf_body_ms2"][2] for f in frames]
+  print(f"pnp_x={statistics.mean(px):.4f}±{statistics.pstdev(px):.4f}m | pnp_yaw={statistics.mean(yaw):.2f}±{statistics.pstdev(yaw):.2f}deg | accel_z_std={statistics.pstdev(az):.4f}m/s^2")
+  PY
+  ```
+
+#### 工况 B：视觉-IMU 时间戳对齐（获取 `vision_age_bias_ms`）
+- **实车动作**：装甲板静止在 2–3 m 处，遥控器**不开自瞄跟随**，手动左右均匀晃动云台（`±20°~30°`，晃 10 秒）。
+- **录制与提取**：
+  ```bash
+  # 晃动 10 秒后按 Ctrl+C
+  ./REAL/build/real_aim_app --config REAL/configs/robot_calib.yaml --session-tag r2s_B_vis_imu
+
+  # 提取 vision_age_bias_ms 与相关峰（corr > 0.90 有效）
+  BBX=$(ls -t REAL/logs/blackbox/blackbox_r2s_B_vis_imu_*.bbx | head -n 1)
+  ./REAL/build/calib_latency --input "$BBX" --config REAL/configs/robot_calib.yaml --mode vision-imu
+  ```
+
+#### 工况 C：云台伺服动力学与通信滞后辨识（获取 `total_lag_ms`、`host_to_mcu_ms`、`tau_motor_ms`）
+- **实车动作**：开启自瞄跟踪（禁火），对着静止靶左右缓慢移动目标或切换目标（产生阶跃与跟踪曲线），持续 15 秒。
+- **录制与提取**：
+  ```bash
+  # 跟踪 15 秒后按 Ctrl+C
+  ./REAL/build/real_aim_app --config REAL/configs/robot_calib.yaml --session-tag r2s_C_gimbal
+
+  # 一键分解全链路延迟 + 云台一阶伺服拟合 + 导出 CSV 时序曲线
+  BBX=$(ls -t REAL/logs/blackbox/blackbox_r2s_C_gimbal_*.bbx | head -n 1)
+  ./REAL/build/calib_latency --input "$BBX" --config REAL/configs/robot_calib.yaml --mode all | tee calib_latency_report.txt
+  ./REAL/build/blackbox_inspect --input "$BBX" --config REAL/configs/robot_calib.yaml --export-csv r2s_C_gimbal.csv | tee blackbox_summary.txt
+  ```
+
+#### 工况 D：高速小陀螺视觉退化与双板检出率（获取旋转噪声与可见角）
+- **实车动作**：敌方在 2–4 m 处开启匀速小陀螺（建议录 2 档不同转速，各 15–20 秒），我方禁火观测/跟踪。
+- **录制与提取**：
+  ```bash
+  # 录制 20 秒后按 Ctrl+C
+  ./REAL/build/real_aim_app --config REAL/configs/robot_calib.yaml --session-tag r2s_D_spin
+
+  # 统计双板检出率、est_omega 均值/标准差与范围
+  BBX=$(ls -t REAL/logs/blackbox/blackbox_r2s_D_spin_*.bbx | head -n 1)
+  python3 - "$BBX" <<'PY'
+  import statistics, sys
+  sys.path.insert(0, "REAL/tools/viz")
+  import rerun_viewer as rv
+  _, frames = rv.read_bbx(sys.argv[1])
+  n_p = [sum(1 for p in f["vision"]["plates"] if p["valid"]>0.5) for f in frames]
+  oms = [rv.decode_enemy_model(f["policy_output"]["est_pred"])["omega"] for f in frames]
+  print(f"frames={len(frames)} | plates==0: {100*n_p.count(0)/len(frames):.1f}% | plates>=2: {100*sum(x>=2 for x in n_p)/len(frames):.1f}% | est_omega: mean={statistics.mean(oms):+.2f} std={statistics.pstdev(oms):.2f} range=[{min(oms):+.2f},{max(oms):+.2f}]")
+  PY
+  ```
+
+#### 工况 E：实弹弹道、出膛延迟与闭环命中统计（获取 `v_prev_ms`、`fire_delay_ms`、真实 `Hit%`）
+- **实车动作**：
+  1. 在 `robot_calib.yaml` 中开启 `tunables.fire_control.enabled: true`；
+  2. 对静止/移动/小陀螺靶实弹射击 30 秒，人工或裁判系统记录**总发弹数与命中数**；
+  3. 用手机 240 fps 慢动作视频侧面拍摄“击发指令灯亮 → 弹丸出枪口”，数出帧数 `N` 即得 `trigger_to_exit_delay_ms = N × (1000 / 240)`。
+- **录制与提取**：
+  ```bash
+  # 实弹射击 30 秒后按 Ctrl+C
+  ./REAL/build/real_aim_app --config REAL/configs/robot_calib.yaml --session-tag r2s_E_livefire
+
+  # 提取弹速分布 v_prev_ms (min/mean/max)、发弹总数、最小发弹间隔与热量极值
+  BBX=$(ls -t REAL/logs/blackbox/blackbox_r2s_E_livefire_*.bbx | head -n 1)
+  ./REAL/build/blackbox_inspect --input "$BBX" --config REAL/configs/robot_calib.yaml --export-csv r2s_E_livefire.csv
+  ```
+
+#### 工况 F：归档标定终值（校验 `robot_calib.yaml` 完整性）
+```bash
+./REAL/build/calib_preflight_check --config REAL/configs/robot_calib.yaml --strict
+```
 
 ### 4.3 回传归档包结构建议
 

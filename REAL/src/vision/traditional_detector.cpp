@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -281,68 +282,142 @@ bool TraditionalDetector::refine_armor_corners(Armor& armor, const cv::Mat& bgr)
   if (bgr3.empty()) {
     return false;
   }
-  auto refine_pair = [&](const cv::Point2f& top_in, const cv::Point2f& bottom_in,
-                         cv::Point2f& top_out, cv::Point2f& bottom_out) -> bool {
-    std::vector<cv::Point2f> pts = {top_in, bottom_in};
-    cv::Rect roi = cv::boundingRect(pts);
-    const int margin = 6;
-    roi.x -= margin;
-    roi.y -= margin;
-    roi.width += 2 * margin;
-    roi.height += 2 * margin;
-    roi &= cv::Rect(0, 0, bgr3.cols, bgr3.rows);
-    if (roi.width < 4 || roi.height < 4) {
+  const auto& tl = armor.lightbar_pts_px[0];
+  const auto& tr = armor.lightbar_pts_px[1];
+  const auto& br = armor.lightbar_pts_px[2];
+  const auto& bl = armor.lightbar_pts_px[3];
+  for (const auto& p : {tl, tr, br, bl}) {
+    if (!std::isfinite(p.x) || !std::isfinite(p.y)) {
       return false;
     }
-    const cv::Mat roi_bgr = bgr3(roi);
-    std::array<cv::Mat, 3> ch;
-    cv::split(roi_bgr, ch.data());
-    cv::Mat brightness;
-    cv::max(ch[0], ch[2], brightness);
-    cv::Mat binary;
-    cv::threshold(brightness, binary, static_cast<double>(config_.detector.traditional.binary_threshold), 255.0,
-                  cv::THRESH_BINARY);
-    std::vector<std::vector<cv::Point>> contours;
-    cv::findContours(binary, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
-    if (contours.empty()) {
-      return false;
-    }
-    auto best_it = std::max_element(contours.begin(), contours.end(), [](const auto& lhs, const auto& rhs) {
-      return cv::contourArea(lhs) < cv::contourArea(rhs);
-    });
-    if (best_it->size() < 4 || cv::contourArea(*best_it) < 4.0) {
-      return false;
-    }
-    const cv::RotatedRect rect = cv::minAreaRect(*best_it);
-    cv::Point2f top;
-    cv::Point2f bottom;
-    float length = 0.0f;
-    float width = 0.0f;
-    if (!endpoints_from_rect(rect, top, bottom, length, width)) {
-      return false;
-    }
-    if (length <= width) {
-      return false;
-    }
-    const cv::Point2f offset(static_cast<float>(roi.x), static_cast<float>(roi.y));
-    top_out = top + offset;
-    bottom_out = bottom + offset;
-    return std::isfinite(top_out.x) && std::isfinite(top_out.y) && std::isfinite(bottom_out.x) &&
-           std::isfinite(bottom_out.y);
+  }
+
+  // Expand the YOLO armor corners into a full-armor ROI, matching
+  // sp_vision Detector::detect(Armor&, const cv::Mat&).
+  const cv::Point2f lt2b = bl - tl;
+  const cv::Point2f rt2b = br - tr;
+  const cv::Point2f tl1 = (tl + bl) * 0.5f - lt2b;
+  const cv::Point2f bl1 = (tl + bl) * 0.5f + lt2b;
+  const cv::Point2f br1 = (tr + br) * 0.5f + rt2b;
+  const cv::Point2f tr1 = (tr + br) * 0.5f - rt2b;
+  const cv::Point2f tl2tr = tr1 - tl1;
+  const cv::Point2f bl2br = br1 - bl1;
+  const cv::Point2f tl2 = (tl1 + tr) * 0.5f - 0.75f * tl2tr;
+  const cv::Point2f tr2 = (tl1 + tr) * 0.5f + 0.75f * tl2tr;
+  const cv::Point2f bl2 = (bl1 + br) * 0.5f - 0.75f * bl2br;
+  const cv::Point2f br2 = (bl1 + br) * 0.5f + 0.75f * bl2br;
+  std::vector<cv::Point> points = {tl2, tr2, br2, bl2};
+  const cv::RotatedRect armor_rotaterect = cv::minAreaRect(points);
+  const cv::Rect boundingBox = armor_rotaterect.boundingRect();
+  if (boundingBox.x < 0 || boundingBox.y < 0 ||
+      boundingBox.x + boundingBox.width > bgr3.cols ||
+      boundingBox.y + boundingBox.height > bgr3.rows) {
+    return false;
+  }
+  const cv::Mat armor_roi = bgr3(boundingBox);
+  if (armor_roi.empty()) {
+    return false;
+  }
+
+  // BGR2GRAY + threshold rejects the red/blue halo around RM lightbars and
+  // keeps only the bright white core (aligned with sp_vision).
+  cv::Mat gray_img;
+  cv::cvtColor(armor_roi, gray_img, cv::COLOR_BGR2GRAY);
+  cv::Mat binary_img;
+  cv::threshold(gray_img, binary_img,
+                static_cast<double>(config_.detector.traditional.binary_threshold),
+                255.0, cv::THRESH_BINARY);
+  std::vector<std::vector<cv::Point>> contours;
+  cv::findContours(binary_img, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
+
+  struct RefinedLightbar {
+    cv::Point2f center{0.0f, 0.0f};
+    cv::Point2f top{0.0f, 0.0f};
+    cv::Point2f bottom{0.0f, 0.0f};
+    std::size_t id = 0;
   };
 
-  cv::Point2f tl;
-  cv::Point2f bl;
-  cv::Point2f tr;
-  cv::Point2f br;
-  if (!refine_pair(armor.lightbar_pts_px[0], armor.lightbar_pts_px[3], tl, bl)) {
-    return false;
+  const cv::Point2f offset(static_cast<float>(boundingBox.x),
+                           static_cast<float>(boundingBox.y));
+  const double max_tilt_rad =
+      config_.detector.traditional.lightbar_max_tilt_deg * kPi / 180.0;
+  const double min_ratio = config_.detector.traditional.lightbar_min_ratio;
+  const double max_ratio = config_.detector.traditional.lightbar_max_ratio;
+
+  RefinedLightbar closest_left;
+  RefinedLightbar closest_right;
+  bool have_left = false;
+  bool have_right = false;
+  double left_distance = std::numeric_limits<double>::infinity();
+  double right_distance = std::numeric_limits<double>::infinity();
+  std::size_t valid_count = 0;
+
+  for (const auto& contour : contours) {
+    const cv::RotatedRect rect = cv::minAreaRect(contour);
+    std::array<cv::Point2f, 4> corners;
+    rect.points(corners.data());
+    std::sort(corners.begin(), corners.end(),
+              [](const cv::Point2f& a, const cv::Point2f& b) { return a.y < b.y; });
+
+    const cv::Point2f center = rect.center;
+    const cv::Point2f top = (corners[0] + corners[1]) * 0.5f;
+    const cv::Point2f bottom = (corners[2] + corners[3]) * 0.5f;
+    const cv::Point2f top2bottom = bottom - top;
+    const float width = static_cast<float>(cv::norm(corners[0] - corners[1]));
+    const float length = static_cast<float>(cv::norm(top2bottom));
+    if (!(width > 1e-6f) || !(length > 4.0f) || !std::isfinite(width) ||
+        !std::isfinite(length)) {
+      continue;
+    }
+    const float ratio = length / width;
+    const float angle = std::atan2(top2bottom.y, top2bottom.x);
+    const float angle_error = std::abs(angle - static_cast<float>(kPi / 2.0));
+    if (!(ratio > min_ratio) || !(ratio < max_ratio)) {
+      continue;
+    }
+    if (!(static_cast<double>(angle_error) < max_tilt_rad)) {
+      continue;
+    }
+
+    RefinedLightbar lightbar;
+    lightbar.center = center;
+    lightbar.top = top;
+    lightbar.bottom = bottom;
+    lightbar.id = valid_count;
+    ++valid_count;
+
+    const double left =
+        static_cast<double>(cv::norm(tl - (lightbar.top + offset))) +
+        static_cast<double>(cv::norm(bl - (lightbar.bottom + offset)));
+    const double right =
+        static_cast<double>(cv::norm(tr - (lightbar.top + offset))) +
+        static_cast<double>(cv::norm(br - (lightbar.bottom + offset)));
+    if (left < left_distance ||
+        (left == left_distance && have_left &&
+         lightbar.center.x < closest_left.center.x)) {
+      left_distance = left;
+      closest_left = lightbar;
+      have_left = true;
+    }
+    if (right < right_distance ||
+        (right == right_distance && have_right &&
+         lightbar.center.x < closest_right.center.x)) {
+      right_distance = right;
+      closest_right = lightbar;
+      have_right = true;
+    }
   }
-  if (!refine_pair(armor.lightbar_pts_px[1], armor.lightbar_pts_px[2], tr, br)) {
-    return false;
+
+  if (valid_count >= 2 && have_left && have_right &&
+      closest_left.id != closest_right.id &&
+      left_distance + right_distance < 15.0) {
+    armor.lightbar_pts_px = {closest_left.top + offset,
+                             closest_right.top + offset,
+                             closest_right.bottom + offset,
+                             closest_left.bottom + offset};
+    return true;
   }
-  armor.lightbar_pts_px = {tl, tr, br, bl};
-  return true;
+  return false;
 }
 
 }  // namespace real_vision

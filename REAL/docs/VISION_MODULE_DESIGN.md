@@ -322,5 +322,5 @@ RL 策略内部维护的是**单个敌方刚体**的 4 板状态（GRU + Kalata-
 ### 6.3 交付清单（Definition of Done，供实现者核对）
 1. `REAL/CMakeLists.txt` 与 `REAL/src/vision/` 全套源码，在 `ENABLE_HIK_CAMERA=OFF` 下零警告编译出 `real_vision`。
 2. `REAL/tests/test_vision_module.cpp`（不依赖海康硬件），自动化运行并通过上述 7 项单元测试。
-3. 离线可视化调试工具（如 `REAL/tools/vision_debug_viewer.cpp`）：支持输入本地图片或视频，叠加绘制灯条 4 点、外推全板框、`p_body` 坐标、`cos_inc` 与 Top-3 槽位编号，便于人工肉眼复核。
+3. 离线可视化调试工具（如 `REAL/tools/viz/vision_debug_viewer.cpp`）：支持输入本地图片或视频，叠加绘制灯条 4 点、外推全板框、`p_body` 坐标、`cos_inc` 与 Top-3 槽位编号，便于人工肉眼复核。
 4. **防猜测红线**：在拿到实际拷贝自 `sp_vision_25` 的模型权重及对应解码表前，**禁止猜测类别索引**；须在代码中明确标出 `sp_vision_25` 版本来源或抽成可配置映射表，待权重落盘后逐项核验。

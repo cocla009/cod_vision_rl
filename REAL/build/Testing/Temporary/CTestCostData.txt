@@ -1,9 +1,9 @@
-vision_module 40 0.0868473
-common_standalone 44 0.000130493
-policy_module 41 0.0103998
-control_module 39 0.000132804
-telemetry_module 41 0.000144361
-comms_module 33 0.00650573
-app_integration 33 0.0222255
-tools_module 26 0.101429
+vision_module 53 0.0377919
+common_standalone 57 9.62712e-05
+policy_module 54 0.00516432
+control_module 52 6.89233e-05
+telemetry_module 54 0.000106375
+comms_module 46 0.00466174
+app_integration 47 0.02799
+tools_module 39 0.0610338
 ---

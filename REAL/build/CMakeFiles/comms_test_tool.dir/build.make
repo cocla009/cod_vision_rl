@@ -72,28 +72,28 @@ include CMakeFiles/comms_test_tool.dir/flags.make
 CMakeFiles/comms_test_tool.dir/codegen:
 .PHONY : CMakeFiles/comms_test_tool.dir/codegen
 
-CMakeFiles/comms_test_tool.dir/tools/comms_test_tool.cpp.o: CMakeFiles/comms_test_tool.dir/flags.make
-CMakeFiles/comms_test_tool.dir/tools/comms_test_tool.cpp.o: /home/cocla009/workspace/RL_aim/REAL/tools/comms_test_tool.cpp
-CMakeFiles/comms_test_tool.dir/tools/comms_test_tool.cpp.o: CMakeFiles/comms_test_tool.dir/compiler_depend.ts
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green --progress-dir=/home/cocla009/workspace/RL_aim/REAL/build/CMakeFiles --progress-num=$(CMAKE_PROGRESS_1) "Building CXX object CMakeFiles/comms_test_tool.dir/tools/comms_test_tool.cpp.o"
-	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -MD -MT CMakeFiles/comms_test_tool.dir/tools/comms_test_tool.cpp.o -MF CMakeFiles/comms_test_tool.dir/tools/comms_test_tool.cpp.o.d -o CMakeFiles/comms_test_tool.dir/tools/comms_test_tool.cpp.o -c /home/cocla009/workspace/RL_aim/REAL/tools/comms_test_tool.cpp
+CMakeFiles/comms_test_tool.dir/tools/comms/comms_test_tool.cpp.o: CMakeFiles/comms_test_tool.dir/flags.make
+CMakeFiles/comms_test_tool.dir/tools/comms/comms_test_tool.cpp.o: /home/cocla009/workspace/RL_aim/REAL/tools/comms/comms_test_tool.cpp
+CMakeFiles/comms_test_tool.dir/tools/comms/comms_test_tool.cpp.o: CMakeFiles/comms_test_tool.dir/compiler_depend.ts
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green --progress-dir=/home/cocla009/workspace/RL_aim/REAL/build/CMakeFiles --progress-num=$(CMAKE_PROGRESS_1) "Building CXX object CMakeFiles/comms_test_tool.dir/tools/comms/comms_test_tool.cpp.o"
+	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -MD -MT CMakeFiles/comms_test_tool.dir/tools/comms/comms_test_tool.cpp.o -MF CMakeFiles/comms_test_tool.dir/tools/comms/comms_test_tool.cpp.o.d -o CMakeFiles/comms_test_tool.dir/tools/comms/comms_test_tool.cpp.o -c /home/cocla009/workspace/RL_aim/REAL/tools/comms/comms_test_tool.cpp
 
-CMakeFiles/comms_test_tool.dir/tools/comms_test_tool.cpp.i: cmake_force
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Preprocessing CXX source to CMakeFiles/comms_test_tool.dir/tools/comms_test_tool.cpp.i"
-	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -E /home/cocla009/workspace/RL_aim/REAL/tools/comms_test_tool.cpp > CMakeFiles/comms_test_tool.dir/tools/comms_test_tool.cpp.i
+CMakeFiles/comms_test_tool.dir/tools/comms/comms_test_tool.cpp.i: cmake_force
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Preprocessing CXX source to CMakeFiles/comms_test_tool.dir/tools/comms/comms_test_tool.cpp.i"
+	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -E /home/cocla009/workspace/RL_aim/REAL/tools/comms/comms_test_tool.cpp > CMakeFiles/comms_test_tool.dir/tools/comms/comms_test_tool.cpp.i
 
-CMakeFiles/comms_test_tool.dir/tools/comms_test_tool.cpp.s: cmake_force
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Compiling CXX source to assembly CMakeFiles/comms_test_tool.dir/tools/comms_test_tool.cpp.s"
-	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -S /home/cocla009/workspace/RL_aim/REAL/tools/comms_test_tool.cpp -o CMakeFiles/comms_test_tool.dir/tools/comms_test_tool.cpp.s
+CMakeFiles/comms_test_tool.dir/tools/comms/comms_test_tool.cpp.s: cmake_force
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Compiling CXX source to assembly CMakeFiles/comms_test_tool.dir/tools/comms/comms_test_tool.cpp.s"
+	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -S /home/cocla009/workspace/RL_aim/REAL/tools/comms/comms_test_tool.cpp -o CMakeFiles/comms_test_tool.dir/tools/comms/comms_test_tool.cpp.s
 
 # Object files for target comms_test_tool
 comms_test_tool_OBJECTS = \
-"CMakeFiles/comms_test_tool.dir/tools/comms_test_tool.cpp.o"
+"CMakeFiles/comms_test_tool.dir/tools/comms/comms_test_tool.cpp.o"
 
 # External object files for target comms_test_tool
 comms_test_tool_EXTERNAL_OBJECTS =
 
-comms_test_tool: CMakeFiles/comms_test_tool.dir/tools/comms_test_tool.cpp.o
+comms_test_tool: CMakeFiles/comms_test_tool.dir/tools/comms/comms_test_tool.cpp.o
 comms_test_tool: CMakeFiles/comms_test_tool.dir/build.make
 comms_test_tool: libreal_comms.a
 comms_test_tool: libreal_common.a

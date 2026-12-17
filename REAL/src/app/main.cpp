@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -18,6 +19,7 @@
 #include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
+#include <opencv2/videoio.hpp>
 
 #include "common/calib_config.hpp"
 #include "common/types.hpp"
@@ -48,7 +50,17 @@ void print_usage(const char* prog) {
   std::cout << "Usage: " << prog
             << " [--config <path>] [--no-camera] [--dry-run] [--steps <N>]"
                " [--session-tag <tag>] [--rerun-addr <host:port>]"
-               " [--rerun-img-hz <0..60>]\n";
+               " [--rerun-img-hz <0..60>]\n"
+            << "       [--video <path>] [--video-fps <hz>] [--video-loop]"
+               " [--virtual-mcu] [--enemy-color <red|blue>]"
+               " [--virtual-pitch-deg <deg>]\n";
+}
+
+std::string lower_ascii(std::string value) {
+  for (char& c : value) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  return value;
 }
 
 bool parse_host_port(const std::string& text, std::string& host, uint16_t& port) {
@@ -177,10 +189,18 @@ cv::Mat draw_detected_overlay(const cv::Mat& raw_small,
   return out;
 }
 
-// Synthetic MCU stream used only by --dry-run: no serial port or camera is
+struct VirtualMcuConfig {
+  uint8_t enemy_color = 0;  // 0 = RED, 1 = BLUE
+  float pitch_rad = 0.0f;   // +pitch up = rotation about +Y by -pitch_rad
+};
+
+// Synthetic MCU stream used by --dry-run and --virtual-mcu: no serial port is
 // touched; a background RX reader receives valid ~1000 Hz MCU_TO_HOST frames.
 class DryRunTransport final : public real_comms::ByteTransport {
  public:
+  explicit DryRunTransport(VirtualMcuConfig cfg = VirtualMcuConfig())
+      : cfg_(cfg) {}
+
   bool open() override {
     open_.store(true);
     return true;
@@ -221,22 +241,22 @@ class DryRunTransport final : public real_comms::ByteTransport {
   real_comms::McuToHostPayload make_payload() {
     real_comms::McuToHostPayload p{};
     p.seq = seq_++;
-    p.enemy_color = 0;
+    p.enemy_color = cfg_.enemy_color;
     p.flags = real_comms::kFlagAimEnabled | real_comms::kFlagImuValid |
               real_comms::kFlagQuatValid;
-    p.quat_wxyz[0] = 1.0f;
+    p.quat_wxyz[0] = std::cos(-0.5f * cfg_.pitch_rad);
     p.quat_wxyz[1] = 0.0f;
-    p.quat_wxyz[2] = 0.0f;
+    p.quat_wxyz[2] = std::sin(-0.5f * cfg_.pitch_rad);
     p.quat_wxyz[3] = 0.0f;
     p.yaw_imu_rad = 0.0f;
-    p.pitch_imu_rad = 0.0f;
+    p.pitch_imu_rad = cfg_.pitch_rad;
     p.chassis_pitch_tilt_rad = 0.0f;
     p.gyro_raw_rads[0] = 0.0f;
     p.gyro_raw_rads[1] = 0.0f;
     p.gyro_raw_rads[2] = 0.0f;
-    p.accel_raw_ms2[0] = 0.0f;
+    p.accel_raw_ms2[0] = 9.81f * std::sin(cfg_.pitch_rad);
     p.accel_raw_ms2[1] = 0.0f;
-    p.accel_raw_ms2[2] = 9.81f;
+    p.accel_raw_ms2[2] = 9.81f * std::cos(cfg_.pitch_rad);
     p.yaw_enc_raw_rad = 0.0f;
     p.pitch_enc_raw_rad = 0.0f;
     p.v_prev_ms = 24.5f;
@@ -244,6 +264,7 @@ class DryRunTransport final : public real_comms::ByteTransport {
     return p;
   }
 
+  VirtualMcuConfig cfg_;
   std::atomic<bool> open_{false};
   std::vector<uint8_t> frame_;
   std::size_t offset_ = 0;
@@ -259,6 +280,12 @@ struct Options {
   std::string session_tag;
   std::string rerun_addr;
   double rerun_img_hz = 15.0;
+  std::string video_path;
+  double video_fps = 0.0;
+  bool video_loop = false;
+  bool virtual_mcu = false;
+  uint8_t enemy_color = 0;  // 0 = RED, 1 = BLUE
+  double virtual_pitch_deg = 0.0;
   bool show_help = false;
 };
 
@@ -329,6 +356,75 @@ bool parse_args(int argc, char** argv, Options& opts) {
         std::cerr << "Invalid --rerun-img-hz value: " << value << "\n";
         return false;
       }
+    } else if (arg == "--video") {
+      if (i + 1 >= argc) {
+        std::cerr << "Missing value for --video\n";
+        return false;
+      }
+      opts.video_path = argv[++i];
+      if (opts.video_path.empty()) {
+        std::cerr << "Invalid --video value: empty path\n";
+        return false;
+      }
+    } else if (arg == "--video-fps") {
+      if (i + 1 >= argc) {
+        std::cerr << "Missing value for --video-fps\n";
+        return false;
+      }
+      const std::string value = argv[++i];
+      try {
+        std::size_t consumed = 0;
+        const double hz = std::stod(value, &consumed);
+        if (consumed != value.size() || !std::isfinite(hz) || hz < 0.0) {
+          std::cerr << "Invalid --video-fps value (expected >= 0): " << value
+                    << "\n";
+          return false;
+        }
+        opts.video_fps = hz;
+      } catch (const std::exception&) {
+        std::cerr << "Invalid --video-fps value: " << value << "\n";
+        return false;
+      }
+    } else if (arg == "--video-loop") {
+      opts.video_loop = true;
+    } else if (arg == "--virtual-mcu") {
+      opts.virtual_mcu = true;
+    } else if (arg == "--enemy-color") {
+      if (i + 1 >= argc) {
+        std::cerr << "Missing value for --enemy-color\n";
+        return false;
+      }
+      const std::string raw = argv[++i];
+      const std::string value = lower_ascii(raw);
+      if (value == "red") {
+        opts.enemy_color = 0;
+      } else if (value == "blue") {
+        opts.enemy_color = 1;
+      } else {
+        std::cerr << "Invalid --enemy-color value (expected red|blue): " << raw
+                  << "\n";
+        return false;
+      }
+    } else if (arg == "--virtual-pitch-deg") {
+      if (i + 1 >= argc) {
+        std::cerr << "Missing value for --virtual-pitch-deg\n";
+        return false;
+      }
+      const std::string value = argv[++i];
+      try {
+        std::size_t consumed = 0;
+        const double deg = std::stod(value, &consumed);
+        if (consumed != value.size() || !std::isfinite(deg) || deg < -45.0 ||
+            deg > 45.0) {
+          std::cerr << "Invalid --virtual-pitch-deg value (expected -45..45): "
+                    << value << "\n";
+          return false;
+        }
+        opts.virtual_pitch_deg = deg;
+      } catch (const std::exception&) {
+        std::cerr << "Invalid --virtual-pitch-deg value: " << value << "\n";
+        return false;
+      }
     } else if (arg == "--help" || arg == "-h") {
       opts.show_help = true;
       return true;
@@ -373,20 +469,60 @@ int main(int argc, char** argv) {
   std::signal(SIGTERM, handle_signal);
   g_running = 1;
 
+  const bool video_enabled = !opts.video_path.empty();
+  const bool use_virtual_mcu = opts.dry_run || opts.virtual_mcu;
+  const char* mode_label = opts.dry_run
+                               ? "dry-run"
+                               : (opts.virtual_mcu ? "virtual-mcu" : "real");
+  VirtualMcuConfig vmcu_cfg;
+  vmcu_cfg.enemy_color = opts.enemy_color;
+  vmcu_cfg.pitch_rad = static_cast<float>(
+      opts.virtual_pitch_deg * 3.14159265358979323846 / 180.0);
+
+  cv::VideoCapture video_cap;
+  double effective_video_fps = 0.0;
+  if (video_enabled) {
+    if (!video_cap.open(opts.video_path) || !video_cap.isOpened()) {
+      std::cerr << "[ERROR] failed to open video: " << opts.video_path << "\n";
+      return 1;
+    }
+    if (opts.video_fps > 0.0) {
+      effective_video_fps = opts.video_fps;
+    } else {
+      const double detected = video_cap.get(cv::CAP_PROP_FPS);
+      effective_video_fps =
+          (std::isfinite(detected) && detected > 0.0) ? detected : 60.0;
+    }
+    if (!std::isfinite(effective_video_fps) || effective_video_fps <= 0.0) {
+      effective_video_fps = 60.0;
+    }
+  }
+
   std::unique_ptr<real_comms::CommsManager> comms;
-  if (opts.dry_run) {
+  if (use_virtual_mcu) {
     comms = std::make_unique<real_comms::CommsManager>(
-        cfg, std::make_unique<DryRunTransport>());
+        cfg, std::make_unique<DryRunTransport>(vmcu_cfg));
   } else {
     comms = std::make_unique<real_comms::CommsManager>(cfg);
   }
 
   std::cout << "=== real_aim_app ===\n";
   std::cout << "config: " << opts.config_path << "\n";
-  std::cout << "mode: " << (opts.dry_run ? "dry-run" : "real")
+  std::cout << "mode: " << mode_label
             << " steps: " << opts.steps
             << " session_tag: " << (opts.session_tag.empty() ? "(none)" : opts.session_tag)
             << "\n";
+  std::cout << "mcu: " << (use_virtual_mcu ? "virtual" : "real") << "\n";
+  {
+    std::ostringstream oss;
+    oss << "video: " << (video_enabled ? opts.video_path : std::string("(none)"))
+        << " fps=" << std::fixed << std::setprecision(2)
+        << (video_enabled ? effective_video_fps : 0.0)
+        << " loop=" << (opts.video_loop ? 1 : 0);
+    std::cout << oss.str() << "\n";
+  }
+  std::cout << "enemy_color: " << (opts.enemy_color == 0 ? "red" : "blue") << "\n";
+  std::cout << "virtual_pitch_deg: " << opts.virtual_pitch_deg << "\n";
   std::cout << "serial: device=" << cfg.runtime.comms.device
             << " baud=" << cfg.runtime.comms.baudrate << "\n";
   std::cout << "model: " << cfg.meta.active_model << "\n";
@@ -410,7 +546,8 @@ int main(int argc, char** argv) {
     return 1;
   }
   std::cout << "[INFO] comms manager started (background RX/reconnect active)" << std::endl;
-  const bool camera_enabled = (!opts.dry_run && !opts.no_camera);
+  const bool camera_enabled = (!opts.dry_run && !opts.no_camera && !video_enabled);
+  const bool vision_input_enabled = camera_enabled || video_enabled;
   if (camera_enabled) {
     std::cout << "[INFO] starting camera..." << std::endl;
     if (!vision.start()) {
@@ -418,6 +555,8 @@ int main(int argc, char** argv) {
     } else {
       std::cout << "[INFO] camera started" << std::endl;
     }
+  } else if (video_enabled) {
+    std::cout << "[INFO] camera disabled (video replay mode)" << std::endl;
   } else if (opts.dry_run) {
     std::cout << "[INFO] camera disabled in dry-run mode" << std::endl;
   } else {
@@ -457,9 +596,12 @@ int main(int argc, char** argv) {
                 << "); continuing without Rerun streaming" << std::endl;
     }
   }
+  std::atomic<float> latest_g_body_x{0.0f};
+  std::atomic<float> latest_g_body_y{0.0f};
+  std::atomic<float> latest_g_body_z{-1.0f};
   std::atomic<bool> rerun_img_stop{false};
   std::thread rerun_img_thread;
-  if (rerun_active && camera_enabled && opts.rerun_img_hz > 0.0) {
+  if (rerun_active && vision_input_enabled && opts.rerun_img_hz > 0.0) {
     vision.set_debug_capture_enabled(true);
     rerun_img_thread = std::thread([&]() {
       const int64_t min_period_ns =
@@ -510,6 +652,67 @@ int main(int argc, char** argv) {
               << " Hz" << std::endl;
   }
 
+  std::atomic<bool> video_stop{false};
+  std::thread video_thread;
+  if (video_enabled) {
+    const double video_period_ns_d = 1e9 / effective_video_fps;
+    int64_t video_period_ns = 1;
+    if (std::isfinite(video_period_ns_d) && video_period_ns_d >= 1.0 &&
+        video_period_ns_d <= 9.0e18) {
+      video_period_ns = static_cast<int64_t>(std::llround(video_period_ns_d));
+    }
+    video_thread = std::thread([&]() {
+      auto next_frame_tick = std::chrono::steady_clock::now();
+      const auto max_sleep = std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::milliseconds(2));
+      auto wait_until_or_stop = [&](const std::chrono::steady_clock::time_point& deadline) {
+        while (g_running != 0 && !video_stop.load(std::memory_order_relaxed)) {
+          const auto now = std::chrono::steady_clock::now();
+          if (now >= deadline) break;
+          const auto remaining =
+              std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now);
+          if (remaining <= std::chrono::nanoseconds::zero()) break;
+          std::this_thread::sleep_for(remaining < max_sleep ? remaining : max_sleep);
+        }
+      };
+      while (g_running != 0 && !video_stop.load(std::memory_order_relaxed)) {
+        cv::Mat frame;
+        if (!video_cap.read(frame) || frame.empty()) {
+          if (opts.video_loop) {
+            video_cap.set(cv::CAP_PROP_POS_FRAMES, 0.0);
+            if (!video_cap.read(frame) || frame.empty()) {
+              next_frame_tick += std::chrono::nanoseconds(video_period_ns);
+              wait_until_or_stop(next_frame_tick);
+              continue;
+            }
+          } else {
+            // A fixed --steps run still finishes its requested black-box frames
+            // even when a short clip reaches EOF first; otherwise EOF exits.
+            if (opts.steps == 0) {
+              g_running = 0;
+            }
+            break;
+          }
+        }
+        const Eigen::Vector3f g_body(
+            latest_g_body_x.load(std::memory_order_relaxed),
+            latest_g_body_y.load(std::memory_order_relaxed),
+            latest_g_body_z.load(std::memory_order_relaxed));
+        const int64_t exposure_ts_ns = monotonic_now_ns();
+        (void)vision.process_frame(frame, exposure_ts_ns, g_body);
+        next_frame_tick += std::chrono::nanoseconds(video_period_ns);
+        const auto after = std::chrono::steady_clock::now();
+        if (after > next_frame_tick + std::chrono::nanoseconds(video_period_ns)) {
+          next_frame_tick = after;
+        }
+        wait_until_or_stop(next_frame_tick);
+      }
+    });
+    std::cout << "[INFO] video replay thread started: " << opts.video_path
+              << " (effective_fps=" << effective_video_fps
+              << ", loop=" << (opts.video_loop ? 1 : 0) << ")" << std::endl;
+  }
+
   uint64_t ticks = 0;
   bool logged_state_valid = false;
   bool logged_first_vision_frame = false;
@@ -524,6 +727,9 @@ int main(int argc, char** argv) {
   while (g_running != 0 && (opts.steps == 0 || ticks < opts.steps)) {
     const int64_t now_ns = monotonic_now_ns();
     const real_aim::RobotState state = comms->get_latest_state();
+    latest_g_body_x.store(state.g_body[0], std::memory_order_relaxed);
+    latest_g_body_y.store(state.g_body[1], std::memory_order_relaxed);
+    latest_g_body_z.store(state.g_body[2], std::memory_order_relaxed);
 
     vision.update_g_body(Eigen::Vector3f(state.g_body[0], state.g_body[1], state.g_body[2]));
     vision.set_enemy_color(state.enemy_color);
@@ -626,10 +832,10 @@ int main(int argc, char** argv) {
                   << "); check serial connection/baud/device path" << std::endl;
         warned_no_mcu = true;
       }
-      if (camera_enabled && !warned_no_vision && elapsed_s >= 3.0 &&
+      if (vision_input_enabled && !warned_no_vision && elapsed_s >= 3.0 &&
           vis.frame_seq == 0) {
         std::cout << "[WARN] no vision frames processed after 3.0s; check camera "
-                     "connection/permissions"
+                     "connection or video input"
                   << std::endl;
         warned_no_vision = true;
       }
@@ -656,6 +862,10 @@ int main(int argc, char** argv) {
     rerun_img_stop.store(true, std::memory_order_relaxed);
     rerun_img_thread.join();
   }
+  if (video_thread.joinable()) {
+    video_stop.store(true, std::memory_order_relaxed);
+    video_thread.join();
+  }
   blackbox.stop();
   vision.stop();
   if (rerun_active) {
@@ -668,7 +878,7 @@ int main(int argc, char** argv) {
   const real_comms::CommsStats cs = comms->get_stats();
 
   std::cout << "=== real_aim_app summary ===\n";
-  std::cout << "mode: " << (opts.dry_run ? "dry-run" : "real") << "\n";
+  std::cout << "mode: " << mode_label << "\n";
   std::cout << "ticks: " << ticks << "\n";
   std::cout << "policy: ready=1 hidden_reset_count=" << policy.hidden_reset_count() << "\n";
   std::cout << "blackbox: frames_recorded=" << ts.frames_recorded

@@ -23,7 +23,7 @@ flowchart LR
         VIS["VisionPipeline\n可选 debug 快照 (默认关)"] -->|"15 Hz 后台 JPEG 编码"| RB["RerunBridge\n(real_telemetry, 纯 POSIX UDP)"]
         LOOP["100 Hz 主循环\nBlackBoxFrame (464 B)"] -->|"非阻塞入队"| RB
     end
-    RB -->|"MTU 安全分片 UDP\n(≤1200 B/包)"| PY["REAL/tools/rerun_viewer.py\n(--listen / --bbx)"]
+    RB -->|"MTU 安全分片 UDP\n(≤1200 B/包)"| PY["REAL/tools/viz/rerun_viewer.py\n(--listen / --bbx)"]
     BBX[".bbx 黑匣子文件"] -.->|"离线回放"| PY
     PY --> RR["Rerun Viewer\n(2D原图/识别图 + 实时曲线 + 3D敌方建模)"]
 ```
@@ -87,7 +87,7 @@ flowchart LR
 pip install rerun-sdk numpy
 
 # 2) 实时远程查看：笔记本先启动监听
-python3 REAL/tools/rerun_viewer.py --listen 0.0.0.0:9876
+python3 REAL/tools/viz/rerun_viewer.py --listen 0.0.0.0:9876
 
 # 3) 小电脑启动主程序并开启 Rerun 推流（填写笔记本局域网 IP）
 ./REAL/build/real_aim_app \
@@ -97,6 +97,6 @@ python3 REAL/tools/rerun_viewer.py --listen 0.0.0.0:9876
   --rerun-img-hz 15
 
 # 4) 离线回放任意 .bbx 黑匣子（曲线 + 3D 敌方车体建模）
-python3 REAL/tools/rerun_viewer.py \
+python3 REAL/tools/viz/rerun_viewer.py \
   --bbx REAL/logs/blackbox/blackbox_field_run_01_xxx.bbx
 ```

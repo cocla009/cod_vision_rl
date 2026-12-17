@@ -72,28 +72,28 @@ include CMakeFiles/blackbox_inspect.dir/flags.make
 CMakeFiles/blackbox_inspect.dir/codegen:
 .PHONY : CMakeFiles/blackbox_inspect.dir/codegen
 
-CMakeFiles/blackbox_inspect.dir/tools/blackbox_inspect.cpp.o: CMakeFiles/blackbox_inspect.dir/flags.make
-CMakeFiles/blackbox_inspect.dir/tools/blackbox_inspect.cpp.o: /home/cocla009/workspace/RL_aim/REAL/tools/blackbox_inspect.cpp
-CMakeFiles/blackbox_inspect.dir/tools/blackbox_inspect.cpp.o: CMakeFiles/blackbox_inspect.dir/compiler_depend.ts
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green --progress-dir=/home/cocla009/workspace/RL_aim/REAL/build/CMakeFiles --progress-num=$(CMAKE_PROGRESS_1) "Building CXX object CMakeFiles/blackbox_inspect.dir/tools/blackbox_inspect.cpp.o"
-	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -MD -MT CMakeFiles/blackbox_inspect.dir/tools/blackbox_inspect.cpp.o -MF CMakeFiles/blackbox_inspect.dir/tools/blackbox_inspect.cpp.o.d -o CMakeFiles/blackbox_inspect.dir/tools/blackbox_inspect.cpp.o -c /home/cocla009/workspace/RL_aim/REAL/tools/blackbox_inspect.cpp
+CMakeFiles/blackbox_inspect.dir/tools/viz/blackbox_inspect.cpp.o: CMakeFiles/blackbox_inspect.dir/flags.make
+CMakeFiles/blackbox_inspect.dir/tools/viz/blackbox_inspect.cpp.o: /home/cocla009/workspace/RL_aim/REAL/tools/viz/blackbox_inspect.cpp
+CMakeFiles/blackbox_inspect.dir/tools/viz/blackbox_inspect.cpp.o: CMakeFiles/blackbox_inspect.dir/compiler_depend.ts
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green --progress-dir=/home/cocla009/workspace/RL_aim/REAL/build/CMakeFiles --progress-num=$(CMAKE_PROGRESS_1) "Building CXX object CMakeFiles/blackbox_inspect.dir/tools/viz/blackbox_inspect.cpp.o"
+	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -MD -MT CMakeFiles/blackbox_inspect.dir/tools/viz/blackbox_inspect.cpp.o -MF CMakeFiles/blackbox_inspect.dir/tools/viz/blackbox_inspect.cpp.o.d -o CMakeFiles/blackbox_inspect.dir/tools/viz/blackbox_inspect.cpp.o -c /home/cocla009/workspace/RL_aim/REAL/tools/viz/blackbox_inspect.cpp
 
-CMakeFiles/blackbox_inspect.dir/tools/blackbox_inspect.cpp.i: cmake_force
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Preprocessing CXX source to CMakeFiles/blackbox_inspect.dir/tools/blackbox_inspect.cpp.i"
-	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -E /home/cocla009/workspace/RL_aim/REAL/tools/blackbox_inspect.cpp > CMakeFiles/blackbox_inspect.dir/tools/blackbox_inspect.cpp.i
+CMakeFiles/blackbox_inspect.dir/tools/viz/blackbox_inspect.cpp.i: cmake_force
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Preprocessing CXX source to CMakeFiles/blackbox_inspect.dir/tools/viz/blackbox_inspect.cpp.i"
+	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -E /home/cocla009/workspace/RL_aim/REAL/tools/viz/blackbox_inspect.cpp > CMakeFiles/blackbox_inspect.dir/tools/viz/blackbox_inspect.cpp.i
 
-CMakeFiles/blackbox_inspect.dir/tools/blackbox_inspect.cpp.s: cmake_force
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Compiling CXX source to assembly CMakeFiles/blackbox_inspect.dir/tools/blackbox_inspect.cpp.s"
-	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -S /home/cocla009/workspace/RL_aim/REAL/tools/blackbox_inspect.cpp -o CMakeFiles/blackbox_inspect.dir/tools/blackbox_inspect.cpp.s
+CMakeFiles/blackbox_inspect.dir/tools/viz/blackbox_inspect.cpp.s: cmake_force
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Compiling CXX source to assembly CMakeFiles/blackbox_inspect.dir/tools/viz/blackbox_inspect.cpp.s"
+	/usr/bin/c++ $(CXX_DEFINES) $(CXX_INCLUDES) $(CXX_FLAGS) -S /home/cocla009/workspace/RL_aim/REAL/tools/viz/blackbox_inspect.cpp -o CMakeFiles/blackbox_inspect.dir/tools/viz/blackbox_inspect.cpp.s
 
 # Object files for target blackbox_inspect
 blackbox_inspect_OBJECTS = \
-"CMakeFiles/blackbox_inspect.dir/tools/blackbox_inspect.cpp.o"
+"CMakeFiles/blackbox_inspect.dir/tools/viz/blackbox_inspect.cpp.o"
 
 # External object files for target blackbox_inspect
 blackbox_inspect_EXTERNAL_OBJECTS =
 
-blackbox_inspect: CMakeFiles/blackbox_inspect.dir/tools/blackbox_inspect.cpp.o
+blackbox_inspect: CMakeFiles/blackbox_inspect.dir/tools/viz/blackbox_inspect.cpp.o
 blackbox_inspect: CMakeFiles/blackbox_inspect.dir/build.make
 blackbox_inspect: libreal_telemetry.a
 blackbox_inspect: libreal_common.a
