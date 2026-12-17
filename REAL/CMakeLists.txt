@@ -354,6 +354,13 @@ if(REAL_VISION_WERROR)
   target_compile_options(sim_closedloop_bridge PRIVATE -Werror)
 endif()
 
+add_executable(gimbal_sysid tools/sysid/gimbal_sysid.cpp)
+target_link_libraries(gimbal_sysid PRIVATE real_comms real_common Threads::Threads)
+target_compile_options(gimbal_sysid PRIVATE -Wall -Wextra -Wpedantic)
+if(REAL_VISION_WERROR)
+  target_compile_options(gimbal_sysid PRIVATE -Werror)
+endif()
+
 add_executable(real_tools_tests tests/test_tools_module.cpp tools/calib/calib_camera_quality.cpp tools/calib/calib_handeye_solver.cpp)
 target_include_directories(real_tools_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
 target_link_libraries(real_tools_tests PRIVATE real_common ${OpenCV_LIBS} real_telemetry)
@@ -371,6 +378,7 @@ add_dependencies(real_tools_tests
   comms_test_tool
   calib_handeye
   sim_closedloop_bridge
+  gimbal_sysid
 )
 
 enable_testing()
