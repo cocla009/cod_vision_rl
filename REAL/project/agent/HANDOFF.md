@@ -10,9 +10,9 @@
 - **部署模型**：当前默认 `Model A v4.1-fix`（`model/v4_model_a_v41_fix/v3_final_ff12_tuned.onnx`，78 维观测 / 685 维隐状态，单线程 CPU ORT `~0.63 ms`）；配置文件 `configs/robot_calib.yaml` 默认保持 `protocol_version: 1` 以向后兼容当前下位机。
 - **文档已完成整理**：`REAL/docs/` 已清理旧文档并精简为 6 份编号文档；`REAL/project/agent/` 已独立建档，与 `SIM/project/agent/` 分离。
 
-## 2. 当前阻塞点（等待实车与下位机输入）
+## 2. 当前阻塞点（等待同步至小电脑 + 实车/下位机输入）
 
-目前软件侧暂无紧急阻塞 Bug，下一步推进依赖两项外部输入：
+目前软件侧暂无阻塞 Bug（实车 Pitch 限位 `[-24.0°, +28.0°]` 已在本机 `robot_calib.yaml`、`gimbal_sysid.cpp` 与两处单测完成对齐并通过 `ctest` 8/8 与 `calib_preflight_check` 0 errors），只需将最新代码同步到小电脑重新编译即可开展实测：
 1. **实车采集数据**（见 [docs/04_MY_FIELD_TODO.md](../../docs/04_MY_FIELD_TODO.md)）：
    - `gimbal_sysid --mode all --enable-hf` 实测数据与 `sysid_report.yaml`（核实真实纯延迟、二阶带宽/阻尼、`0.9 Hz` 振荡与 `10.9 Hz` 模态）；
    - `240 fps` 慢动作实测 `trigger_to_exit_delay_ms`、连续 30–50 发弹速分布、`2/4/6 m` 实弹落点与散布；

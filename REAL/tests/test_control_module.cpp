@@ -221,8 +221,8 @@ bool test_pitch_limits_option_a(const CalibConfig& base) {
   // Real-robot physical envelope synchronized in robot_calib.yaml.
   CHECK(nearf(static_cast<float>(soft_min), -24.0f));
   CHECK(nearf(static_cast<float>(soft_max), 28.0f));
-  CHECK(nearf(static_cast<float>(hard_min), -26.5f));
-  CHECK(nearf(static_cast<float>(hard_max), 30.5f));
+  CHECK(nearf(static_cast<float>(hard_min), -24.0f));
+  CHECK(nearf(static_cast<float>(hard_max), 28.0f));
 
   // Flat chassis: effective limits are soft limits [-24, +28] deg.
   {

@@ -340,8 +340,8 @@ safety:                                 # [safety]
   pitch:
     soft_min_deg: -24.0
     soft_max_deg: 28.0
-    hard_min_deg: -26.5
-    hard_max_deg: 30.5
+    hard_min_deg: -24.0
+    hard_max_deg: 28.0
     relative_to: "chassis_pitch_tilt"
   fire:
     max_hz: 20.0

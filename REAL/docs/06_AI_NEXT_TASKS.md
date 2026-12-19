@@ -7,8 +7,8 @@
 
 ## 当前前置状态
 
-- **TASK-001 ~ TASK-029 已全部完成**：上位机 C++17 核心链路、安全链、Rerun 无阻塞、协议 v2 兼容层、分轴重导 CLI、短时遮挡接力、显式状态机及 `SIM/` Real2Sim 底座均已通过测试（`ctest` 8/8 PASS + `SIM/tests/test_real2sim_foundation.py` 4/4 PASS）。
-- **下一步触发条件**：等待用户从实车带回 `sysid_report.yaml`、实弹测量笔记（`trigger_to_exit_delay_ms` / 弹速 / 2·4·6 m 落点）以及下位机 v2 联调结果。
+- **TASK-001 ~ TASK-029 及 Pitch 物理限位对齐（`[-24.0°, +28.0°]`）已全部完成**：上位机 C++17 核心链路、安全链、Rerun 无阻塞、协议 v2 兼容层、分轴重导 CLI、短时遮挡接力、显式状态机、`gimbal_sysid` 限位对齐及 `SIM/` Real2Sim 底座均已通过测试（`ctest` 8/8 PASS、`calib_preflight_check` 0 errors、`SIM/tests/test_real2sim_foundation.py` 4/4 PASS）。
+- **下一步触发条件**：将本机最新代码同步/推送到小电脑并重新编译，等待用户从实车带回 `sysid_report.yaml`、实弹测量笔记（`trigger_to_exit_delay_ms` / 弹速 / 2·4·6 m 落点）以及下位机 v2 联调结果。
 
 ---
 
@@ -17,7 +17,7 @@
 ### AI-TASK-1：按实测残余滞后重导分轴 ONNX 并同步配置
 - **触发条件**：用户提供 `sysid_report.yaml`（裸机基线或开启 v2 速度 FF 后的最终残余滞后）。
 - **执行动作**：
-  1. 严格遵循**反双重补偿原则**（视觉龄期不计入 `dt_aim_ff`；速度 FF 与 `ff_yaw / ff_pitch` 不叠加双重补偿），用 `SIM/train/export_v3_onnx_cli.py` 从 `REAL/model/v4_model_a_v41_fix/v3_final.pt` 零重训重导分轴 ONNX：
+  1. 严格遵循**反双重补偿原则**（视觉龄期不计入 `dt_aim_ff`；速度 FF 与 `ff_yaw / ff_pitch` 不叠加双重补偿），用 `SIM/train/export_v3_onnx_cli.py` 从 `REAL/model/v4_model_a_v41_fix/v3_final.pt` 零重训重导分轴 ONNX（注意传 `--pitch-min-deg -24.0 --pitch-max-deg 28.0` 对齐实车限位）：
      - 若 MCU 未上速度 FF：按裸残余滞后导出备选模型；
      - 若 MCU 已上速度 FF：按新残余滞后导出正式模型并开启 `--export-aux`（输出图内解析速度前馈 `aux_ff [1, 4]`）。
   2. 通过脚本自动完成的 10 步 PyTorch vs ONNXRuntime parity 校验（误差 `< 1e-4`）。
@@ -27,7 +27,7 @@
 ### AI-TASK-2：构建实车专属 Real2Sim 并发起慢旋选板消融
 - **触发条件**：拿到 `sysid_report.yaml` + 实弹数据 + `.bbx` 回传包。
 - **执行动作**：
-  1. 将实测纯延迟、二阶带宽/阻尼、不对称静摩擦、真实 Pitch 限位（`[-28°, +32°]`）、15 Hz 加计 LPF 与实测弹速分布回填到 `SIM/configs/robot_config.yaml` / `train_config.yaml`（注意：已含通信延迟的闭环模型不得重复串联通信延迟）。
+  1. 将实测纯延迟、二阶带宽/阻尼、不对称静摩擦、真实 Pitch 限位（`[-24.0°, +28.0°]`）、15 Hz 加计 LPF 与实测弹速分布回填到 `SIM/configs/robot_config.yaml` / `train_config.yaml`（注意：已含通信延迟的闭环模型不得重复串联通信延迟）。
   2. 运行 `SIM/verify/eval_real2sim_diag.py` 输出基准诊断报告（命中率、HPS、带符号提前量误差、1 kHz `0.9 Hz` 与 `10.9 Hz` 频谱能量）。
   3. 在最终执行器滞后下，对慢速小陀螺选板参数（`slow_w_max` `0.8~1.2 rad/s`、`hyst_gain` `0.10~0.20`、`dt_slew_ms`、`beta_lookahead`）做扫参消融，以双向慢/中/快旋综合命中率与回切率为准选出最优配置。
 

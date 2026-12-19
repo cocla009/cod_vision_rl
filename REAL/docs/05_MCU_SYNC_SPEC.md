@@ -114,7 +114,7 @@ uint16_t crc16_ccitt(const uint8_t* data, size_t len) {
 3. **超时平滑衰减（强制）**：
    - 若超过 **20~30 ms** 未收到新有效 v2 帧，或 `ff_valid == 0` / `control_active == 0`，速度 FF 必须在 **≤ 30 ms 内线性平滑衰减至 0** 并清零 `ff_active`；**绝不能**等到 `100 ms` 看门狗才清零。
 4. **目标角接收保护**：
-   - 对 `yaw_cmd_rad / pitch_cmd_rad` 做 `NaN / Inf` 校验；保留 Pitch 物理安全限位（原始陀螺抬头 `-32°` ~ 低头 `+28°` 内缩余量）；`control_active` 从 `0 → 1` 切入瞬间将内部目标角与当前 IMU 姿态重同步，防猛甩。
+   - 对 `yaw_cmd_rad / pitch_cmd_rad` 做 `NaN / Inf` 校验；保留 Pitch 物理安全限位（原始陀螺抬头最高 **`-28.0°`** ~ 低头最低 **`+24.0°`**）；`control_active` 从 `0 → 1` 切入瞬间将内部目标角与当前 IMU 姿态重同步，防猛甩。
 
 ---
 

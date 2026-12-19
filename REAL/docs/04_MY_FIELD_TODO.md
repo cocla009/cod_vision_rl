@@ -23,7 +23,7 @@ ctest --test-dir REAL/build --output-on-failure
 - 确认 `REAL/configs/robot_calib.yaml` 中：
   - 辨识阶段先设 `tunables.fire_control.enabled: false`（**禁火**）；
   - 下位机未刷 v2 前保持 `runtime.comms.protocol_version: 1`；
-  - Pitch 软限位 `[-24.0°, +28.0°]`、硬限位 `[-26.5°, +30.5°]`。
+  - Pitch 软/硬限位已统一对齐实车物理极限 **`[-24.0°, +28.0°]`**（原始陀螺抬头 `-28.0°` ~ 低头 `+24.0°`）。
 
 ---
 
@@ -36,8 +36,8 @@ ctest --test-dir REAL/build --output-on-failure
   --device /dev/ttyACM0 \
   --dry-run
 ```
-- 手动抬头：标准系 `pitch_std` 为**正**（趋近 `+32°`），原始 MCU 陀螺为**负**（趋近 `-32°`）；
-- 手动低头：标准系 `pitch_std` 为**负**（趋近 `-28°`），原始 MCU 陀螺为**正**（趋近 `+28°`）；
+- 手动抬头：标准系 `pitch_std` 为**正**（最高趋近 `+28.0°`），原始 MCU 陀螺为**负**（最高趋近 `-28.0°`）；
+- 手动低头：标准系 `pitch_std` 为**负**（最低趋近 `-24.0°`），原始 MCU 陀螺为**正**（最低趋近 `+24.0°`）；
 - 串口频率稳定在 `500~1000 Hz`，无持续丢包或 NaN。
 
 ### 1.2 单轴 Pitch 小幅试跑（确认安全）

@@ -6,7 +6,7 @@
 
 | 模块 / 产物 | 状态 | 当前说明 |
 | --- | --- | --- |
-| `configs/robot_calib.yaml` | `Verified (部分待实车标定)` | schema v2；Pitch 限位已压入物理包络 `[-24°, +28°]`（硬限位 `[-26.5°, +30.5°]`）；相机/外参/IMU/编码器/视觉龄期偏置已初标，其余项待实车补标 |
+| `configs/robot_calib.yaml` | `Verified (部分待实车标定)` | schema v2；Pitch 软/硬限位已对齐实车物理极限 `[-24.0°, +28.0°]`（`gimbal_sysid.cpp` 与单测同步通过）；相机/外参/IMU/编码器/视觉龄期偏置已初标，其余项待实车补标 |
 | `src/common/` (`real_common`) | `Verified` | 纯值语义数据包 + YAML 解析，零 OpenCV/OpenVINO/ORT/MVS 依赖 |
 | `src/vision/` (`real_vision`) | `Verified (海康待实车)` | OpenVINO YOLOv5/YOLO11 4-KP + 亚像素 PCA 精修 + `tiny_resnet` + IPPE PnP + 1-DoF 重力约束 + 同 ID 双板 90° 消歧 + 无锁换色 + 节流调试快照 |
 | `src/comms/` (`real_comms`) | `Verified (v2 待下位机)` | 协议 v1/v2 双模（默认 v1）、CRC16-CCITT、1 kHz IMU 历史队列曝光插值、15 Hz 加计 LPF、POSIX 串口与断线重连 |

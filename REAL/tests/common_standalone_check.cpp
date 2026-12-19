@@ -54,8 +54,8 @@ int main(int argc, char** argv) {
     }
     if (std::abs(cfg.safety.pitch.soft_min_deg + 24.0) > 1e-9 ||
         std::abs(cfg.safety.pitch.soft_max_deg - 28.0) > 1e-9 ||
-        std::abs(cfg.safety.pitch.hard_min_deg + 26.5) > 1e-9 ||
-        std::abs(cfg.safety.pitch.hard_max_deg - 30.5) > 1e-9 ||
+        std::abs(cfg.safety.pitch.hard_min_deg + 24.0) > 1e-9 ||
+        std::abs(cfg.safety.pitch.hard_max_deg - 28.0) > 1e-9 ||
         std::abs(cfg.safety.fire.min_interval_ms - 50.0) > 1e-9 ||
         std::abs(cfg.safety.fire.max_vision_age_ms - 50.0) > 1e-9 ||
         std::abs(cfg.safety.watchdog.vision_loss_release_ms - 400.0) > 1e-9) {

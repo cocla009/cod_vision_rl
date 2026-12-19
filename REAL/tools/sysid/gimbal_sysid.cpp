@@ -61,16 +61,16 @@ constexpr int kReleaseFrameCount = 5;
 constexpr int64_t kReleaseIntervalNs = 10'000'000LL;
 
 // Fixed physical safety envelope (standard frame: +pitch up).
-// Hard limits may not be relaxed beyond 30.5 deg up / 26.5 deg down.
-constexpr double kMaxPitchHardUpDeg = 30.5;
-constexpr double kMaxPitchHardDownDeg = 26.5;
-constexpr double kPitchPhysicalUpDeg = 32.0;
-constexpr double kPitchPhysicalDownDeg = 28.0;
+// Hard limits may not be relaxed beyond 28.0 deg up / 24.0 deg down.
+constexpr double kMaxPitchHardUpDeg = 28.0;
+constexpr double kMaxPitchHardDownDeg = 24.0;
+constexpr double kPitchPhysicalUpDeg = 28.0;
+constexpr double kPitchPhysicalDownDeg = 24.0;
 // Raw MPU/payload field sign on the real robot: up is negative, down positive.
-constexpr double kRawPitchPhysicalUpDeg = -32.0;
-constexpr double kRawPitchPhysicalDownDeg = 28.0;
-constexpr double kRawPitchHardMinDeg = -30.5;
-constexpr double kRawPitchHardMaxDeg = 26.5;
+constexpr double kRawPitchPhysicalUpDeg = -28.0;
+constexpr double kRawPitchPhysicalDownDeg = 24.0;
+constexpr double kRawPitchHardMinDeg = -28.0;
+constexpr double kRawPitchHardMaxDeg = 24.0;
 constexpr double kRawPitchSoftMinDeg = -28.0;
 constexpr double kRawPitchSoftMaxDeg = 24.0;
 
@@ -233,10 +233,10 @@ void print_usage(const char* prog) {
       << "  --hf-f1-hz <hz>               HF log-chirp end frequency (default 22.0, max 25.0)\n"
       << "  --hf-duration-s <s>           HF chirp duration (default 8.0, 0.5 s fade in/out)\n"
       << "  --hf-ringdown-s <s>           post-chirp ringdown hold duration (default 2.0)\n"
-      << "  --pitch-up-max-deg <deg>      standard-frame +pitch soft clamp (default 28.0, max 30.5)\n"
-      << "  --pitch-down-max-deg <deg>    standard-frame -pitch soft clamp magnitude (default 24.0, max 26.5)\n"
-      << "  --pitch-hard-up-max-deg <deg> hard trip +pitch limit (default/ceiling 30.5)\n"
-      << "  --pitch-hard-down-max-deg <deg> hard trip -pitch magnitude (default/ceiling 26.5)\n"
+      << "  --pitch-up-max-deg <deg>      standard-frame +pitch soft clamp (default 28.0, max 28.0)\n"
+      << "  --pitch-down-max-deg <deg>    standard-frame -pitch soft clamp magnitude (default 24.0, max 24.0)\n"
+      << "  --pitch-hard-up-max-deg <deg> hard trip +pitch limit (default/ceiling 28.0)\n"
+      << "  --pitch-hard-down-max-deg <deg> hard trip -pitch magnitude (default/ceiling 24.0)\n"
       << "  --pitch-center-deg <deg>      pitch center angle, standard frame (default 0.0)\n"
       << "  --output-dir <dir>            output root (default REAL/logs/sysid)\n"
       << "  --tag <name>                  session tag (default bench)\n"
@@ -808,8 +808,8 @@ class TxSender {
 struct SafetyLimits {
   double soft_min_deg = -24.0;
   double soft_max_deg = 28.0;
-  double hard_min_deg = -26.5;
-  double hard_max_deg = 30.5;
+  double hard_min_deg = -24.0;
+  double hard_max_deg = 28.0;
   double center_rad = 0.0;
   double chassis_tilt_max_deg = 0.0;
 };
