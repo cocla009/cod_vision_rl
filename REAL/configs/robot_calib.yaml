@@ -119,21 +119,21 @@ model_contract:
 # 2. 相机内参、装甲板几何与目标选择 [host]
 # ------------------------------------------------------------------------------
 camera:
-  calibrated: false
+  calibrated: true
   model: "HIKROBOT MV-CS016-10UC + 6mm"
   resolution_px: [1440, 1080]
   intrinsics:
-    fx: 1739.13
-    fy: 1739.13
-    cx: 720.0
-    cy: 540.0
+    fx: 1796.540327
+    fy: 1796.969056
+    cx: 711.359168
+    cy: 551.517407
   distortion:
     model: "plumb_bob"                  # OpenCV 5 参数
-    k1: 0.0
-    k2: 0.0
-    p1: 0.0
-    p2: 0.0
-    k3: 0.0
+    k1: -0.081090
+    k2: 0.168788
+    p1: 0.000459
+    p2: 0.001071
+    k3: -0.182910
   undistort_before_obs: true
   # 4 角点顺时针：左上(-1,+1)、右上(+1,+1)、右下(+1,-1)、左下(-1,-1)
   # 注意：仿真角点为【全装甲板】135x125 / 230x127 mm；若视觉检测输出灯条四点(高~55mm)，
@@ -141,8 +141,8 @@ camera:
   corner_order: "TL,TR,BR,BL"
   extrapolate_lightbar_to_full_armor: true
   capture:                              # 海康 MVS 采集参数
-    exposure_us: 8000.0                 # 实车按场地光照微调（推荐 1000~4000 us 抑运动模糊）
-    gain_db: 0.0
+    exposure_us: 2000.0                 # 实车按场地光照微调（推荐 1000~4000 us 抑运动模糊）
+    gain_db: 12.0
     auto_exposure: false
     trigger_mode: "continuous"          # "continuous" | "hardware_line0"
 
@@ -156,7 +156,7 @@ vision_detector:                        # 识别后端配置（直接复用同�
     # Verified against sp_vision_25 yolov5.hpp / yolo11.hpp defaults (0.7 / 0.3)
     score_threshold: 0.70
     nms_threshold: 0.30
-    use_traditional_refine: false       # true 时用传统灯条对 YOLO 4 角点做亚像素精修
+    use_traditional_refine: true        # true 时用传统灯条对 YOLO 4 角点做亚像素精修
   traditional:                          # 备后端 / 角点精修参数
     binary_threshold: 150
     lightbar_min_ratio: 1.5
@@ -185,6 +185,8 @@ target_selection:                       # 实车多目标锁定策略
   enemy_color: "auto_from_referee"      # "red" | "blue" | "auto_from_referee"
   priority_mode: "nearest_center"       # "nearest_center" | "nearest_dist" | "class_priority"
   lock_hold_ms: 300.0                   # 目标切换防抖保持时间
+  switch_after_missing_ms: 150.0        # 原锁定目标消失超过此时长且有其他候选连续可见时允许提前切目标
+  switch_confirm_frames: 2              # 提前切目标需同一新候选连续出现的帧数
   max_plates_per_target: 3              # 同 ID 按 cos_inc 降序取 Top-3
 
 
@@ -193,12 +195,12 @@ target_selection:                       # 实车多目标锁定策略
 # ------------------------------------------------------------------------------
 extrinsics:
   camera_to_pitch_link:
-    calibrated: false
+    calibrated: true
     # OpenCV 相机系 (+X右,+Y下,+Z前) -> pitch_link body 系 (+X前,+Y左,+Z上)
     R_pitch_from_camera:
-      - [0.0, 0.0, 1.0]
-      - [-1.0, 0.0, 0.0]
-      - [0.0, -1.0, 0.0]
+      - [-0.02794697, 0.00006840, 0.99960940]
+      - [-0.99953735, -0.01200840, -0.02794413]
+      - [0.01200180, -0.99992789, 0.00040396]
     # 实测相机光心在 pitch_link 系中相对俯仰转轴的位置 (m)
     cam_off_true_m: [0.1650, -0.0524, -0.0097]
     # 若与 active_model.baked_scalars.cam_off_pivot_m 不同，主机预补偿：
@@ -206,14 +208,14 @@ extrinsics:
     apply_model_cam_off_compensation: true
 
   imu_to_pitch_link:
-    calibrated: false
+    calibrated: true
     R_pitch_from_imu:
+      - [0.0, -1.0, 0.0]
       - [1.0, 0.0, 0.0]
-      - [0.0, 1.0, 0.0]
       - [0.0, 0.0, 1.0]
     r_imu_true_m: [-0.0455, 0.0001, 0.0031]
-    gyro_bias_rads: [0.0, 0.0, 0.0]
-    accel_bias_ms2: [0.0, 0.0, 0.0]
+    gyro_bias_rads: [-0.000055, 0.000058, -0.000064]
+    accel_bias_ms2: [0.213370, -0.197021, -0.018907]
     gyro_scale: [1.0, 1.0, 1.0]
     accel_scale: [1.0, 1.0, 1.0]
     # 顺序：先去偏/缩放并经 R_pitch_from_imu 旋到 body 系，再用已修正的 gyro_body 扣除向心项差值：
@@ -228,12 +230,12 @@ extrinsics:
     muzzle_fwd_true_m: 0.2360
 
   encoders:
-    calibrated: false
+    calibrated: true
     # 原始编码器 -> 标准系 (+yaw CCW, +pitch 向上)
-    yaw_sign_to_std_ccw: -1
+    yaw_sign_to_std_ccw: 1
     pitch_sign_to_std_elev_up: -1
-    yaw_zero_offset_rad: 0.0
-    pitch_zero_offset_rad: 0.0
+    yaw_zero_offset_rad: 0.120964
+    pitch_zero_offset_rad: 3.068583
     pitch_enc_relative_to_chassis: true
     chassis_pitch_tilt_source: "imu_estimate"  # Option A 相对底盘限位使用
 
@@ -294,19 +296,19 @@ tunables:
     # 默认 0.0；负值=宽松(高HPS/低Hit)，正值=严格(高Hit/低HPS)；受限于 clamp((logit-logit_tau)*0.5,-1,1)
     fire_logit_threshold: 0.0
     threshold_bounds: [-1.0, 1.0]
-
+ 
   aim_trim:
     calibrated: false
     # 小幅静态残差微调 (rad)：+yaw 向左，+pitch 向上；大偏差请先查外参/PnP
-    yaw_bias_rad: 0.0
-    pitch_bias_rad: 0.0
+    yaw_bias_rad: 0.013963
+    pitch_bias_rad: 0.01
     max_abs_bias_deg: 2.0
 
   latency_trim:
-    calibrated: false
+    calibrated: true
     # 对实测视觉龄期的加性微调 (ms，正值=认为更旧)，写入 obs[55] 前叠加；
     # 伺服滞后由 ONNX 内 dt_aim_ff 负责，勿在此重复叠加全局延迟
-    vision_age_bias_ms: 0.0
+    vision_age_bias_ms: 7.206
 
 
 # ------------------------------------------------------------------------------
@@ -322,9 +324,12 @@ runtime:                                # [host]
     device: "/dev/ttyACM0"
     baudrate: 921600
     rx_timeout_ms: 20.0
+    protocol_version: 1                 # 1 = v1 legacy (default, 100% MCU compatible) | 2 = CRC16 v2
   state_machine:
     h_reset_on_target_switch: true
-    h_reset_on_vision_loss_ms: 500.0
+    occlusion_hold_ms: 50.0             # 0~50 ms 持帧（沿用 ONNX hold_latched 路径）
+    occlusion_coast_ms: 250.0           # 50~250 ms 有界相对衰减盲跟，全程禁火
+    h_reset_on_vision_loss_ms: 300.0    # >300 ms 清零隐状态与盲跟锁存
     cooldown_source: "host_steps"       # "host_steps"(与仿真一致) | "mcu_feedback"
   blackbox_log:
     enabled: true
@@ -333,14 +338,15 @@ runtime:                                # [host]
 
 safety:                                 # [safety]
   pitch:
-    soft_min_deg: -9.5
-    soft_max_deg: 40.0
-    hard_min_deg: -10.0
-    hard_max_deg: 45.0
+    soft_min_deg: -24.0
+    soft_max_deg: 28.0
+    hard_min_deg: -26.5
+    hard_max_deg: 30.5
     relative_to: "chassis_pitch_tilt"
   fire:
     max_hz: 20.0
     min_interval_ms: 50.0               # 与 model_contract.obs_scaling.fire_cooldown_steps=5 保持一致
+    max_vision_age_ms: 50.0             # 允许开火的最大视觉曝光龄期，覆盖 88→100 Hz 正常复用
   action:
     clip_abs: 1.0
     max_cmd_step_deg: { yaw: 12.0, pitch: 9.0 }  # 上车初调单拍硬限幅（≈0.20/0.15 rad）
@@ -350,6 +356,7 @@ safety:                                 # [safety]
     wrap_unit: "rad"
   watchdog:
     timeout_ms: 100.0
+    vision_loss_release_ms: 400.0       # 从最近有效曝光起算的视觉失联降级阈值
     on_vision_loss: "hold_and_cease_fire"        # "hold_and_cease_fire" | "release_control"
     on_imu_stale: "release_control"
     on_nan_or_timeout: "release_control"

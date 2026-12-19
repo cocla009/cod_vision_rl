@@ -80,6 +80,7 @@ PolicyOutput make_output(float a0 = 0.0f, float a1 = 0.0f, float a2 = 0.0f) {
   out.est_pred.fill(0.0f);
   out.infer_ms = 0.5f;
   out.fire_ready = true;
+  out.inference_valid = true;
   out.cooldown_steps = 0;
   return out;
 }
@@ -98,12 +99,17 @@ bool test_decode_wrap_trim_step_clamp(const CalibConfig& base) {
     GimbalCommand cmd = guard.compute_command(out, st, vis, now);
     CHECK(guard.last_status() == GuardStatus::OK);
     CHECK(cmd.control_active);
+    const float max_bias = static_cast<float>(deg2rad(cfg.tunables.aim_trim.max_abs_bias_deg));
+    const float bias_yaw = std::clamp(
+        static_cast<float>(cfg.tunables.aim_trim.yaw_bias_rad), -max_bias, max_bias);
+    const float bias_pitch = std::clamp(
+        static_cast<float>(cfg.tunables.aim_trim.pitch_bias_rad), -max_bias, max_bias);
     const float dyaw = std::clamp(
-        static_cast<float>(cfg.model_contract.action_decode.yaw_scale_rad) * 0.5f,
+        static_cast<float>(cfg.model_contract.action_decode.yaw_scale_rad) * 0.5f + bias_yaw,
         -static_cast<float>(deg2rad(cfg.safety.action.max_cmd_step_deg.yaw)),
         static_cast<float>(deg2rad(cfg.safety.action.max_cmd_step_deg.yaw)));
     const float dpitch = std::clamp(
-        static_cast<float>(cfg.model_contract.action_decode.pitch_scale_rad) * (-0.4f),
+        static_cast<float>(cfg.model_contract.action_decode.pitch_scale_rad) * (-0.4f) + bias_pitch,
         -static_cast<float>(deg2rad(cfg.safety.action.max_cmd_step_deg.pitch)),
         static_cast<float>(deg2rad(cfg.safety.action.max_cmd_step_deg.pitch)));
     CHECK(nearf(cmd.yaw_cmd_rad, wrap_pi(st.yaw_imu_rad + dyaw)));
@@ -122,8 +128,14 @@ bool test_decode_wrap_trim_step_clamp(const CalibConfig& base) {
     VisionPacket vis = make_vision(now);
     GimbalCommand cmd = guard.compute_command(out, st, vis, now);
     CHECK(guard.last_status() == GuardStatus::OK);
-    const float expected = wrap_pi(st.yaw_imu_rad +
-                                   static_cast<float>(cfg.model_contract.action_decode.yaw_scale_rad));
+    const float max_bias_y = static_cast<float>(deg2rad(cfg.tunables.aim_trim.max_abs_bias_deg));
+    const float bias_yaw = std::clamp(
+        static_cast<float>(cfg.tunables.aim_trim.yaw_bias_rad), -max_bias_y, max_bias_y);
+    const float yaw_step = static_cast<float>(deg2rad(cfg.safety.action.max_cmd_step_deg.yaw));
+    const float expected = wrap_pi(
+        st.yaw_imu_rad +
+        std::clamp(static_cast<float>(cfg.model_contract.action_decode.yaw_scale_rad) + bias_yaw,
+                   -yaw_step, yaw_step));
     CHECK(nearf(cmd.yaw_cmd_rad, expected));
     CHECK(cmd.yaw_cmd_rad < 0.0f);
     CHECK(cmd.yaw_cmd_rad >= -static_cast<float>(kPi) &&
@@ -137,7 +149,9 @@ bool test_decode_wrap_trim_step_clamp(const CalibConfig& base) {
     cmd = guard.compute_command(out, st, vis, now2);
     CHECK(guard.last_status() == GuardStatus::OK);
     const float expected2 = wrap_pi(
-        st.yaw_imu_rad - static_cast<float>(cfg.model_contract.action_decode.yaw_scale_rad));
+        st.yaw_imu_rad +
+        std::clamp(-static_cast<float>(cfg.model_contract.action_decode.yaw_scale_rad) + bias_yaw,
+                   -yaw_step, yaw_step));
     CHECK(nearf(cmd.yaw_cmd_rad, expected2));
     CHECK(cmd.yaw_cmd_rad > 0.0f);
   }
@@ -204,12 +218,18 @@ bool test_pitch_limits_option_a(const CalibConfig& base) {
   const double hard_min = cfg.safety.pitch.hard_min_deg;
   const double hard_max = cfg.safety.pitch.hard_max_deg;
 
-  // Flat chassis: effective limits are soft limits [-9.5, 40].
+  // Real-robot physical envelope synchronized in robot_calib.yaml.
+  CHECK(nearf(static_cast<float>(soft_min), -24.0f));
+  CHECK(nearf(static_cast<float>(soft_max), 28.0f));
+  CHECK(nearf(static_cast<float>(hard_min), -26.5f));
+  CHECK(nearf(static_cast<float>(hard_max), 30.5f));
+
+  // Flat chassis: effective limits are soft limits [-24, +28] deg.
   {
-    GimbalCommand cmd = run(39.0f, 0.0f, 1.0f);
+    GimbalCommand cmd = run(45.0f, 0.0f, 1.0f);
     CHECK(guard.last_status() == GuardStatus::OK);
     CHECK(nearf(cmd.pitch_cmd_rad, static_cast<float>(deg2rad(soft_max))));
-    cmd = run(-8.0f, 0.0f, -1.0f);
+    cmd = run(-30.0f, 0.0f, -1.0f);
     CHECK(guard.last_status() == GuardStatus::OK);
     CHECK(nearf(cmd.pitch_cmd_rad, static_cast<float>(deg2rad(soft_min))));
   }
@@ -221,7 +241,7 @@ bool test_pitch_limits_option_a(const CalibConfig& base) {
     CHECK(guard.last_status() == GuardStatus::OK);
     CHECK(nearf(cmd.pitch_cmd_rad,
                 static_cast<float>(deg2rad(base_deg + std::min(soft_max, hard_max)))));
-    cmd = run(0.0f, 10.0f, -1.0f);
+    cmd = run(-30.0f, 10.0f, -1.0f);
     CHECK(guard.last_status() == GuardStatus::OK);
     CHECK(nearf(cmd.pitch_cmd_rad,
                 static_cast<float>(deg2rad(base_deg + std::max(soft_min, hard_min)))));
@@ -230,7 +250,7 @@ bool test_pitch_limits_option_a(const CalibConfig& base) {
   // Downhill -10 deg.
   {
     const double base_deg = -10.0;
-    GimbalCommand cmd = run(-15.0f, -10.0f, -1.0f);
+    GimbalCommand cmd = run(-50.0f, -10.0f, -1.0f);
     CHECK(guard.last_status() == GuardStatus::OK);
     CHECK(nearf(cmd.pitch_cmd_rad,
                 static_cast<float>(deg2rad(base_deg + std::max(soft_min, hard_min)))));
@@ -486,10 +506,28 @@ bool test_degradation_paths(const CalibConfig& base) {
 }
 
 bool test_vision_loss_policy(const CalibConfig& base) {
+  // Startup with no target ever seen -> immediate release_control.
+  {
+    CalibConfig cfg = base;
+    cfg.safety.watchdog.on_vision_loss = "hold_and_cease_fire";
+    SafetyGuard guard(cfg);
+    int64_t t0 = 13'900'000'000LL;
+    RobotState st = make_state(t0);
+    VisionPacket empty{};
+    empty.has_valid_target = false;
+    PolicyOutput out = make_output(0.5f, 0.2f, 1.0f);
+    out.fire_ready = true;
+    GimbalCommand cmd = guard.compute_command(out, st, empty, t0);
+    CHECK(guard.last_status() == GuardStatus::VISION_LOSS_RELEASE);
+    CHECK(!cmd.control_active);
+    CHECK(!cmd.fire);
+  }
+
   // hold_and_cease_fire (default).
   {
     CalibConfig cfg = base;
     cfg.safety.watchdog.on_vision_loss = "hold_and_cease_fire";
+    cfg.safety.watchdog.vision_loss_release_ms = 500.0;
     SafetyGuard guard(cfg);
     int64_t t0 = 14'000'000'000LL;
     RobotState st = make_state(t0);
@@ -532,6 +570,7 @@ bool test_vision_loss_policy(const CalibConfig& base) {
   {
     CalibConfig cfg = base;
     cfg.safety.watchdog.on_vision_loss = "release_control";
+    cfg.safety.watchdog.vision_loss_release_ms = 500.0;
     SafetyGuard guard(cfg);
     int64_t t0 = 14'100'000'000LL;
     RobotState st = make_state(t0);
@@ -566,6 +605,145 @@ bool test_vision_loss_policy(const CalibConfig& base) {
   return true;
 }
 
+bool test_independent_fire_gates(const CalibConfig& base) {
+  // 1. Camera frozen on the first valid packet (exposure 20 ms old), repeated
+  //    every 10 ms with action[2] = +1.0. Fire must stop within 50 ms of the
+  //    exposure age and vision loss must degrade at vision_loss_release_ms
+  //    measured from the last valid exposure (not ~990 ms).
+  {
+    CalibConfig cfg = base;
+    SafetyGuard guard(cfg);
+    const int64_t t0 = 15'000'000'000LL;
+    VisionPacket vis = make_vision(t0, 1);
+    PolicyOutput out = make_output(0.0f, 0.0f, 1.0f);
+    out.fire_ready = true;
+    const int64_t fire_max_age_ns = static_cast<int64_t>(
+        std::llround(cfg.safety.fire.max_vision_age_ms * 1e6));
+    const int64_t release_ns = static_cast<int64_t>(
+        std::llround(cfg.safety.watchdog.vision_loss_release_ms * 1e6));
+    const int64_t expected_degrade_ms =
+        (vis.exposure_ts_ns + release_ns - t0) / 1'000'000LL;
+
+    int64_t first_degrade_offset_ms = -1;
+    int64_t last_fire_offset_ms = -1;
+    int fire_count = 0;
+    for (int i = 0; i <= 60; ++i) {
+      const int64_t now = t0 + static_cast<int64_t>(i) * 10'000'000LL;
+      RobotState st = make_state(now);
+      st.heat_remaining = 100.0f;
+      GimbalCommand cmd = guard.compute_command(out, st, vis, now);
+      const int64_t age_ns = now - vis.exposure_ts_ns;
+      if (age_ns > fire_max_age_ns) {
+        CHECK(!cmd.fire);
+      }
+      if (cmd.fire) {
+        ++fire_count;
+        last_fire_offset_ms = i * 10;
+        CHECK(age_ns <= fire_max_age_ns);
+      }
+      if (now - vis.exposure_ts_ns < release_ns) {
+        CHECK(guard.last_status() == GuardStatus::OK);
+      }
+      if (first_degrade_offset_ms < 0 && guard.last_status() != GuardStatus::OK) {
+        first_degrade_offset_ms = i * 10;
+        CHECK(guard.last_status() == GuardStatus::VISION_LOSS_HOLD);
+        CHECK(!cmd.fire);
+      }
+      if (first_degrade_offset_ms >= 0) {
+        CHECK(guard.last_status() == GuardStatus::VISION_LOSS_HOLD);
+        CHECK(!cmd.fire);
+      }
+    }
+    CHECK(fire_count >= 1);
+    CHECK(last_fire_offset_ms <= 30);  // age <= 50 ms at t0+30 ms
+    CHECK(first_degrade_offset_ms == expected_degrade_ms);
+    CHECK(first_degrade_offset_ms <= 450);  // not the old double timeout (~990 ms)
+  }
+
+  // 2. Explicit no-target frame with negative fire_logit_threshold: fire is
+  //    blocked immediately even while the vision-loss grace window is active.
+  {
+    CalibConfig cfg = base;
+    cfg.tunables.fire_control.fire_logit_threshold = -1.0;
+    SafetyGuard guard(cfg);
+    const int64_t t0 = 16'000'000'000LL;
+    RobotState st = make_state(t0);
+    VisionPacket vis = make_vision(t0, 1);
+    PolicyOutput out = make_output(0.0f, 0.0f, 0.0f);
+    out.fire_ready = false;
+    GimbalCommand cmd = guard.compute_command(out, st, vis, t0);
+    CHECK(guard.last_status() == GuardStatus::OK);
+
+    const int64_t t1 = t0 + 10'000'000LL;
+    RobotState st1 = make_state(t1);
+    VisionPacket no_target{};
+    no_target.frame_seq = 2;
+    no_target.exposure_ts_ns = t1 - 5'000'000LL;
+    no_target.has_valid_target = false;
+    no_target.locked_id = real_aim::ArmorName::NOT_ARMOR;
+    PolicyOutput fire_out = make_output(0.0f, 0.0f, 1.0f);
+    fire_out.fire_ready = true;
+    cmd = guard.compute_command(fire_out, st1, no_target, t1);
+    CHECK(guard.last_status() == GuardStatus::OK);
+    CHECK(!cmd.fire);
+  }
+
+  // 3. inference_valid == false with negative threshold: fire is blocked.
+  {
+    CalibConfig cfg = base;
+    cfg.tunables.fire_control.fire_logit_threshold = -1.0;
+    SafetyGuard guard(cfg);
+    const int64_t now = 17'000'000'000LL;
+    RobotState st = make_state(now);
+    VisionPacket vis = make_vision(now, 1);
+    PolicyOutput out = make_output(0.0f, 0.0f, 1.0f);
+    out.fire_ready = true;
+    out.inference_valid = false;
+    GimbalCommand cmd = guard.compute_command(out, st, vis, now);
+    CHECK(guard.last_status() == GuardStatus::OK);
+    CHECK(!cmd.fire);
+
+    // Sanity: identical request with inference_valid=true does fire.
+    SafetyGuard guard_ok(cfg);
+    PolicyOutput valid_out = make_output(0.0f, 0.0f, 1.0f);
+    valid_out.fire_ready = true;
+    valid_out.inference_valid = true;
+    cmd = guard_ok.compute_command(valid_out, st, vis, now);
+    CHECK(guard_ok.last_status() == GuardStatus::OK);
+    CHECK(cmd.fire);
+  }
+
+  // 4. Unknown / extinguished enemy color: fire is blocked even with negative
+  //    threshold; RED and BLUE are still permitted.
+  {
+    CalibConfig cfg = base;
+    cfg.tunables.fire_control.fire_logit_threshold = -1.0;
+    const int64_t now = 18'000'000'000LL;
+    VisionPacket vis = make_vision(now, 1);
+    PolicyOutput out = make_output(0.0f, 0.0f, 1.0f);
+    out.fire_ready = true;
+
+    for (real_aim::Color color :
+         {real_aim::Color::EXTINGUISH, real_aim::Color::PURPLE}) {
+      SafetyGuard guard(cfg);
+      RobotState st = make_state(now);
+      st.enemy_color = color;
+      GimbalCommand cmd = guard.compute_command(out, st, vis, now);
+      CHECK(guard.last_status() == GuardStatus::OK);
+      CHECK(!cmd.fire);
+    }
+    for (real_aim::Color color : {real_aim::Color::RED, real_aim::Color::BLUE}) {
+      SafetyGuard guard(cfg);
+      RobotState st = make_state(now);
+      st.enemy_color = color;
+      GimbalCommand cmd = guard.compute_command(out, st, vis, now);
+      CHECK(guard.last_status() == GuardStatus::OK);
+      CHECK(cmd.fire);
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -588,6 +766,7 @@ int main(int argc, char** argv) {
       {"fire_locks", test_fire_locks},
       {"degradation_paths", test_degradation_paths},
       {"vision_loss_policy", test_vision_loss_policy},
+      {"independent_fire_gates", test_independent_fire_gates},
   };
   int passed = 0;
   int total = 0;

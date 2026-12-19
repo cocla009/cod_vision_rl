@@ -822,3 +822,18 @@ Codex 裁决：**Major Revision，B-1A 不关闭**；F 核实 21/21 freeze 与 m
 - **Top-3 是明显杠杆**：总体 +9.8pp，Spin +15.9pp，Spin+Move +15.1pp，5.5–8m +12.0pp；Top-4 覆盖 100% 但输入维度/训练成本更高。
 - 随机动作是近似诊断，不是策略分布；用于排序候选方案，不作最终精度结论。
 - 历史记录，不再作为当前下一步；0–5m v2s2 已锁定，真长训练暂停。
+
+---
+
+## TASK-029 P2 Real2Sim 底座自检（2026-12-18）
+
+环境：`~/miniconda3/envs/airplan_SIM/bin/python`。
+
+- **语法检查**：`py_compile` 通过（`SIM/sim/auto_aim_env.py`、`SIM/sim/dm4310_gimbal.py`、`SIM/verify/eval_real2sim_diag.py`、`SIM/tests/test_real2sim_foundation.py`、`SIM/tests/test_v3_pipeline.py`）。
+- **新增单测** `SIM/tests/test_real2sim_foundation.py`：4/4 PASS
+  - 配置漂移：`v3_ballistics_cfg.DEFAULT_BALLISTICS_CFG` / `v3_networks.py` / `v3_losses.py` 共享常量一致；
+  - 1 ms 子步通信延迟：`action_delay_ms=[4.0,4.0]` 时前 4 子步旧指令，第 5 子步（t=4 ms，idx=4）切新指令；
+  - 非对称静摩擦（`+0.173 / -0.134 N·m`）与 15 Hz 加计 LPF：50 Hz 振动 RMS `2.000 → 0.878`（0.44x），`g_body` 逐位不变；
+  - 1 kHz 频域诊断：合成 `0.9 Hz / 10.9 Hz` 峰值提取 `0.897 / 10.897 Hz`，带能量 `0.498 / 0.125`，互相关滞后 `7.00 ms`。
+- **离线诊断冒烟**：`SIM/verify/eval_real2sim_diag.py --onnx REAL/model/v4_model_a_v41_fix/v3_final_ff12_tuned.onnx --episodes 1 --ep-sec 2.0` 输出全部指标（hit_rate=0.773, hps=10.50, sps=13.59, mean_ang_err_deg=3.24, signed_yaw_err_mean_deg=-0.023, band_0p5_2hz_energy=0.070, peak_0p9hz_psd=0.083, band_6_20hz_energy=0.061, peak_10p9hz_psd=0.044, action_chatter_rms=0.092, est_lag_ms=32.54）。
+- **回归**：`SIM/tests/test_pipeline.py` PASS；`SIM/tests/test_v3_pipeline.py` PASS（为支持从仓库根目录直接运行，仅将相对配置/归档路径改为基于脚本目录的绝对路径）；`ctest --test-dir REAL/build` 8/8 PASS。

@@ -426,6 +426,19 @@ sim_closedloop_bridge/fast:
 .PHONY : sim_closedloop_bridge/fast
 
 #=============================================================================
+# Target rules for targets named gimbal_sysid
+
+# Build rule for target.
+gimbal_sysid: cmake_check_build_system
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/Makefile2 gimbal_sysid
+.PHONY : gimbal_sysid
+
+# fast build rule for target.
+gimbal_sysid/fast:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/gimbal_sysid.dir/build.make CMakeFiles/gimbal_sysid.dir/build
+.PHONY : gimbal_sysid/fast
+
+#=============================================================================
 # Target rules for targets named real_tools_tests
 
 # Build rule for target.
@@ -1369,6 +1382,30 @@ tools/sim_verify/sim_closedloop_bridge.cpp.s:
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/sim_closedloop_bridge.dir/build.make CMakeFiles/sim_closedloop_bridge.dir/tools/sim_verify/sim_closedloop_bridge.cpp.s
 .PHONY : tools/sim_verify/sim_closedloop_bridge.cpp.s
 
+tools/sysid/gimbal_sysid.o: tools/sysid/gimbal_sysid.cpp.o
+.PHONY : tools/sysid/gimbal_sysid.o
+
+# target to build an object file
+tools/sysid/gimbal_sysid.cpp.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/gimbal_sysid.dir/build.make CMakeFiles/gimbal_sysid.dir/tools/sysid/gimbal_sysid.cpp.o
+.PHONY : tools/sysid/gimbal_sysid.cpp.o
+
+tools/sysid/gimbal_sysid.i: tools/sysid/gimbal_sysid.cpp.i
+.PHONY : tools/sysid/gimbal_sysid.i
+
+# target to preprocess a source file
+tools/sysid/gimbal_sysid.cpp.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/gimbal_sysid.dir/build.make CMakeFiles/gimbal_sysid.dir/tools/sysid/gimbal_sysid.cpp.i
+.PHONY : tools/sysid/gimbal_sysid.cpp.i
+
+tools/sysid/gimbal_sysid.s: tools/sysid/gimbal_sysid.cpp.s
+.PHONY : tools/sysid/gimbal_sysid.s
+
+# target to generate assembly for a file
+tools/sysid/gimbal_sysid.cpp.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/gimbal_sysid.dir/build.make CMakeFiles/gimbal_sysid.dir/tools/sysid/gimbal_sysid.cpp.s
+.PHONY : tools/sysid/gimbal_sysid.cpp.s
+
 tools/viz/blackbox_inspect.o: tools/viz/blackbox_inspect.cpp.o
 .PHONY : tools/viz/blackbox_inspect.o
 
@@ -1434,6 +1471,7 @@ help:
 	@echo "... calib_latency"
 	@echo "... calib_preflight_check"
 	@echo "... comms_test_tool"
+	@echo "... gimbal_sysid"
 	@echo "... real_aim_app"
 	@echo "... real_app_integration_tests"
 	@echo "... real_common"
@@ -1565,6 +1603,9 @@ help:
 	@echo "... tools/sim_verify/sim_closedloop_bridge.o"
 	@echo "... tools/sim_verify/sim_closedloop_bridge.i"
 	@echo "... tools/sim_verify/sim_closedloop_bridge.s"
+	@echo "... tools/sysid/gimbal_sysid.o"
+	@echo "... tools/sysid/gimbal_sysid.i"
+	@echo "... tools/sysid/gimbal_sysid.s"
 	@echo "... tools/viz/blackbox_inspect.o"
 	@echo "... tools/viz/blackbox_inspect.i"
 	@echo "... tools/viz/blackbox_inspect.s"

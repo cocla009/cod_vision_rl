@@ -105,6 +105,8 @@ struct TargetSelectionConfig {
   std::string enemy_color = "auto_from_referee";
   std::string priority_mode = "nearest_center";
   double lock_hold_ms = 300.0;
+  double switch_after_missing_ms = 150.0;
+  int switch_confirm_frames = 2;
   int max_plates_per_target = 3;
 };
 
@@ -329,6 +331,7 @@ struct SafetyConfig {
   struct Fire {
     double max_hz = 20.0;
     double min_interval_ms = 50.0;
+    double max_vision_age_ms = 50.0;
   } fire;
 
   struct Action {
@@ -347,6 +350,8 @@ struct SafetyConfig {
 
   struct Watchdog {
     double timeout_ms = 100.0;
+    // Falls back to timing.vision.stale_timeout_ms when omitted in YAML.
+    double vision_loss_release_ms = 400.0;
     std::string on_vision_loss = "hold_and_cease_fire";
     std::string on_imu_stale = "release_control";
     std::string on_nan_or_timeout = "release_control";
@@ -365,10 +370,17 @@ struct RuntimeConfig {
     std::string device = "/dev/ttyACM0";
     int baudrate = 921600;
     double rx_timeout_ms = 20.0;
+    int protocol_version = 1;  // 1 = legacy v1 (default), 2 = CRC16 v2
+    double tx_yaw_sign = 1.0;
+    double tx_yaw_offset_rad = 0.0;
+    double tx_pitch_sign = 1.0;
+    double tx_pitch_offset_rad = 0.0;
   } comms;
 
   struct StateMachine {
     bool h_reset_on_target_switch = true;
+    double occlusion_hold_ms = 50.0;
+    double occlusion_coast_ms = 250.0;
     double h_reset_on_vision_loss_ms = 500.0;
     std::string cooldown_source = "host_steps";
   } state_machine;

@@ -1,6 +1,7 @@
 #include "telemetry/rerun_bridge.hpp"
 
 #include <arpa/inet.h>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -11,6 +12,7 @@
 #include <mutex>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <optional>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -19,8 +21,8 @@
 namespace real_telemetry {
 namespace {
 
-constexpr std::size_t kFrameQueueCapacity = 256;
-constexpr std::size_t kImageQueueCapacity = 2;
+constexpr std::size_t kFrameQueueCapacity = 2;
+constexpr std::size_t kImageChannelCount = 2;
 
 struct ImageMessage {
   uint8_t channel = kRerunChanRawImage;
@@ -34,7 +36,9 @@ struct RerunBridge::Impl {
   mutable std::mutex mutex;
   std::condition_variable cv;
   std::deque<real_aim::BlackBoxFrame> frames;
-  std::deque<ImageMessage> images;
+  // Per-channel latest-image overwrite slots: raw=0, detected=1.  Each channel
+  // keeps at most one latest image so one channel cannot evict the other.
+  std::array<std::optional<ImageMessage>, kImageChannelCount> images{};
 
   bool stop_requested = false;
   std::atomic<bool> running{false};
@@ -104,6 +108,10 @@ struct RerunBridge::Impl {
   }
 
   void worker_loop() {
+    // Round-robin: after sending a frame prefer an image, and vice versa, so
+    // neither large multi-chunk images nor status frames can starve the other.
+    bool prefer_image = false;
+    int next_image_channel = 0;
     for (;;) {
       real_aim::BlackBoxFrame frame{};
       bool has_frame = false;
@@ -112,18 +120,43 @@ struct RerunBridge::Impl {
       {
         std::unique_lock<std::mutex> lock(mutex);
         cv.wait_for(lock, std::chrono::milliseconds(5), [this] {
-          return stop_requested || !frames.empty() || !images.empty();
+          if (stop_requested || !frames.empty()) return true;
+          for (const auto& slot : images) {
+            if (slot.has_value()) return true;
+          }
+          return false;
         });
-        if (!frames.empty()) {
+        auto take_frame = [this, &frame]() -> bool {
+          if (frames.empty()) return false;
           frame = frames.front();
           frames.pop_front();
-          has_frame = true;
-        } else if (!images.empty()) {
-          image = std::move(images.front());
-          images.pop_front();
-          has_image = true;
-        } else if (stop_requested) {
-          break;
+          return true;
+        };
+        auto take_image = [this, &image, &next_image_channel]() -> bool {
+          const std::size_t start =
+              static_cast<std::size_t>(next_image_channel) % kImageChannelCount;
+          for (std::size_t j = 0; j < kImageChannelCount; ++j) {
+            const std::size_t ch = (start + j) % kImageChannelCount;
+            if (images[ch].has_value()) {
+              image = std::move(*images[ch]);
+              images[ch].reset();
+              next_image_channel =
+                  static_cast<int>((ch + 1) % kImageChannelCount);
+              return true;
+            }
+          }
+          return false;
+        };
+        if (prefer_image) {
+          has_image = take_image();
+          if (!has_image) has_frame = take_frame();
+        } else {
+          has_frame = take_frame();
+          if (!has_frame) has_image = take_image();
+        }
+        if (!has_frame && !has_image) {
+          if (stop_requested) break;
+          continue;
         }
       }
       if (has_frame) {
@@ -138,6 +171,8 @@ struct RerunBridge::Impl {
           images_sent.fetch_add(1, std::memory_order_relaxed);
         }
       }
+      // Strict alternation whenever both kinds are available.
+      prefer_image = has_frame;
     }
   }
 };
@@ -182,7 +217,7 @@ bool RerunBridge::start(const std::string& host, uint16_t port) {
   {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->frames.clear();
-    impl_->images.clear();
+    for (auto& slot : impl_->images) slot.reset();
     impl_->stop_requested = false;
   }
   impl_->target_addr = target;
@@ -219,9 +254,15 @@ bool RerunBridge::is_running() const {
 void RerunBridge::push_frame(const real_aim::BlackBoxFrame& frame) {
   if (!impl_->running.load(std::memory_order_acquire)) return;
   {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    // Never block the 100 Hz main loop: if the worker holds the mutex, drop
+    // this frame immediately and account for it.
+    std::unique_lock<std::mutex> lock(impl_->mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+      impl_->dropped_packets.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
     if (impl_->stop_requested) return;
-    if (impl_->frames.size() >= kFrameQueueCapacity) {
+    while (impl_->frames.size() >= kFrameQueueCapacity) {
       impl_->frames.pop_front();
       impl_->dropped_packets.fetch_add(1, std::memory_order_relaxed);
     }
@@ -233,18 +274,27 @@ void RerunBridge::push_frame(const real_aim::BlackBoxFrame& frame) {
 void RerunBridge::push_image_jpeg(uint8_t channel, int64_t ts_ns,
                                   std::vector<uint8_t> jpeg_bytes) {
   if (!impl_->running.load(std::memory_order_acquire)) return;
+  if (channel >= kImageChannelCount) {
+    impl_->dropped_packets.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
   {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    // Non-blocking latest-frame overwrite slot per channel.
+    std::unique_lock<std::mutex> lock(impl_->mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+      impl_->dropped_packets.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
     if (impl_->stop_requested) return;
-    if (impl_->images.size() >= kImageQueueCapacity) {
-      impl_->images.pop_front();
+    auto& slot = impl_->images[channel];
+    if (slot.has_value()) {
       impl_->dropped_packets.fetch_add(1, std::memory_order_relaxed);
     }
     ImageMessage msg;
     msg.channel = channel;
     msg.ts_ns = ts_ns;
     msg.bytes = std::move(jpeg_bytes);
-    impl_->images.push_back(std::move(msg));
+    slot = std::move(msg);
   }
   impl_->cv.notify_one();
 }

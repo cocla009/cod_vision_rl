@@ -59,7 +59,7 @@ class RMAutoAimEnv:
         self.rew_cfg = train_cfg["rewards"]
 
         # Sub-modules
-        self.gimbal = DM4310GimbalSim(self.N, robot_cfg, self.dr_cfg, self.device)
+        self.gimbal = DM4310GimbalSim(self.N, robot_cfg, self.dr_cfg, self.device, dt=self.dt)
         self.arena = TargetAndEgoArena(self.N, robot_cfg, self.device)
         self.ballistics = BallisticsEngine(robot_cfg, self.device)
         self.vision = VirtualVisionPipeline(self.N, robot_cfg, self.dr_cfg, self.dt, self.device)
@@ -76,11 +76,15 @@ class RMAutoAimEnv:
         self.prev_action = torch.zeros((self.N, ACTION_DIM), device=self.device)
         self.prev2_action = torch.zeros((self.N, ACTION_DIM), device=self.device)
 
-        # Action latency ring buffer (2~12ms -> 1~2 steps)
-        self.act_buf_len = 3
-        self.act_delay_buf = torch.zeros((self.N, self.act_buf_len, 2), device=self.device)
-        self.act_buf_ptr = 0
-        self.act_delay_steps = torch.ones(self.N, dtype=torch.long, device=self.device)
+        # Action latency 1 ms sub-step ring buffer (supports 3~9 ms and any 0~40 ms delay).
+        # Ring length 64 >= max delay (40) + one control step (10) so slots read at delay
+        # never alias the slots being written in the current step.
+        self.act_buf_sub_len = 64
+        self.act_delay_sub_buf = torch.zeros((self.N, self.act_buf_sub_len, 2), device=self.device)
+        self.act_sub_ptr = 0
+        self.act_delay_substeps = torch.full((self.N,), self.substeps, dtype=torch.long, device=self.device)
+        # Backward-compatible coarse delay field (steps of 10 ms)
+        self.act_delay_steps = self.act_delay_substeps // self.substeps
 
         # Fire control state (strict 20 Hz ceiling + mechanical fire delay + v_prev update queue)
         self.fire_cooldown = torch.zeros(self.N, dtype=torch.long, device=self.device)
@@ -166,7 +170,9 @@ class RMAutoAimEnv:
         if dr.get("enabled", True) and dr_scale > 0.0:
             ad_lo, ad_hi = dr["action_delay_ms"]
             ad_ms = 0.5 * (ad_lo + ad_hi) + (torch.rand(n, device=dev) - 0.5) * (ad_hi - ad_lo) * dr_scale
-            self.act_delay_steps[env_ids] = torch.clamp(torch.round(ad_ms * 0.001 / self.dt).long(), 0, self.act_buf_len - 1)
+            # 1 ms resolution (0..40 ms), preserving sub-10ms communication delay exactly
+            self.act_delay_substeps[env_ids] = torch.clamp(torch.round(ad_ms).long(), 0, 40)
+            self.act_delay_steps[env_ids] = self.act_delay_substeps[env_ids] // self.substeps
 
             fd_lo, fd_hi = dr["fire_delay_ms"]
             fd_ms = 0.5 * (fd_lo + fd_hi) + (torch.rand(n, device=dev) - 0.5) * (fd_hi - fd_lo) * dr_scale
@@ -180,6 +186,8 @@ class RMAutoAimEnv:
             sp_d = 0.5 * (sp_lo + sp_hi) + (torch.rand(n, device=dev) - 0.5) * (sp_hi - sp_lo) * dr_scale
             self.spread_std_rad[env_ids] = torch.deg2rad(sp_d)
         else:
+            # Legacy no-DR fallback: 1 control step (10 ms) delay
+            self.act_delay_substeps[env_ids] = self.substeps
             self.act_delay_steps[env_ids] = 1
             self.fire_delay_s[env_ids] = 0.035
             self.k_drag[env_ids] = self.ballistics.k_drag_nom
@@ -190,8 +198,8 @@ class RMAutoAimEnv:
         self.fov_lost_steps[env_ids] = 0
         self.prev_action[env_ids] = 0.0
         self.prev2_action[env_ids] = 0.0
-        self.act_delay_buf[env_ids, :, 0] = self.gimbal.yaw[env_ids].unsqueeze(-1)
-        self.act_delay_buf[env_ids, :, 1] = self.gimbal.pitch[env_ids].unsqueeze(-1)
+        self.act_delay_sub_buf[env_ids, :, 0] = self.gimbal.yaw[env_ids].unsqueeze(-1)
+        self.act_delay_sub_buf[env_ids, :, 1] = self.gimbal.pitch[env_ids].unsqueeze(-1)
         self.fire_cooldown[env_ids] = 0
         self.v_prev[env_ids] = self.ballistics.v_min + torch.rand(n, device=dev) * (self.ballistics.v_max - self.ballistics.v_min)
         self.pending_v_timer[env_ids] = -1.0
@@ -365,12 +373,20 @@ class RMAutoAimEnv:
             self.arena.ego_pitch_tilt + self.gimbal.pitch_soft_max,
         )
 
-        self.act_buf_ptr = (self.act_buf_ptr + 1) % self.act_buf_len
-        self.act_delay_buf[:, self.act_buf_ptr, 0] = yaw_cmd_now
-        self.act_delay_buf[:, self.act_buf_ptr, 1] = pitch_cmd_now
-        read_act_idx = (self.act_buf_ptr - self.act_delay_steps) % self.act_buf_len
-        yaw_des = self.act_delay_buf[ar, read_act_idx, 0]
-        pitch_des = self.act_delay_buf[ar, read_act_idx, 1]
+        # Write the newly generated command into this step's 10 x 1 ms slots, then
+        # read per-substep delayed commands: at substep s (time t+s ms) the command
+        # generated at time (t+s - delay_ms) lives in slot (ptr + s - delay) mod L.
+        sub_idx = self.act_sub_ptr + torch.arange(self.substeps, device=dev)
+        write_idx = sub_idx % self.act_buf_sub_len
+        self.act_delay_sub_buf[:, write_idx, 0] = yaw_cmd_now.unsqueeze(-1)
+        self.act_delay_sub_buf[:, write_idx, 1] = pitch_cmd_now.unsqueeze(-1)
+        read_idx = (
+            sub_idx.unsqueeze(0) - self.act_delay_substeps.unsqueeze(1)
+        ) % self.act_buf_sub_len  # [N, substeps]
+        env_rows = ar.unsqueeze(1).expand_as(read_idx)
+        yaw_des = self.act_delay_sub_buf[env_rows, read_idx, 0]
+        pitch_des = self.act_delay_sub_buf[env_rows, read_idx, 1]
+        self.act_sub_ptr = (self.act_sub_ptr + self.substeps) % self.act_buf_sub_len
 
         # --- 2. Strict <= 20 Hz Fire Control Evaluation (before advancing arena, matching trigger instant) ---
         fire_ready = (self.fire_cooldown == 0)

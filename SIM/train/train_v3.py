@@ -28,6 +28,7 @@ from train.v3_losses import (
     compute_replay_hit_prob,
     extract_step_gt_labels,
 )
+from train.v3_ballistics_cfg import DEFAULT_BALLISTICS_CFG as _BALLISTICS_CFG
 from train.v3_networks import (
     ONNXDeployV3Actor,
     V3NeuralPhysicsPolicy,
@@ -804,6 +805,13 @@ def save_v3_checkpoint(
                 "use_fire_v41": policy.use_fire_v41,
                 "head_dropout": policy.head_dropout,
                 "dt_aim_ff": policy.dt_aim_ff,
+                "dt_aim_ff_yaw": getattr(policy, "dt_aim_ff_yaw", policy.dt_aim_ff),
+                "dt_aim_ff_pitch": getattr(policy, "dt_aim_ff_pitch", policy.dt_aim_ff),
+                "slow_w_max": getattr(policy, "slow_w_max", _BALLISTICS_CFG.slow_w_max),
+                "hyst_gain": getattr(policy, "hyst_gain", _BALLISTICS_CFG.hyst_gain),
+                "v_bullet_nom": getattr(policy, "v_bullet_nom", _BALLISTICS_CFG.v_bullet_nom),
+                "pitch_min_rad": getattr(policy, "pitch_min_rad", _BALLISTICS_CFG.pitch_min_rad),
+                "pitch_max_rad": getattr(policy, "pitch_max_rad", _BALLISTICS_CFG.pitch_max_rad),
             }
         )
     torch.save({"v3_cfg": cfg, "state_dict": policy.state_dict(), "meta": meta}, str(ckpt_path))

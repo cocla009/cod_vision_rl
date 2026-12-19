@@ -62,6 +62,10 @@ void SafetyGuard::reset() {
   has_last_cmd_ = false;
   last_cmd_yaw_rad_ = 0.0f;
   last_cmd_pitch_rad_ = 0.0f;
+  has_seen_valid_vision_ = false;
+  has_valid_exposure_ = false;
+  last_valid_exposure_ts_ns_ = 0;
+  last_valid_frame_seq_ = 0;
   has_vision_loss_start_ = false;
   vision_loss_start_ns_ = 0;
   // 20 Hz fire hard-lock history is intentionally preserved.
@@ -116,6 +120,18 @@ real_aim::GimbalCommand SafetyGuard::compute_command(const real_aim::PolicyOutpu
     return finish(make_release(), status);
   };
 
+  // Single-source vision age: only a newly validated exposure frame refreshes
+  // the clock. Repeated reads of the same frame (88 Hz vs 100 Hz loop) must
+  // not reset the timeout.
+  const bool valid_target_frame =
+      vis.frame_seq != 0 && vis.has_valid_target && vis.exposure_ts_ns > 0 &&
+      vis.locked_id != real_aim::ArmorName::NOT_ARMOR;
+  if (valid_target_frame && vis.frame_seq != last_valid_frame_seq_) {
+    last_valid_exposure_ts_ns_ = vis.exposure_ts_ns;
+    last_valid_frame_seq_ = vis.frame_seq;
+    has_valid_exposure_ = true;
+  }
+
   // Gate 1: NaN / Inf rejection.
   if (config_.safety.action.reject_on_nan) {
     const bool bad = !std::isfinite(out.infer_ms) || !action_finite(out) ||
@@ -155,22 +171,28 @@ real_aim::GimbalCommand SafetyGuard::compute_command(const real_aim::PolicyOutpu
     return degrade(config_.safety.watchdog.on_nan_or_timeout, GuardStatus::WATCHDOG_TIMEOUT);
   }
 
-  // Gate 5: sustained vision loss.
-  const int64_t vision_stale_ns = static_cast<int64_t>(
-      std::llround(config_.vision.timing_vision.stale_timeout_ms * 1e6));
+  // Gate 5: sustained vision loss measured from the last validated exposure.
+  const int64_t vision_release_ns = static_cast<int64_t>(
+      std::llround(std::max(0.0, config_.safety.watchdog.vision_loss_release_ms) * 1e6));
+  const bool exposure_too_old =
+      (now_ns - vis.exposure_ts_ns) >= vision_release_ns;
   const bool vision_lost_now =
-      (vis.frame_seq == 0) || (!vis.has_valid_target) ||
-      ((now_ns - vis.exposure_ts_ns) > vision_stale_ns);
+      (!valid_target_frame) || exposure_too_old;
   if (!vision_lost_now) {
+    has_seen_valid_vision_ = true;
     has_vision_loss_start_ = false;
     vision_loss_start_ns_ = 0;
+  } else if (!has_seen_valid_vision_ || !has_valid_exposure_) {
+    // Never acquired a valid target since startup/reset: release immediately
+    // instead of commanding during an initial dead-reckoning window.
+    return degrade("release_control", GuardStatus::VISION_LOSS_RELEASE);
   } else {
     if (!has_vision_loss_start_) {
       has_vision_loss_start_ = true;
-      vision_loss_start_ns_ = now_ns;
+      vision_loss_start_ns_ = last_valid_exposure_ts_ns_;
     }
-    const int64_t lost_duration_ns = now_ns - vision_loss_start_ns_;
-    if (lost_duration_ns >= vision_stale_ns) {
+    const int64_t elapsed_since_valid_ns = now_ns - last_valid_exposure_ts_ns_;
+    if (elapsed_since_valid_ns >= vision_release_ns) {
       if (config_.safety.watchdog.on_vision_loss == "release_control") {
         return degrade("release_control", GuardStatus::VISION_LOSS_RELEASE);
       }
@@ -222,8 +244,21 @@ real_aim::GimbalCommand SafetyGuard::compute_command(const real_aim::PolicyOutpu
   cmd.pitch_cmd_rad = pitch_cmd;
   cmd.fire = false;
 
+  // Independent fire gating: every condition must hold regardless of a
+  // negative fire_logit_threshold.
+  const int64_t vision_age_ns = now_ns - vis.exposure_ts_ns;
+  const int64_t fire_max_vision_age_ns = static_cast<int64_t>(
+      std::llround(std::max(0.0, config_.safety.fire.max_vision_age_ms) * 1e6));
+  const bool fire_vision_gate =
+      out.inference_valid && vis.has_valid_target && vis.frame_seq != 0 &&
+      vis.locked_id != real_aim::ArmorName::NOT_ARMOR &&
+      vision_age_ns <= fire_max_vision_age_ns && vision_age_ns >= -5'000'000LL;
+  const bool fire_color_gate =
+      state.enemy_color == real_aim::Color::RED || state.enemy_color == real_aim::Color::BLUE;
+
   // Fire interlocks.
-  if (config_.tunables.fire_control.enabled && out.fire_ready) {
+  if (config_.tunables.fire_control.enabled && out.fire_ready &&
+      fire_vision_gate && fire_color_gate) {
     double min_interval_ms = config_.safety.fire.min_interval_ms;
     if (config_.safety.fire.max_hz > 0.0) {
       min_interval_ms = std::max(min_interval_ms, 1000.0 / config_.safety.fire.max_hz);

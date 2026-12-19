@@ -431,6 +431,10 @@ void parse_vision_config(const YAML::Node& root, VisionConfig& cfg) {
     cfg.target_selection.enemy_color = get_opt<std::string>(sel, "enemy_color", "auto_from_referee");
     cfg.target_selection.priority_mode = get_opt<std::string>(sel, "priority_mode", "nearest_center");
     cfg.target_selection.lock_hold_ms = get_opt<double>(sel, "lock_hold_ms", 300.0);
+    cfg.target_selection.switch_after_missing_ms =
+        get_opt<double>(sel, "switch_after_missing_ms", 150.0);
+    cfg.target_selection.switch_confirm_frames =
+        get_opt<int>(sel, "switch_confirm_frames", 2);
     cfg.target_selection.max_plates_per_target = get_opt<int>(sel, "max_plates_per_target", 3);
   }
   cfg.target_selection.max_plates_per_target =
@@ -438,6 +442,11 @@ void parse_vision_config(const YAML::Node& root, VisionConfig& cfg) {
   if (cfg.target_selection.lock_hold_ms < 0.0) {
     cfg.target_selection.lock_hold_ms = 0.0;
   }
+  if (cfg.target_selection.switch_after_missing_ms < 0.0) {
+    cfg.target_selection.switch_after_missing_ms = 0.0;
+  }
+  cfg.target_selection.switch_confirm_frames =
+      std::max(1, cfg.target_selection.switch_confirm_frames);
 
   // Camera extrinsics
   const YAML::Node ext = root["extrinsics"];
@@ -773,6 +782,10 @@ CalibConfig load_calib_config(const std::string& yaml_path) {
   cfg.vision.vision_age_bias_ms = cfg.tunables.latency_trim.vision_age_bias_ms;
 
   // ---- safety ----
+  // Backward-compatible default: when safety.watchdog.vision_loss_release_ms is
+  // omitted in legacy YAML, inherit timing.vision.stale_timeout_ms.
+  cfg.safety.watchdog.vision_loss_release_ms =
+      cfg.vision.timing_vision.stale_timeout_ms;
   const YAML::Node safety = root["safety"];
   if (safety) {
     if (safety["pitch"] && safety["pitch"].IsMap()) {
@@ -789,6 +802,7 @@ CalibConfig load_calib_config(const std::string& yaml_path) {
       auto& f = cfg.safety.fire;
       f.max_hz = get_opt<double>(n, "max_hz", f.max_hz);
       f.min_interval_ms = get_opt<double>(n, "min_interval_ms", f.min_interval_ms);
+      f.max_vision_age_ms = get_opt<double>(n, "max_vision_age_ms", f.max_vision_age_ms);
     }
     if (safety["action"] && safety["action"].IsMap()) {
       const YAML::Node n = safety["action"];
@@ -811,6 +825,10 @@ CalibConfig load_calib_config(const std::string& yaml_path) {
       const YAML::Node n = safety["watchdog"];
       auto& w = cfg.safety.watchdog;
       w.timeout_ms = get_opt<double>(n, "timeout_ms", w.timeout_ms);
+      if (n["vision_loss_release_ms"] && !n["vision_loss_release_ms"].IsNull()) {
+        w.vision_loss_release_ms =
+            get_opt<double>(n, "vision_loss_release_ms", w.vision_loss_release_ms);
+      }
       w.on_vision_loss = get_opt<std::string>(n, "on_vision_loss", w.on_vision_loss);
       w.on_imu_stale = get_opt<std::string>(n, "on_imu_stale", w.on_imu_stale);
       w.on_nan_or_timeout = get_opt<std::string>(n, "on_nan_or_timeout", w.on_nan_or_timeout);
@@ -834,13 +852,36 @@ CalibConfig load_calib_config(const std::string& yaml_path) {
       c.device = get_opt<std::string>(n, "device", c.device);
       c.baudrate = get_opt<int>(n, "baudrate", c.baudrate);
       c.rx_timeout_ms = get_opt<double>(n, "rx_timeout_ms", c.rx_timeout_ms);
+      c.protocol_version = get_opt<int>(n, "protocol_version", c.protocol_version);
+      c.tx_yaw_sign = get_opt<double>(n, "tx_yaw_sign", c.tx_yaw_sign);
+      c.tx_yaw_offset_rad = get_opt<double>(n, "tx_yaw_offset_rad", c.tx_yaw_offset_rad);
+      c.tx_pitch_sign = get_opt<double>(n, "tx_pitch_sign", c.tx_pitch_sign);
+      c.tx_pitch_offset_rad = get_opt<double>(n, "tx_pitch_offset_rad", c.tx_pitch_offset_rad);
     }
     if (runtime["state_machine"] && runtime["state_machine"].IsMap()) {
       const YAML::Node n = runtime["state_machine"];
       auto& s = cfg.runtime.state_machine;
       s.h_reset_on_target_switch = get_opt<bool>(n, "h_reset_on_target_switch", s.h_reset_on_target_switch);
+      s.occlusion_hold_ms = get_opt<double>(n, "occlusion_hold_ms", s.occlusion_hold_ms);
+      s.occlusion_coast_ms = get_opt<double>(n, "occlusion_coast_ms", s.occlusion_coast_ms);
       s.h_reset_on_vision_loss_ms =
           get_opt<double>(n, "h_reset_on_vision_loss_ms", s.h_reset_on_vision_loss_ms);
+      if (!std::isfinite(s.h_reset_on_vision_loss_ms) || s.h_reset_on_vision_loss_ms < 0.0) {
+        s.h_reset_on_vision_loss_ms = 0.0;
+      }
+      if (!std::isfinite(s.occlusion_hold_ms) || s.occlusion_hold_ms < 0.0) {
+        s.occlusion_hold_ms = 0.0;
+      }
+      if (!std::isfinite(s.occlusion_coast_ms) ||
+          s.occlusion_coast_ms < s.occlusion_hold_ms) {
+        s.occlusion_coast_ms = s.occlusion_hold_ms;
+      }
+      if (s.occlusion_coast_ms > s.h_reset_on_vision_loss_ms) {
+        s.occlusion_coast_ms = s.h_reset_on_vision_loss_ms;
+      }
+      if (s.occlusion_hold_ms > s.h_reset_on_vision_loss_ms) {
+        s.occlusion_hold_ms = s.h_reset_on_vision_loss_ms;
+      }
       s.cooldown_source = get_opt<std::string>(n, "cooldown_source", s.cooldown_source);
     }
     if (runtime["blackbox_log"] && runtime["blackbox_log"].IsMap()) {

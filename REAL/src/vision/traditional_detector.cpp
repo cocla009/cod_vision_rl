@@ -60,6 +60,110 @@ bool endpoints_from_rect(const cv::RotatedRect& rect, cv::Point2f& top, cv::Poin
   return true;
 }
 
+// Intensity-weighted sub-pixel PCA on a 1-px dilated local mask of the contour.
+// Eliminates the 1-px integer quantization of cv::minAreaRect(contour) that
+// causes +/-10..20 deg PnP yaw flips on near-frontal armors at 2-4 m.
+bool refine_lightbar_subpixel_pca(const cv::Mat& gray_img,
+                                  const std::vector<cv::Point>& contour,
+                                  double binary_threshold,
+                                  cv::Point2f& center_out,
+                                  cv::Point2f& top_out,
+                                  cv::Point2f& bottom_out) {
+  if (gray_img.empty() || gray_img.type() != CV_8UC1 || contour.size() < 3) {
+    return false;
+  }
+  const cv::Rect bbox = cv::boundingRect(contour);
+  const int x0 = std::max(0, bbox.x - 1);
+  const int y0 = std::max(0, bbox.y - 1);
+  const int x1 = std::min(gray_img.cols, bbox.x + bbox.width + 1);
+  const int y1 = std::min(gray_img.rows, bbox.y + bbox.height + 1);
+  const int pw = x1 - x0;
+  const int ph = y1 - y0;
+  if (pw <= 0 || ph <= 0) {
+    return false;
+  }
+
+  cv::Mat local_mask(ph, pw, CV_8UC1, cv::Scalar(0));
+  std::vector<cv::Point> shifted;
+  shifted.reserve(contour.size());
+  for (const auto& pt : contour) {
+    shifted.emplace_back(pt.x - x0, pt.y - y0);
+  }
+  const std::vector<std::vector<cv::Point>> polys = {shifted};
+  cv::drawContours(local_mask, polys, 0, cv::Scalar(255), cv::FILLED);
+  cv::dilate(local_mask, local_mask, cv::Mat());  // 3x3 1-px dilation
+
+  const double w_floor = 0.5 * binary_threshold;
+  double w_sum = 0.0;
+  double mx = 0.0;
+  double my = 0.0;
+  for (int r = 0; r < ph; ++r) {
+    const uint8_t* mrow = local_mask.ptr<uint8_t>(r);
+    const uint8_t* grow = gray_img.ptr<uint8_t>(y0 + r);
+    const double py = static_cast<double>(y0 + r);
+    for (int c = 0; c < pw; ++c) {
+      if (mrow[c] == 0) continue;
+      const double w = static_cast<double>(grow[x0 + c]) - w_floor;
+      if (w <= 0.0) continue;
+      const double px = static_cast<double>(x0 + c);
+      w_sum += w;
+      mx += w * px;
+      my += w * py;
+    }
+  }
+  if (!(w_sum > 1e-6)) {
+    return false;
+  }
+  const double cx = mx / w_sum;
+  const double cy = my / w_sum;
+
+  double cxx = 0.0;
+  double cyy = 0.0;
+  double cxy = 0.0;
+  for (int r = 0; r < ph; ++r) {
+    const uint8_t* mrow = local_mask.ptr<uint8_t>(r);
+    const uint8_t* grow = gray_img.ptr<uint8_t>(y0 + r);
+    const double dy = static_cast<double>(y0 + r) - cy;
+    for (int c = 0; c < pw; ++c) {
+      if (mrow[c] == 0) continue;
+      const double w = static_cast<double>(grow[x0 + c]) - w_floor;
+      if (w <= 0.0) continue;
+      const double dx = static_cast<double>(x0 + c) - cx;
+      cxx += w * dx * dx;
+      cyy += w * dy * dy;
+      cxy += w * dx * dy;
+    }
+  }
+  cxx /= w_sum;
+  cyy /= w_sum;
+  cxy /= w_sum;
+
+  const double tr = cxx + cyy;
+  const double disc = std::sqrt(std::max(0.0, (cxx - cyy) * (cxx - cyy) + 4.0 * cxy * cxy));
+  const double lam_max = 0.5 * (tr + disc);
+  if (!(lam_max > 1e-6) || !std::isfinite(lam_max)) {
+    return false;
+  }
+  const double ang = 0.5 * std::atan2(2.0 * cxy, cxx - cyy);
+  double vx = std::cos(ang);
+  double vy = std::sin(ang);
+  if (vy < 0.0) {
+    vx = -vx;
+    vy = -vy;
+  }
+  const double half_len = 0.5 * std::sqrt(12.0 * lam_max);
+  if (!std::isfinite(half_len) || !(half_len > 1.0)) {
+    return false;
+  }
+
+  center_out = cv::Point2f(static_cast<float>(cx), static_cast<float>(cy));
+  top_out = cv::Point2f(static_cast<float>(cx - half_len * vx),
+                        static_cast<float>(cy - half_len * vy));
+  bottom_out = cv::Point2f(static_cast<float>(cx + half_len * vx),
+                           static_cast<float>(cy + half_len * vy));
+  return true;
+}
+
 }  // namespace
 
 TraditionalDetector::TraditionalDetector(const VisionConfig& config) : config_(config) {
@@ -359,9 +463,19 @@ bool TraditionalDetector::refine_armor_corners(Armor& armor, const cv::Mat& bgr)
     std::sort(corners.begin(), corners.end(),
               [](const cv::Point2f& a, const cv::Point2f& b) { return a.y < b.y; });
 
-    const cv::Point2f center = rect.center;
-    const cv::Point2f top = (corners[0] + corners[1]) * 0.5f;
-    const cv::Point2f bottom = (corners[2] + corners[3]) * 0.5f;
+    cv::Point2f center = rect.center;
+    cv::Point2f top = (corners[0] + corners[1]) * 0.5f;
+    cv::Point2f bottom = (corners[2] + corners[3]) * 0.5f;
+    cv::Point2f pca_center{};
+    cv::Point2f pca_top{};
+    cv::Point2f pca_bottom{};
+    if (refine_lightbar_subpixel_pca(gray_img, contour,
+                                     static_cast<double>(config_.detector.traditional.binary_threshold),
+                                     pca_center, pca_top, pca_bottom)) {
+      center = pca_center;
+      top = pca_top;
+      bottom = pca_bottom;
+    }
     const cv::Point2f top2bottom = bottom - top;
     const float width = static_cast<float>(cv::norm(corners[0] - corners[1]));
     const float length = static_cast<float>(cv::norm(top2bottom));

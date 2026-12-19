@@ -58,8 +58,23 @@ class PolicyRunner {
   bool has_seen_epoch_ = false;
 
   int64_t vision_loss_start_ns_ = 0;
+  bool has_seen_valid_target_ = false;
   bool has_vision_loss_start_ = false;
   bool loss_reset_done_ = false;
+
+  real_aim::VisionPacket last_valid_vis_{};
+  bool has_last_valid_vis_ = false;
+
+  // Blind-coast latch captured on the last valid inference tick.
+  bool has_blind_latch_ = false;
+  std::array<float, kEstPredDim> last_valid_est_pred_{};
+  int64_t last_valid_est_ts_ns_ = 0;
+  float last_valid_yaw_rad_ = 0.0f;
+  float last_valid_pitch_rad_ = 0.0f;
+  float last_aim_yaw_rad_ = 0.0f;
+  float last_aim_pitch_rad_ = 0.0f;
+
+  void clear_blind_latch();
 
   uint64_t hidden_reset_count_ = 0;
 };

@@ -2,10 +2,14 @@
 
 基于强化学习与神经物理融合模型（`Model A v4.1-fix`，78 维观测 / 685 维隐状态）的 RoboMaster 实机 C++17 自瞄部署工程。
 
-- 详细架构设计：[docs/SYSTEM_ARCHITECTURE.md](docs/SYSTEM_ARCHITECTURE.md)
-- 当前进度与实测记录：[docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)
-- 下位机控制算法规范：[docs/MCU_CONTROL_ALGORITHM_SPEC.md](docs/MCU_CONTROL_ALGORITHM_SPEC.md)
-- Rerun 可视化与 3D 建模设计：[docs/RERUN_VISUALIZATION_DESIGN.md](docs/RERUN_VISUALIZATION_DESIGN.md)
+- **AI 交接入口**：[AGENTS.md](AGENTS.md) ｜ [交接文档](project/agent/HANDOFF.md) ｜ [进度总览](project/agent/PROGRESS.md)
+- **人类阅读文档（`docs/` 精简 6 份）**：
+  1. [01_OVERALL_PLAN.md](docs/01_OVERALL_PLAN.md)（整体项目方案）
+  2. [02_MODULES_OVERVIEW.md](docs/02_MODULES_OVERVIEW.md)（所有模块汇总）
+  3. [03_DEV_WORKFLOW.md](docs/03_DEV_WORKFLOW.md)（整个项目开发流程）
+  4. [04_MY_FIELD_TODO.md](docs/04_MY_FIELD_TODO.md)（目前需要人工实操的事情）
+  5. [05_MCU_SYNC_SPEC.md](docs/05_MCU_SYNC_SPEC.md)（需要同步给下位机的总规格）
+  6. [06_AI_NEXT_TASKS.md](docs/06_AI_NEXT_TASKS.md)（交给下一个 AI 的任务清单）
 - 唯一配置与标定源：[configs/robot_calib.yaml](configs/robot_calib.yaml)
 
 ---
@@ -467,7 +471,7 @@ ctest --test-dir REAL/build --output-on-failure -V
 
 #### 5) Rerun 实时可视化与 3D 敌方建模调试（原图/识别图 + 实时曲线 + 3D 车体）
 
-详细设计见 [RERUN_VISUALIZATION_DESIGN.md](docs/RERUN_VISUALIZATION_DESIGN.md)。支持**局域网跨机实时查看**（笔记本看小电脑，非阻塞排空 UDP 队列防积压、支持滚动内存上限不越跑越卡）与 **`.bbx` 黑匣子离线全时间轴回放**：
+支持**局域网跨机实时查看**（笔记本看小电脑，非阻塞排空 UDP 队列防积压、支持滚动内存上限不越跑越卡）与 **`.bbx` 黑匣子离线全时间轴回放**：
 
 ```bash
 # 1) 在看图端（笔记本/桌面端）安装依赖

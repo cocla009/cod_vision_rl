@@ -21,6 +21,8 @@ struct BlackBoxFileHeader {
 };
 
 static_assert(sizeof(BlackBoxFileHeader) == 64, "BlackBoxFileHeader must be exactly 64 bytes");
+static_assert(sizeof(real_aim::PolicyOutput) == 84, "PolicyOutput must be exactly 84 bytes");
+static_assert(sizeof(real_aim::BlackBoxFrame) == 464, "BlackBoxFrame must be exactly 464 bytes");
 static_assert(std::is_trivially_copyable_v<real_aim::BlackBoxFrame>,
               "BlackBoxFrame must be trivially copyable for raw binary logging");
 

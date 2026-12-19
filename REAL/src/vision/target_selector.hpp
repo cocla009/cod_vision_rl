@@ -42,6 +42,7 @@ class TargetSelector {
   ArmorName pick_new_target(const std::map<ArmorName, std::vector<std::size_t>>& groups,
                             const std::vector<Armor>& armors) const;
   void fill_class_info(ArmorName name, TargetSelectionResult& result) const;
+  void clear_switch_candidate();
 
   VisionConfig config_;
   bool use_color_filter_ = true;
@@ -50,6 +51,8 @@ class TargetSelector {
   ArmorName locked_id_ = ArmorName::NOT_ARMOR;
   int64_t last_seen_ts_ns_ = 0;
   uint64_t target_epoch_ = 0;
+  ArmorName switch_candidate_ = ArmorName::NOT_ARMOR;
+  int switch_candidate_frames_ = 0;
 };
 
 }  // namespace real_vision

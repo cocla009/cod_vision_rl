@@ -19,8 +19,8 @@ import torch
 import torch.nn.functional as F
 
 from sim.math_utils import wrap_angle
+from train.v3_ballistics_cfg import COS_INC_65, DEFAULT_BALLISTICS_CFG as _BALLISTICS_CFG
 from train.v3_networks import (
-    COS_INC_65,
     V3NeuralPhysicsPolicy,
     V3PureNeural4PlatePolicy,
     predict_4plates_in_level_frame,
@@ -245,6 +245,9 @@ def extract_step_gt_labels(
     use_singer_acc: bool = False,
     tau_singer: float = 0.18,
     dt_aim_ff: float = 0.0,
+    slow_w_max: float = _BALLISTICS_CFG.slow_w_max,
+    hyst_gain: float = _BALLISTICS_CFG.hyst_gain,
+    v_bullet_nom: float = _BALLISTICS_CFG.v_bullet_nom,
 ) -> dict[str, torch.Tensor]:
     """
     Snapshot exact privileged ground-truth labels at current policy step t (BEFORE env.step).
@@ -328,7 +331,7 @@ def extract_step_gt_labels(
         dz = rel_w[..., 2] + 0.5 * b.g * tof * tof
         el = torch.atan2(dz, hr)
         hf = torch.clamp(hr - b.muzzle_fwd_m * torch.cos(el), min=0.05)
-        vh = torch.clamp(24.5 * torch.cos(el), min=10.0)
+        vh = torch.clamp(v_bullet_nom * torch.cos(el), min=10.0)
         tof, _ = b._flight_time_and_drop(hf, vh, k_d)
 
     t_pred = tof + ff
@@ -351,7 +354,7 @@ def extract_step_gt_labels(
     in_dir = ap_w - (pivot_w + ego_vel_w * ff).unsqueeze(1)
     in_dir = in_dir / torch.clamp(torch.linalg.norm(in_dir, dim=-1, keepdim=True), min=1e-6)
     gt_cos_4 = (-in_dir * an_w).sum(dim=-1)
-    valid_face = gt_cos_4 > COS_INC_65
+    valid_face = gt_cos_4 > _BALLISTICS_CFG.cos_inc_65
 
     if beta_lookahead > 0.0:
         t_pred_f = tof + ff + dt_slew
@@ -374,10 +377,16 @@ def extract_step_gt_labels(
 
     ang_err_4 = torch.sqrt(gt_dyaw_4 * gt_dyaw_4 + gt_dpitch_4 * gt_dpitch_4 + 1e-10)
     if use_plate_hyst:
-        slow_w = torch.clamp(1.0 - omega_gt.abs() / 2.5, 0.0, 1.0).unsqueeze(-1)
+        slow_w = torch.clamp(1.0 - omega_gt.abs() / slow_w_max, 0.0, 1.0).unsqueeze(-1)
         if use_front_gate:
-            front_gate = torch.clamp((gt_cos_4 - 0.48) / 0.16, 0.0, 1.0)
-            hyst_bonus = 0.26 * slow_w * front_gate * torch.exp(-((ang_err_4 / 0.055) ** 2))
+            front_gate = torch.clamp(
+                (gt_cos_4 - _BALLISTICS_CFG.hyst_front_lo) / _BALLISTICS_CFG.hyst_front_span,
+                0.0,
+                1.0,
+            )
+            hyst_bonus = hyst_gain * slow_w * front_gate * torch.exp(
+                -((ang_err_4 / _BALLISTICS_CFG.hyst_ang_sigma) ** 2)
+            )
         else:
             hyst_bonus = 0.09 * slow_w * torch.exp(-((ang_err_4 / 0.045) ** 2))
         cost_4 = -cos_score + 0.04 * ang_err_4 - hyst_bonus + torch.where(valid_face, 0.0, 10.0)

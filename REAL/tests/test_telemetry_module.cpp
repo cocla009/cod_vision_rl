@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <arpa/inet.h>
@@ -233,6 +234,23 @@ bool test_disabled_silent_mode(const CalibConfig& base) {
   return true;
 }
 
+// push_frame/push_image_jpeg are intentionally non-blocking: if the worker
+// briefly holds the mutex, the push is dropped and counted.  Tests that need
+// exact delivery retry until a push is accepted while verifying that every
+// rejected attempt was counted in dropped_packets.
+template <typename PushFn>
+bool push_until_accepted(real_telemetry::RerunBridge& bridge, PushFn push,
+                         int* retry_count = nullptr) {
+  for (int attempt = 0; attempt < 1000; ++attempt) {
+    const uint64_t before = bridge.stats().dropped_packets;
+    push();
+    if (bridge.stats().dropped_packets == before) return true;
+    if (retry_count != nullptr) ++(*retry_count);
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+  }
+  return false;
+}
+
 bool test_rerun_bridge_udp_loopback(const CalibConfig&) {
   const int recv_fd = ::socket(AF_INET, SOCK_DGRAM, 0);
   CHECK(recv_fd >= 0);
@@ -276,8 +294,16 @@ bool test_rerun_bridge_udp_loopback(const CalibConfig&) {
     jpeg[i] = static_cast<uint8_t>((i * 7 + 3) & 0xFF);
   }
   const int64_t img_ts = 987654321LL;
-  bridge.push_frame(frame);
-  bridge.push_image_jpeg(real_telemetry::kRerunChanDetectedImage, img_ts, jpeg);
+  int push_retries = 0;
+  CHECK(push_until_accepted(bridge, [&]() { bridge.push_frame(frame); },
+                            &push_retries));
+  CHECK(push_until_accepted(
+      bridge,
+      [&]() {
+        bridge.push_image_jpeg(real_telemetry::kRerunChanDetectedImage, img_ts,
+                               jpeg);
+      },
+      &push_retries));
 
   bool got_frame = false;
   real_aim::BlackBoxFrame got{};
@@ -343,8 +369,178 @@ bool test_rerun_bridge_udp_loopback(const CalibConfig&) {
   CHECK(stats.frames_sent == 1);
   CHECK(stats.images_sent == 1);
   CHECK(stats.udp_packets_sent == 4);
-  CHECK(stats.dropped_packets == 0);
+  CHECK(stats.dropped_packets == static_cast<uint64_t>(push_retries));
   CHECK(stats.send_errors == 0);
+  return true;
+}
+
+int bind_loopback_udp(uint16_t& port) {
+  const int recv_fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+  if (recv_fd < 0) return -1;
+  int rcvbuf = 4 * 1024 * 1024;
+  (void)::setsockopt(recv_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+  sockaddr_in bind_addr{};
+  bind_addr.sin_family = AF_INET;
+  bind_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  bind_addr.sin_port = 0;
+  if (::bind(recv_fd, reinterpret_cast<sockaddr*>(&bind_addr), sizeof(bind_addr)) != 0) {
+    ::close(recv_fd);
+    return -1;
+  }
+  socklen_t addr_len = sizeof(bind_addr);
+  if (::getsockname(recv_fd, reinterpret_cast<sockaddr*>(&bind_addr), &addr_len) != 0) {
+    ::close(recv_fd);
+    return -1;
+  }
+  port = ntohs(bind_addr.sin_port);
+  if (port == 0) {
+    ::close(recv_fd);
+    return -1;
+  }
+  timeval tv{};
+  tv.tv_sec = 2;
+  tv.tv_usec = 0;
+  if (::setsockopt(recv_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) {
+    ::close(recv_fd);
+    return -1;
+  }
+  return recv_fd;
+}
+
+bool test_rerun_bridge_overwrite_queue(const CalibConfig&) {
+  uint16_t port = 0;
+  const int recv_fd = bind_loopback_udp(port);
+  CHECK(recv_fd >= 0);
+
+  real_telemetry::RerunBridge bridge;
+  CHECK(bridge.start("127.0.0.1", port));
+
+  // Occupy the worker with a multi-chunk image so that the burst of frames
+  // below deterministically hits the overwrite slots (capacity 2).
+  std::vector<uint8_t> blocker(100 * real_telemetry::kRerunMaxChunkPayload, 0x5A);
+  CHECK(push_until_accepted(bridge, [&]() {
+    bridge.push_image_jpeg(real_telemetry::kRerunChanRawImage, 1, blocker);
+  }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  const uint64_t dropped_before_burst = bridge.stats().dropped_packets;
+
+  constexpr int kFrames = 1000;
+  for (int i = 0; i < kFrames; ++i) {
+    real_aim::BlackBoxFrame f{};
+    f.now_ns = static_cast<int64_t>(i);
+    f.vision.frame_seq = static_cast<uint64_t>(i + 1);
+    bridge.push_frame(f);
+  }
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < deadline) {
+    const real_telemetry::RerunBridgeStats st = bridge.stats();
+    const uint64_t burst_drops = st.dropped_packets - dropped_before_burst;
+    if (st.frames_sent + burst_drops >= static_cast<uint64_t>(kFrames)) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  bridge.stop();
+  ::close(recv_fd);
+
+  const real_telemetry::RerunBridgeStats stats = bridge.stats();
+  const uint64_t burst_drops = stats.dropped_packets - dropped_before_burst;
+  // Latest-frame overwrite keeps only the newest 2 slots; the burst of 1000
+  // must not accumulate a deep FIFO backlog.
+  CHECK(stats.frames_sent <= 8);
+  CHECK(burst_drops >= static_cast<uint64_t>(kFrames - 8));
+  CHECK(stats.frames_sent + burst_drops <= static_cast<uint64_t>(kFrames));
+  return true;
+}
+
+bool test_rerun_bridge_image_channel_slots(const CalibConfig&) {
+  uint16_t port = 0;
+  const int recv_fd = bind_loopback_udp(port);
+  CHECK(recv_fd >= 0);
+
+  real_telemetry::RerunBridge bridge;
+  CHECK(bridge.start("127.0.0.1", port));
+
+  // Blocker on raw channel: occupy the worker across several chunks.
+  std::vector<uint8_t> blocker(40 * real_telemetry::kRerunMaxChunkPayload, 0x11);
+  const int64_t blocker_ts = 100;
+  CHECK(push_until_accepted(bridge, [&]() {
+    bridge.push_image_jpeg(real_telemetry::kRerunChanRawImage, blocker_ts, blocker);
+  }));
+  // Wait for the first chunk of the blocker before enqueuing overwrite tests.
+  {
+    std::array<uint8_t, 2048> buf{};
+    const ssize_t n = ::recvfrom(recv_fd, buf.data(), buf.size(), 0, nullptr, nullptr);
+    CHECK(n >= static_cast<ssize_t>(sizeof(real_telemetry::RerunPacketHeader)));
+    real_telemetry::RerunPacketHeader hdr{};
+    std::memcpy(&hdr, buf.data(), sizeof(hdr));
+    CHECK(std::memcmp(hdr.magic, "RLRR", 4) == 0);
+    CHECK(hdr.msg_type == real_telemetry::kRerunMsgJpegImage);
+    CHECK(hdr.channel == real_telemetry::kRerunChanRawImage);
+    CHECK(hdr.ts_ns == blocker_ts);
+  }
+
+  auto make_img = [](uint8_t seed) {
+    std::vector<uint8_t> bytes(900);
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+      bytes[i] = static_cast<uint8_t>((i + seed * 31) & 0xFF);
+    }
+    return bytes;
+  };
+  const int64_t det_ts = 301;
+  const int64_t raw1_ts = 201;
+  const int64_t raw2_ts = 202;
+  CHECK(push_until_accepted(bridge, [&]() {
+    bridge.push_image_jpeg(real_telemetry::kRerunChanDetectedImage, det_ts,
+                           make_img(3));
+  }));
+  CHECK(push_until_accepted(bridge, [&]() {
+    bridge.push_image_jpeg(real_telemetry::kRerunChanRawImage, raw1_ts,
+                           make_img(1));
+  }));
+  const uint64_t dropped_before_overwrite = bridge.stats().dropped_packets;
+  bridge.push_image_jpeg(real_telemetry::kRerunChanRawImage, raw2_ts, make_img(2));
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (bridge.stats().images_sent >= 3) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  bridge.stop();
+
+  int total_packets = 1;  // blocker first chunk already consumed above
+  bool saw_det = false;
+  bool saw_raw2 = false;
+  bool saw_raw1 = false;
+  for (;;) {
+    std::array<uint8_t, 2048> buf{};
+    const ssize_t n =
+        ::recvfrom(recv_fd, buf.data(), buf.size(), MSG_DONTWAIT, nullptr, nullptr);
+    if (n < 0) break;
+    ++total_packets;
+    CHECK(n >= static_cast<ssize_t>(sizeof(real_telemetry::RerunPacketHeader)));
+    real_telemetry::RerunPacketHeader hdr{};
+    std::memcpy(&hdr, buf.data(), sizeof(hdr));
+    CHECK(std::memcmp(hdr.magic, "RLRR", 4) == 0);
+    if (hdr.msg_type != real_telemetry::kRerunMsgJpegImage) continue;
+    if (hdr.chunk_idx != 0) continue;
+    if (hdr.ts_ns == det_ts && hdr.channel == real_telemetry::kRerunChanDetectedImage) {
+      saw_det = true;
+    }
+    if (hdr.ts_ns == raw2_ts && hdr.channel == real_telemetry::kRerunChanRawImage) {
+      saw_raw2 = true;
+    }
+    if (hdr.ts_ns == raw1_ts && hdr.channel == real_telemetry::kRerunChanRawImage) {
+      saw_raw1 = true;
+    }
+  }
+  ::close(recv_fd);
+
+  const real_telemetry::RerunBridgeStats stats = bridge.stats();
+  CHECK(stats.images_sent == 3);   // blocker + latest raw + detected
+  CHECK(stats.dropped_packets == dropped_before_overwrite + 1);  // raw1 overwritten
+  CHECK(saw_det);
+  CHECK(saw_raw2);
+  CHECK(!saw_raw1);  // detected slot must not evict raw, raw must not evict detected
+  CHECK(total_packets == 40 + 2);  // blocker 40 chunks + 2 sent single-chunk images
   return true;
 }
 
@@ -369,6 +565,8 @@ int main(int argc, char** argv) {
       {"ring_overflow_stats", test_ring_overflow_and_stats},
       {"disabled_silent", test_disabled_silent_mode},
       {"rerun_bridge_loopback", test_rerun_bridge_udp_loopback},
+      {"rerun_bridge_overwrite_queue", test_rerun_bridge_overwrite_queue},
+      {"rerun_bridge_image_channel_slots", test_rerun_bridge_image_channel_slots},
   };
   int passed = 0;
   int total = 0;

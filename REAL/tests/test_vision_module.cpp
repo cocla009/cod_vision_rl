@@ -77,6 +77,29 @@ Eigen::Matrix3d tilted_orientation(double tilt_deg) {
   return R;
 }
 
+// Builds the same 15-degree-tilt armor orientation model used by ArmorSolver
+// for an arbitrary horizontal normal.
+Eigen::Matrix3d armor_orientation_from_nh(const Eigen::Vector3d& n_h,
+                                          double tilt_deg = 15.0) {
+  const Eigen::Vector3d nh = n_h.normalized();
+  const Eigen::Vector3d up(0.0, 0.0, 1.0);
+  const Eigen::Vector3d right = up.cross(nh).normalized();
+  const double a = tilt_deg * kPi / 180.0;
+  const Eigen::Vector3d n3d = std::cos(a) * nh + std::sin(a) * up;
+  const Eigen::Vector3d up3d = n3d.cross(right).normalized();
+  Eigen::Matrix3d R;
+  R.col(0) = right;
+  R.col(1) = up3d;
+  R.col(2) = n3d;
+  return R;
+}
+
+double horizontal_normal_yaw_deg(const Eigen::Vector3f& n_body) {
+  return std::atan2(static_cast<double>(n_body.y()),
+                    -static_cast<double>(n_body.x())) *
+         180.0 / kPi;
+}
+
 Armor make_synthetic_armor(const VisionConfig& cfg, const SyntheticArmorSpec& spec) {
   const CameraIntrinsics& intr = cfg.camera.intrinsics;
   const double half_w = cfg.armor_width(spec.type) * 0.5;
@@ -362,6 +385,90 @@ bool test_target_switch(const VisionConfig& cfg, const std::string& cfg_path) {
   return true;
 }
 
+bool test_color_switch_clears_lock_and_epoch(const VisionConfig& cfg, const std::string& cfg_path) {
+  VisionPipeline pipeline(cfg_path);
+  SyntheticArmorSpec spec;
+  spec.type = ArmorType::SMALL;
+  spec.name = ArmorName::THREE;
+  spec.R_body_armor = frontal_orientation();
+  spec.p_body_m = Eigen::Vector3d(2.0, 0.0, 0.0);
+
+  spec.color = Color::RED;
+  const Armor red_armor = make_synthetic_armor(cfg, spec);
+  spec.color = Color::BLUE;
+  const Armor blue_armor = make_synthetic_armor(cfg, spec);
+
+  const int64_t t0 = 1500000000LL;
+  const VisionPacket pkt_red = pipeline.process_detections({red_armor}, t0);
+  CHECK(pkt_red.has_valid_target, "red frame should lock red infantry");
+  CHECK(pkt_red.locked_id == ArmorName::THREE, "locked_id should be THREE");
+  CHECK(pkt_red.target_epoch == 1, "initial lock epoch should be 1");
+
+  // Switching enemy color atomically on the next pipeline run must clear the
+  // old lock and bump target_epoch even if the old-color target is still seen.
+  pipeline.set_enemy_color(Color::BLUE);
+  const VisionPacket pkt_after_switch =
+      pipeline.process_detections({red_armor}, t0 + 10000000LL);
+  CHECK(!pkt_after_switch.has_valid_target,
+        "old-color target must not be locked after color switch");
+  CHECK(pkt_after_switch.locked_id == ArmorName::NOT_ARMOR,
+        "lock must be cleared on enemy color change");
+  CHECK(pkt_after_switch.target_epoch == pkt_red.target_epoch + 1,
+        "target_epoch must increment on enemy color change");
+
+  const VisionPacket pkt_blue = pipeline.process_detections({blue_armor}, t0 + 20000000LL);
+  CHECK(pkt_blue.has_valid_target, "new-color frame should lock");
+  CHECK(pkt_blue.target_epoch > pkt_after_switch.target_epoch,
+        "locking new-color target must advance target_epoch");
+  std::cout << "[PASS] Test 6b color switch clears lock & increments target_epoch | "
+             "epoch " << pkt_red.target_epoch << "->" << pkt_after_switch.target_epoch
+             << "->" << pkt_blue.target_epoch << "\n";
+  return true;
+}
+
+bool test_early_target_switch(const VisionConfig& cfg, const std::string& cfg_path) {
+  VisionPipeline pipeline(cfg_path);
+  SyntheticArmorSpec infantry;
+  infantry.type = ArmorType::SMALL;
+  infantry.name = ArmorName::THREE;
+  infantry.R_body_armor = frontal_orientation();
+  infantry.p_body_m = Eigen::Vector3d(2.0, 0.0, 0.0);
+  const Armor inf_armor = make_synthetic_armor(cfg, infantry);
+
+  SyntheticArmorSpec hero;
+  hero.type = ArmorType::BIG;
+  hero.name = ArmorName::ONE;
+  hero.R_body_armor = frontal_orientation();
+  hero.p_body_m = Eigen::Vector3d(2.0, 0.0, 0.0);
+  const Armor hero_armor = make_synthetic_armor(cfg, hero);
+
+  const int64_t t0 = 1600000000LL;
+  const VisionPacket pkt1 = pipeline.process_detections({inf_armor}, t0);
+  CHECK(pkt1.has_valid_target && pkt1.locked_id == ArmorName::THREE &&
+            pkt1.target_epoch == 1,
+        "initial lock should be infantry epoch 1");
+
+  // Original target missing > switch_after_missing_ms (160 ms > 150 ms) and a
+  // new candidate appears once: confirmation frames (2) not reached yet.
+  const VisionPacket pkt_first =
+      pipeline.process_detections({hero_armor}, t0 + 160000000LL);
+  CHECK(!pkt_first.has_valid_target, "single candidate frame must still hold lock");
+  CHECK(pkt_first.locked_id == ArmorName::THREE, "locked_id must stay THREE on first frame");
+  CHECK(pkt_first.target_epoch == 1, "target_epoch must not change on first frame");
+
+  // Second consecutive frame of the same candidate: early switch occurs well
+  // before lock_hold_ms (170 ms < 300 ms).
+  const VisionPacket pkt_second =
+      pipeline.process_detections({hero_armor}, t0 + 170000000LL);
+  CHECK(pkt_second.has_valid_target, "second consecutive candidate frame must switch early");
+  CHECK(pkt_second.locked_id == ArmorName::ONE, "locked_id must switch to hero");
+  CHECK(pkt_second.target_epoch == 2, "target_epoch must increment on early switch");
+  CHECK(pkt_second.armor_size == 1.0f, "hero armor_size must be 1.0");
+  std::cout << "[PASS] Test 6c early target switch | missing 160/170 ms, confirm=2, "
+             "epoch 1->2\n";
+  return true;
+}
+
 bool test_degenerate_and_abnormal(const VisionConfig& cfg, const std::string& cfg_path) {
   VisionPipeline pipeline(cfg_path);
 
@@ -556,6 +663,226 @@ bool test_traditional_refine_subpixel_and_outlier_rejection(const VisionConfig& 
   return true;
 }
 
+bool test_pnp_prev_normal_hint_stability(const VisionConfig& cfg) {
+  ArmorSolver solver(cfg);
+  const Eigen::Vector3f g_body(0.0f, 0.0f, -1.0f);
+  auto make_pose_armor = [&](double yaw_deg) {
+    SyntheticArmorSpec spec;
+    spec.p_body_m = Eigen::Vector3d(2.0, 0.0, 0.0);
+    const double yaw = yaw_deg * kPi / 180.0;
+    const Eigen::Vector3d n_h(-std::cos(yaw), std::sin(yaw), 0.0);
+    spec.R_body_armor = armor_orientation_from_nh(n_h, 15.0);
+    spec.name = ArmorName::THREE;
+    return make_synthetic_armor(cfg, spec);
+  };
+
+  // Symmetric front-facing twin ambiguity: average the pixel projections of
+  // two model-consistent poses at +/-20 deg horizontal yaw.
+  const Armor plus = make_pose_armor(20.0);
+  const Armor minus = make_pose_armor(-20.0);
+  Armor ambiguous = plus;
+  for (std::size_t k = 0; k < 4; ++k) {
+    ambiguous.lightbar_pts_px[k] = cv::Point2f(
+        0.5f * (plus.lightbar_pts_px[k].x + minus.lightbar_pts_px[k].x),
+        0.5f * (plus.lightbar_pts_px[k].y + minus.lightbar_pts_px[k].y));
+  }
+
+  Armor a_no = ambiguous;
+  CHECK(solver.solve(a_no, g_body), "solver failed on ambiguous frontal armor");
+  CHECK(a_no.pnp_valid && a_no.cos_inc > 0.85f,
+        "ambiguous frontal target must be in the frontal cos_inc gate");
+
+  const double hint_ang = 20.0 * kPi / 180.0;
+  const Eigen::Vector3d hint_plus(-std::cos(hint_ang), std::sin(hint_ang), 0.0);
+  const Eigen::Vector3d hint_minus(-std::cos(hint_ang), -std::sin(hint_ang), 0.0);
+  Armor a_plus = ambiguous;
+  Armor a_minus = ambiguous;
+  CHECK(solver.solve(a_plus, g_body, &hint_plus),
+        "solver failed with +hint on frontal armor");
+  CHECK(solver.solve(a_minus, g_body, &hint_minus),
+        "solver failed with -hint on frontal armor");
+  const double yaw_no = horizontal_normal_yaw_deg(a_no.n_body);
+  const double yaw_plus = horizontal_normal_yaw_deg(a_plus.n_body);
+  const double yaw_minus = horizontal_normal_yaw_deg(a_minus.n_body);
+  CHECK(yaw_plus > 0.0, "positive hint must keep the same-side (+yaw) twin solution");
+  CHECK(yaw_minus < 0.0, "negative hint must keep the same-side (-yaw) twin solution");
+  CHECK(a_plus.n_body.cast<double>().normalized().dot(hint_plus) > 0.9,
+        "hinted positive solution must stay close to the hint");
+  CHECK(a_minus.n_body.cast<double>().normalized().dot(hint_minus) > 0.9,
+        "hinted negative solution must stay close to the hint");
+
+  // Invalid (zero) hint must be ignored.
+  const Eigen::Vector3d zero_hint = Eigen::Vector3d::Zero();
+  Armor a_zero = ambiguous;
+  CHECK(solver.solve(a_zero, g_body, &zero_hint), "solver failed with zero hint");
+  CHECK((a_zero.n_body - a_no.n_body).norm() < 1e-5f,
+        "zero hint must be ignored");
+
+  // Large off-axis angle (cos_inc <= 0.85): prior must stay inactive.
+  SyntheticArmorSpec off;
+  off.p_body_m = Eigen::Vector3d(2.0, 0.0, 0.0);
+  const double off_yaw = 45.0 * kPi / 180.0;
+  off.R_body_armor = armor_orientation_from_nh(
+      Eigen::Vector3d(-std::cos(off_yaw), std::sin(off_yaw), 0.0), 15.0);
+  off.name = ArmorName::THREE;
+  Armor off_base = make_synthetic_armor(cfg, off);
+  Armor off_no = off_base;
+  Armor off_hint = off_base;
+  CHECK(solver.solve(off_no, g_body), "solver failed on 45-deg armor");
+  CHECK(off_no.cos_inc <= 0.85f, "45-deg target must be outside frontal gate");
+  CHECK(solver.solve(off_hint, g_body, &hint_minus),
+        "solver failed on 45-deg armor with hint");
+  CHECK((off_hint.n_body - off_no.n_body).norm() < 1e-5f,
+        "temporal prior must be inactive outside the frontal zone");
+
+  std::cout << "[PASS] test_pnp_prev_normal_hint_stability | no_hint=" << yaw_no
+            << "deg hint+=" << yaw_plus << "deg hint-=" << yaw_minus
+            << "deg off_axis_diff=" << (off_hint.n_body - off_no.n_body).norm()
+            << "\n";
+  return true;
+}
+
+bool test_reset_lock_clears_lock_and_hint(const VisionConfig& cfg,
+                                          const std::string& cfg_path) {
+  VisionPipeline pipeline(cfg_path);
+  SyntheticArmorSpec spec;
+  spec.type = ArmorType::SMALL;
+  spec.name = ArmorName::THREE;
+  spec.R_body_armor = frontal_orientation();
+  spec.p_body_m = Eigen::Vector3d(2.0, 0.0, 0.0);
+  const Armor armor = make_synthetic_armor(cfg, spec);
+
+  const int64_t t0 = 2'500'000'000LL;
+  const VisionPacket pkt_lock = pipeline.process_detections({armor}, t0);
+  CHECK(pkt_lock.has_valid_target, "initial frame must lock target");
+  CHECK(pkt_lock.locked_id == ArmorName::THREE, "locked_id must be THREE");
+  CHECK(pkt_lock.target_epoch >= 1, "initial lock must have a valid target_epoch");
+
+  // Second same-target frame populates the prev_main_normal hint cache.
+  const VisionPacket pkt_hint =
+      pipeline.process_detections({armor}, t0 + 5'000'000LL);
+  CHECK(pkt_hint.has_valid_target, "second frame must keep the target lock");
+  CHECK(pkt_hint.target_epoch == pkt_lock.target_epoch,
+        "target_epoch must stay stable across same-target frames");
+
+  // reset_lock() only latches an atomic flag and must return immediately.
+  const auto call_start = std::chrono::steady_clock::now();
+  pipeline.reset_lock();
+  const auto call_end = std::chrono::steady_clock::now();
+  const double call_us =
+      std::chrono::duration<double, std::micro>(call_end - call_start).count();
+  CHECK(call_us < 5000.0, "reset_lock must be non-blocking (no process_mutex wait)");
+
+  // An empty frame after reset_lock must not hold the old lock and must carry
+  // a strictly newer target_epoch.
+  const VisionPacket pkt_empty =
+      pipeline.process_detections({}, t0 + 10'000'000LL);
+  CHECK(!pkt_empty.has_valid_target, "old lock must be cleared after reset_lock");
+  CHECK(pkt_empty.locked_id == ArmorName::NOT_ARMOR,
+        "locked_id must be NOT_ARMOR after reset_lock");
+  CHECK(pkt_empty.target_epoch > pkt_hint.target_epoch,
+        "reset_lock must advance target_epoch monotonically");
+  CHECK(plate_all_zero(pkt_empty.plates[0]),
+        "empty frame after reset_lock must zero plate slots");
+
+  // Re-locking the same target produces a fresh epoch for the new session.
+  const VisionPacket pkt_relock =
+      pipeline.process_detections({armor}, t0 + 20'000'000LL);
+  CHECK(pkt_relock.has_valid_target, "same target must re-lock after reset_lock");
+  CHECK(pkt_relock.locked_id == ArmorName::THREE,
+        "re-locked id must be THREE");
+  CHECK(pkt_relock.target_epoch > pkt_empty.target_epoch &&
+            pkt_relock.target_epoch > pkt_hint.target_epoch,
+        "re-lock after reset_lock must create a new target_epoch");
+
+  std::cout << "[PASS] test_reset_lock_clears_lock_and_hint | call_us=" << call_us
+            << " epoch " << pkt_lock.target_epoch << "->" << pkt_empty.target_epoch
+            << "->" << pkt_relock.target_epoch << "\n";
+  return true;
+}
+
+bool test_dual_plate_joint_constraint(const VisionConfig& cfg,
+                                      const std::string& cfg_path) {
+  const Eigen::Vector3f g_body(0.0f, 0.0f, -1.0f);
+  const Eigen::Vector3d n_intended(-1.0, 0.0, 0.0);
+  const Eigen::Vector3d nB_h(0.0, 1.0, 0.0);
+  ArmorSolver solver(cfg);
+
+  auto make_pose_armor = [&](const Eigen::Vector3d& p,
+                             const Eigen::Vector3d& n_h) {
+    SyntheticArmorSpec spec;
+    spec.p_body_m = p;
+    spec.R_body_armor = armor_orientation_from_nh(n_h, 15.0);
+    spec.type = ArmorType::SMALL;
+    spec.color = Color::RED;
+    spec.name = ArmorName::THREE;
+    return make_synthetic_armor(cfg, spec);
+  };
+
+  // Side plate B: accurate, cos_inc ~= 0.6, horizontal normal orthogonal to A.
+  Armor rawB = make_pose_armor(Eigen::Vector3d(1.6, -1.2, 0.0), nB_h);
+  Armor beforeB = rawB;
+  CHECK(solver.solve(beforeB, g_body), "solver failed on side plate B");
+  CHECK(beforeB.cos_inc > 0.5f && beforeB.cos_inc < 0.7f,
+        "side plate B cos_inc must be ~0.6");
+  CHECK(beforeB.n_body.cast<double>().normalized().dot(nB_h) > 0.999,
+        "side plate B normal must be solved accurately");
+
+  for (double pert_deg : {15.0, -15.0}) {
+    const double a = pert_deg * kPi / 180.0;
+    const Eigen::Vector3d nA_h(-std::cos(a), std::sin(a), 0.0);
+    Armor rawA = make_pose_armor(Eigen::Vector3d(2.0, 0.0, 0.0), nA_h);
+    Armor beforeA = rawA;
+    CHECK(solver.solve(beforeA, g_body), "solver failed on frontal plate A");
+    CHECK(beforeA.cos_inc > 0.95f, "frontal plate A cos_inc must be > 0.95");
+    const Eigen::Vector3d n_before =
+        beforeA.n_body.cast<double>().normalized();
+    const double err_before =
+        std::acos(std::clamp(n_before.dot(n_intended), -1.0, 1.0)) * 180.0 / kPi;
+    CHECK(err_before > 10.0 && err_before < 20.0,
+          "perturbed frontal plate A normal error must be ~15 deg");
+
+    VisionPipeline pipeline(cfg_path);
+    const VisionPacket pkt =
+        pipeline.process_detections({rawA, rawB}, 5'000'000'000LL);
+    CHECK(pkt.has_valid_target, "two-plate frame must lock a target");
+    CHECK(pkt.plates[0].is_valid() && pkt.plates[1].is_valid(),
+          "both same-ID top plates must be packed");
+    const Eigen::Vector3d n_after(
+        pkt.plates[0].pnp_rot6d[0], pkt.plates[0].pnp_rot6d[1],
+        pkt.plates[0].pnp_rot6d[2]);
+    const Eigen::Vector3d t_after(
+        pkt.plates[0].pnp_rot6d[3], pkt.plates[0].pnp_rot6d[4],
+        pkt.plates[0].pnp_rot6d[5]);
+    const double div = cfg.pnp_pos_div_m;
+    const Eigen::Vector3d p_after(
+        pkt.plates[0].pnp_pos_norm[0] * div,
+        pkt.plates[0].pnp_pos_norm[1] * div,
+        pkt.plates[0].pnp_pos_norm[2] * div);
+    const double err_after =
+        std::acos(std::clamp(n_after.normalized().dot(n_intended), -1.0, 1.0)) *
+        180.0 / kPi;
+    CHECK(err_after < err_before * 0.6,
+          "joint 90-deg constraint must significantly reduce A normal error");
+    CHECK(err_after < 6.0, "joint-constrained A normal error must be < 6 deg");
+    CHECK((p_after - beforeA.p_body_m.cast<double>()).norm() < 1e-4,
+          "joint constraint must keep A.p_body_m unchanged");
+    CHECK(std::abs(n_after.norm() - 1.0) < 1e-3,
+          "updated A normal must be unit length");
+    CHECK(std::abs(t_after.norm() - 1.0) < 1e-3,
+          "updated A tangent must be unit length");
+    CHECK(std::abs(n_after.normalized().dot(t_after.normalized())) < 1e-3,
+          "updated A normal and tangent must be orthogonal");
+    std::cout << "[INFO] joint constraint pert=" << pert_deg
+              << "deg err_before=" << err_before
+              << "deg err_after=" << err_after << "deg p_diff="
+              << (p_after - beforeA.p_body_m.cast<double>()).norm() << "m\n";
+  }
+  std::cout << "[PASS] test_dual_plate_joint_constraint | +/-15deg fused with "
+               "90-deg side plate, p_body preserved\n";
+  return true;
+}
+
 #ifdef REAL_HAVE_OPENVINO
 bool test_openvino_yolo_real_model(const VisionConfig& cfg) {
   YoloDetector detector;
@@ -727,9 +1054,14 @@ int main(int argc, char** argv) {
     ok = ok && test_top3_sorting(cfg, cfg_path);
     ok = ok && test_timestamps_and_latency(cfg, cfg_path);
     ok = ok && test_target_switch(cfg, cfg_path);
+    ok = ok && test_color_switch_clears_lock_and_epoch(cfg, cfg_path);
+    ok = ok && test_early_target_switch(cfg, cfg_path);
     ok = ok && test_degenerate_and_abnormal(cfg, cfg_path);
     ok = ok && test_pnp_1dof_yaw_no_mirror_flip(cfg);
     ok = ok && test_traditional_refine_subpixel_and_outlier_rejection(cfg);
+    ok = ok && test_pnp_prev_normal_hint_stability(cfg);
+    ok = ok && test_reset_lock_clears_lock_and_hint(cfg, cfg_path);
+    ok = ok && test_dual_plate_joint_constraint(cfg, cfg_path);
 #ifdef REAL_HAVE_OPENVINO
     ok = ok && test_openvino_yolo_real_model(cfg);
     ok = ok && test_classifier_tiny_resnet(cfg);

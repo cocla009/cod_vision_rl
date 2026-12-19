@@ -20,7 +20,10 @@ class ArmorSolver {
 
   // Solves one armor in-place. Returns false and clears all solved fields on
   // any degeneracy / non-finite input / visibility failure.
-  bool solve(Armor& armor, const Eigen::Vector3f& g_body) const;
+  // Optional prev_normal_hint: previous frame's horizontal board normal for
+  // the same locked target's main plate (used only near front-facing ambiguity).
+  bool solve(Armor& armor, const Eigen::Vector3f& g_body,
+             const Eigen::Vector3d* prev_normal_hint = nullptr) const;
 
   const VisionConfig& config() const { return config_; }
 

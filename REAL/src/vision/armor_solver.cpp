@@ -22,6 +22,9 @@ constexpr double kMinCameraDepthM = 0.20;
 constexpr double kMinPositiveDepthM = 0.25;
 constexpr double kMinNormalProjectionNorm = 1e-4;
 constexpr double kMinLightbarHalfVectorNorm = 1e-5;
+constexpr double kFrontalCosIncGate = 0.85;
+constexpr double kTemporalPriorWeight = 0.35;
+constexpr double kReprojTieTolPx = 0.8;
 
 bool all_finite(const std::array<cv::Point2f, 4>& pts) {
   for (const auto& p : pts) {
@@ -61,7 +64,8 @@ void clear_solution(Armor& armor) {
 
 ArmorSolver::ArmorSolver(const VisionConfig& config) : config_(config) {}
 
-bool ArmorSolver::solve(Armor& armor, const Eigen::Vector3f& g_body) const {
+bool ArmorSolver::solve(Armor& armor, const Eigen::Vector3f& g_body,
+                        const Eigen::Vector3d* prev_normal_hint) const {
   if (!all_finite(armor.lightbar_pts_px)) {
     clear_solution(armor);
     return false;
@@ -217,6 +221,41 @@ bool ArmorSolver::solve(Armor& armor, const Eigen::Vector3f& g_body) const {
   }
   const Eigen::Vector3d up_body = (-g).normalized();
 
+  // Optional temporal-continuity hint (previous main plate horizontal normal).
+  bool has_prev_normal_hint = false;
+  Eigen::Vector3d prev_n_h = Eigen::Vector3d::Zero();
+  if (prev_normal_hint != nullptr && finite_vec(*prev_normal_hint)) {
+    const double hint_norm = prev_normal_hint->norm();
+    if (std::isfinite(hint_norm) && hint_norm > 1e-6) {
+      const Eigen::Vector3d hint = *prev_normal_hint / hint_norm;
+      const Eigen::Vector3d hint_h = hint - hint.dot(up_body) * up_body;
+      if (hint_h.norm() >= kMinNormalProjectionNorm) {
+        prev_n_h = hint_h.normalized();
+        has_prev_normal_hint = true;
+      }
+    }
+  }
+  Eigen::Vector3d cam_comp = Eigen::Vector3d::Zero();
+  if (config_.camera_extrinsic.apply_model_cam_off_compensation) {
+    cam_comp = config_.camera_extrinsic.cam_off_true_m - config_.cam_off_pivot_m;
+  }
+  auto cos_inc_for = [&cam_comp](const Eigen::Vector3d& p_body_candidate,
+                                 const Eigen::Vector3d& n_h_candidate) -> double {
+    const Eigen::Vector3d p_fed = p_body_candidate + cam_comp;
+    const double p_norm = p_fed.norm();
+    if (!std::isfinite(p_norm) || p_norm < 1e-6) {
+      return -1.0;
+    }
+    return (-p_fed / p_norm).dot(n_h_candidate);
+  };
+  auto temporal_prior_cost = [&](const Eigen::Vector3d& n_h_candidate) -> double {
+    if (!has_prev_normal_hint) {
+      return 0.0;
+    }
+    const double dot = std::clamp(n_h_candidate.dot(prev_n_h), -1.0, 1.0);
+    return kTemporalPriorWeight * (1.0 - dot);
+  };
+
   struct Candidate {
     Eigen::Matrix3d R_body_armor = Eigen::Matrix3d::Identity();
     Eigen::Vector3d p_body = Eigen::Vector3d::Zero();
@@ -229,7 +268,6 @@ bool ArmorSolver::solve(Armor& armor, const Eigen::Vector3f& g_body) const {
     bool n_h_valid = false;
   };
 
-  Candidate best;
   std::vector<Candidate> candidates;
   const std::size_t n_cand = std::min(rvecs.size(), tvecs.size());
   for (std::size_t i = 0; i < n_cand; ++i) {
@@ -311,7 +349,6 @@ bool ArmorSolver::solve(Armor& armor, const Eigen::Vector3f& g_body) const {
     cand.R_body_armor = R_body_armor;
     cand.p_body = p_body;
     cand.reproj_err = err;
-    cand.score = err + 0.02 * (1.0 - up_align);
     cand.up_align = up_align;
     cand.t_cv_z = t_cv.z();
     cand.valid = (cos_raw > 0.0);
@@ -324,8 +361,29 @@ bool ArmorSolver::solve(Armor& armor, const Eigen::Vector3f& g_body) const {
       continue;
     }
     candidates.push_back(cand);
-    if (!best.valid || cand.score < best.score) {
-      best = cand;
+  }
+
+  Candidate best;
+  if (!candidates.empty()) {
+    double min_cand_err = std::numeric_limits<double>::infinity();
+    for (const auto& cand : candidates) {
+      if (cand.reproj_err < min_cand_err) {
+        min_cand_err = cand.reproj_err;
+      }
+    }
+    for (auto& cand : candidates) {
+      double score = cand.reproj_err + 0.02 * (1.0 - cand.up_align);
+      if (has_prev_normal_hint && cand.n_h_valid &&
+          (cand.reproj_err - min_cand_err) < kReprojTieTolPx) {
+        const double cos_inc_c = cos_inc_for(cand.p_body, cand.n_cand_h);
+        if (std::isfinite(cos_inc_c) && cos_inc_c > kFrontalCosIncGate) {
+          score += temporal_prior_cost(cand.n_cand_h);
+        }
+      }
+      cand.score = score;
+      if (!best.valid || cand.score < best.score) {
+        best = cand;
+      }
     }
   }
 
@@ -412,7 +470,7 @@ bool ArmorSolver::solve(Armor& armor, const Eigen::Vector3f& g_body) const {
   const double scan_step = 1.0 * kPi / 180.0;
   const double phi_start = phi_los - scan_half;
   std::array<double, kScanCount> errors{};
-  int best_i = -1;
+  std::array<double, kScanCount> costs{};
   double min_error = std::numeric_limits<double>::infinity();
   for (int i = 0; i < kScanCount; ++i) {
     const double phi = phi_start + static_cast<double>(i) * scan_step;
@@ -420,26 +478,66 @@ bool ArmorSolver::solve(Armor& armor, const Eigen::Vector3f& g_body) const {
     errors[static_cast<std::size_t>(i)] = e;
     if (e < min_error) {
       min_error = e;
+    }
+  }
+  if (!std::isfinite(min_error)) {
+    clear_solution(armor);
+    return false;
+  }
+  // Temporal-continuity prior is applied only near the frontal low-
+  // observability zone and only to solutions whose reprojection error is
+  // within kReprojTieTolPx of the geometry-only minimum.
+  const Eigen::Vector3d p_fed_scan = best.p_body + cam_comp;
+  const double p_fed_scan_norm = p_fed_scan.norm();
+  auto scan_cost = [&](double phi, double raw_err) -> double {
+    if (!std::isfinite(raw_err)) {
+      return raw_err;
+    }
+    if (!has_prev_normal_hint) {
+      return raw_err;
+    }
+    if (!((raw_err - min_error) < kReprojTieTolPx)) {
+      return raw_err;
+    }
+    if (!std::isfinite(p_fed_scan_norm) || p_fed_scan_norm < 1e-6) {
+      return raw_err;
+    }
+    const Eigen::Vector3d n_h = std::cos(phi) * e_x + std::sin(phi) * e_y;
+    const double cos_inc_phi = (-p_fed_scan / p_fed_scan_norm).dot(n_h);
+    if (!std::isfinite(cos_inc_phi) || cos_inc_phi <= kFrontalCosIncGate) {
+      return raw_err;
+    }
+    const double dot = std::clamp(n_h.dot(prev_n_h), -1.0, 1.0);
+    return raw_err + kTemporalPriorWeight * (1.0 - dot);
+  };
+  int best_i = -1;
+  double min_cost = std::numeric_limits<double>::infinity();
+  for (int i = 0; i < kScanCount; ++i) {
+    const double phi = phi_start + static_cast<double>(i) * scan_step;
+    const double c = scan_cost(phi, errors[static_cast<std::size_t>(i)]);
+    costs[static_cast<std::size_t>(i)] = c;
+    if (c < min_cost) {
+      min_cost = c;
       best_i = i;
     }
   }
-  if (best_i < 0 || !std::isfinite(min_error)) {
+  if (best_i < 0 || !std::isfinite(min_cost)) {
     clear_solution(armor);
     return false;
   }
 
   double phi_opt = phi_start + static_cast<double>(best_i) * scan_step;
   if (best_i > 0 && best_i < kScanCount - 1) {
-    const double em = errors[static_cast<std::size_t>(best_i - 1)];
-    const double e0 = errors[static_cast<std::size_t>(best_i)];
-    const double ep = errors[static_cast<std::size_t>(best_i + 1)];
+    const double em = costs[static_cast<std::size_t>(best_i - 1)];
+    const double e0 = costs[static_cast<std::size_t>(best_i)];
+    const double ep = costs[static_cast<std::size_t>(best_i + 1)];
     const double denom = 2.0 * (em - 2.0 * e0 + ep);
     if (std::isfinite(em) && std::isfinite(e0) && std::isfinite(ep) &&
         std::isfinite(denom) && denom > 1e-12) {
       const double delta = std::clamp((em - ep) / denom, -0.5, 0.5);
       const double phi_sub =
           phi_start + (static_cast<double>(best_i) + delta) * scan_step;
-      const double e_sub = eval_phi_l2(phi_sub);
+      const double e_sub = scan_cost(phi_sub, eval_phi_l2(phi_sub));
       if (std::isfinite(e_sub) && e_sub < e0) {
         phi_opt = phi_sub;
       }
@@ -465,8 +563,8 @@ bool ArmorSolver::solve(Armor& armor, const Eigen::Vector3f& g_body) const {
   // reprojection error and depth, prefer its p_body.
   const double max_mirror_angle = 20.0 * kPi / 180.0;
   const double depth_tol = 0.20 * std::max(t_cv_fixed.z(), 1.0);
-  const Candidate* chosen = nullptr;
-  double chosen_score = std::numeric_limits<double>::infinity();
+  std::vector<const Candidate*> eligible_candidates;
+  double min_eligible_err = std::numeric_limits<double>::infinity();
   for (const auto& cand : candidates) {
     if (!cand.valid || !cand.n_h_valid || cand.up_align <= 0.0) {
       continue;
@@ -479,7 +577,24 @@ bool ArmorSolver::solve(Armor& armor, const Eigen::Vector3f& g_body) const {
     if (std::abs(cand.t_cv_z - t_cv_fixed.z()) > depth_tol) {
       continue;
     }
-    const double score = cand.reproj_err + 0.02 * (1.0 - dot);
+    eligible_candidates.push_back(&cand);
+    if (cand.reproj_err < min_eligible_err) {
+      min_eligible_err = cand.reproj_err;
+    }
+  }
+  const Candidate* chosen = nullptr;
+  double chosen_score = std::numeric_limits<double>::infinity();
+  for (const Candidate* cp : eligible_candidates) {
+    const Candidate& cand = *cp;
+    const double dot = std::clamp(cand.n_cand_h.dot(n_body_opt), -1.0, 1.0);
+    double score = cand.reproj_err + 0.02 * (1.0 - dot);
+    if (has_prev_normal_hint &&
+        (cand.reproj_err - min_eligible_err) < kReprojTieTolPx) {
+      const double cos_inc_c = cos_inc_for(cand.p_body, cand.n_cand_h);
+      if (std::isfinite(cos_inc_c) && cos_inc_c > kFrontalCosIncGate) {
+        score += temporal_prior_cost(cand.n_cand_h);
+      }
+    }
     if (score < chosen_score) {
       chosen_score = score;
       chosen = &cand;

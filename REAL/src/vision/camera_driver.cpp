@@ -4,6 +4,7 @@
 #include <cmath>
 
 #ifdef REAL_ENABLE_HIK_CAMERA
+#include <opencv2/imgproc.hpp>
 #include "MvCameraControl.h"
 #endif
 
@@ -15,10 +16,11 @@ int64_t CameraDriver::steady_now_ns() {
 }
 
 int64_t CameraDriver::compute_exposure_ts_ns(int64_t raw_ts_ns, const TimingVisionConfig& timing) {
-  // raw_ts_ns is the caller-provided timestamp on the same monotonic clock.
-  //   exposure_center: raw_ts_ns already represents exposure-center time (reduces
-  //                    to now - exposure_ts with no extra offset).
-  //   capture_start:   raw_ts_ns is frame capture/callback time; shift back by half exposure.
+  // Unified output: exposure-center time on the host monotonic clock. Consumers
+  // (ObsAssembler / PnP / safety / blackbox) all treat exposure_ts_ns the same
+  // way and must NOT re-apply fallback offsets.
+  //   exposure_center: raw_ts_ns already represents exposure-center time.
+  //   capture_start:   raw_ts_ns is capture/callback time; shift back by half exposure.
   //   host_recv:       raw_ts_ns is host receive time; shift back by total estimated delay.
   if (timing.timestamp_source == "capture_start") {
     const double shift_ns = timing.fallback_exposure_half_ms * 1e6;
@@ -80,7 +82,7 @@ bool CameraDriver::open(const VisionConfig& config) {
   MV_CC_SetBoolValue(handle, "AcquisitionAutoExposure", config.camera.auto_exposure);
   MV_CC_SetFloatValue(handle, "ExposureTime", static_cast<float>(config.camera.exposure_us));
   MV_CC_SetFloatValue(handle, "Gain", static_cast<float>(config.camera.gain_db));
-  MV_CC_SetEnumValue(handle, "PixelFormat", PixelType_Gvsp_BGR8_Packed);
+  MV_CC_SetEnumValue(handle, "PixelFormat", PixelType_Gvsp_RGB8_Packed);
   if (MV_CC_StartGrabbing(handle) != MV_OK) {
     MV_CC_CloseDevice(handle);
     MV_CC_DestroyHandle(handle);
@@ -119,6 +121,10 @@ bool CameraDriver::grab(cv::Mat& bgr, int64_t& exposure_ts_ns) {
   if (MV_CC_GetImageBuffer(impl_->handle, &frame_out, 1000) != MV_OK) {
     return false;
   }
+  // Timestamp immediately after the frame leaves the driver, before any pixel
+  // format conversion / cvtColor work, so the raw stamp is not polluted by
+  // host-side processing latency.
+  const int64_t grab_ts_ns = steady_now_ns();
   const MV_FRAME_OUT_INFO_EX& info = frame_out.stFrameInfo;
   const int width = static_cast<int>(info.nWidth);
   const int height = static_cast<int>(info.nHeight);
@@ -126,29 +132,30 @@ bool CameraDriver::grab(cv::Mat& bgr, int64_t& exposure_ts_ns) {
     MV_CC_FreeImageBuffer(impl_->handle, &frame_out);
     return false;
   }
-  if (info.enPixelType == PixelType_Gvsp_BGR8_Packed) {
-    cv::Mat tmp(height, width, CV_8UC3, frame_out.pBufAddr);
-    bgr = tmp.clone();
+  if (info.enPixelType == PixelType_Gvsp_RGB8_Packed) {
+    cv::Mat rgb(height, width, CV_8UC3, frame_out.pBufAddr);
+    cv::cvtColor(rgb, bgr, cv::COLOR_RGB2BGR);
   } else {
-    // Request RGB->BGR conversion through MVS helper when camera outputs another format.
-    bgr.create(height, width, CV_8UC3);
+    // Convert via MVS to RGB8_Packed, then RGB->BGR via OpenCV to avoid MVS
+    // BGR8 channel-order quirks across Hikrobot camera models/SDK versions.
+    cv::Mat rgb(height, width, CV_8UC3);
     MV_CC_PIXEL_CONVERT_PARAM convert{};
     convert.nWidth = info.nWidth;
     convert.nHeight = info.nHeight;
     convert.pSrcData = frame_out.pBufAddr;
     convert.nSrcDataLen = info.nFrameLen;
     convert.enSrcPixelType = info.enPixelType;
-    convert.enDstPixelType = PixelType_Gvsp_BGR8_Packed;
-    convert.pDstBuffer = bgr.data;
-    convert.nDstBufferSize = static_cast<unsigned int>(bgr.total() * bgr.elemSize());
+    convert.enDstPixelType = PixelType_Gvsp_RGB8_Packed;
+    convert.pDstBuffer = rgb.data;
+    convert.nDstBufferSize = static_cast<unsigned int>(rgb.total() * rgb.elemSize());
     if (MV_CC_ConvertPixelType(impl_->handle, &convert) != MV_OK) {
       MV_CC_FreeImageBuffer(impl_->handle, &frame_out);
       return false;
     }
+    cv::cvtColor(rgb, bgr, cv::COLOR_RGB2BGR);
   }
-  const int64_t callback_ts_ns = steady_now_ns();
   MV_CC_FreeImageBuffer(impl_->handle, &frame_out);
-  exposure_ts_ns = compute_exposure_ts_ns(callback_ts_ns, impl_->timing);
+  exposure_ts_ns = compute_exposure_ts_ns(grab_ts_ns, impl_->timing);
   return true;
 #else
   (void)bgr;

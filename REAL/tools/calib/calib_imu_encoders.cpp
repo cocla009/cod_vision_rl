@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <Eigen/Dense>
+#include <Eigen/Geometry>
 
 #include "common/calib_config.hpp"
 #include "common/types.hpp"
@@ -182,19 +183,21 @@ class DemoTransport final : public real_comms::ByteTransport {
             std::clamp(static_cast<double>(frame_index - 150) / 99.0, 0.0, 1.0);
         pitch_rad = (18.0 * frac) * kPi / 180.0;
       }
-      // Quaternion R_world_from_imu = Rz(+yaw) * Ry(-pitch) so that the
-      // calibrated pitch_link body frame has +yaw CCW and +pitch UP with
-      // g_body = [-sin(pitch), 0, -cos(pitch)].
-      const double hy = 0.5 * yaw_rad;
-      const double hp = 0.5 * pitch_rad;
-      const double cy = std::cos(hy);
-      const double sy = std::sin(hy);
-      const double cp = std::cos(hp);
-      const double sp = std::sin(hp);
-      p.quat_wxyz[0] = static_cast<float>(cy * cp);
-      p.quat_wxyz[1] = static_cast<float>(sy * sp);
-      p.quat_wxyz[2] = static_cast<float>(-cy * sp);
-      p.quat_wxyz[3] = static_cast<float>(sy * cp);
+      // Calibrated pitch_link body frame has +yaw CCW and +pitch UP with
+      // g_body = [-sin(pitch), 0, -cos(pitch)]. The raw IMU orientation must
+      // include R_pitch_from_imu so that
+      // R_world_from_pitch = R_world_from_imu * R_pitch_from_imu^T.
+      const Eigen::Matrix3d R_world_from_pitch =
+          (Eigen::AngleAxisd(yaw_rad, Eigen::Vector3d::UnitZ()) *
+           Eigen::AngleAxisd(-pitch_rad, Eigen::Vector3d::UnitY()))
+              .toRotationMatrix();
+      const Eigen::Matrix3d R_world_from_imu =
+          R_world_from_pitch * R_pitch_from_imu_;
+      const Eigen::Quaterniond q(R_world_from_imu);
+      p.quat_wxyz[0] = static_cast<float>(q.w());
+      p.quat_wxyz[1] = static_cast<float>(q.x());
+      p.quat_wxyz[2] = static_cast<float>(q.y());
+      p.quat_wxyz[3] = static_cast<float>(q.z());
       p.yaw_imu_rad = static_cast<float>(yaw_rad);
       p.pitch_imu_rad = static_cast<float>(pitch_rad);
       // Inverse of SensorCalibrator encoder transform:
@@ -229,7 +232,8 @@ struct RawAccumulator {
   Eigen::Vector3d accel_sum = Eigen::Vector3d::Zero();
   double yaw_sin_sum = 0.0;
   double yaw_cos_sum = 0.0;
-  double pitch_enc_sum = 0.0;
+  double pitch_sin_sum = 0.0;
+  double pitch_cos_sum = 0.0;
   bool has_last = false;
   real_comms::McuToHostPayload last{};
 
@@ -253,7 +257,9 @@ struct RawAccumulator {
     const double yaw_enc_raw = static_cast<double>(p.yaw_enc_raw_rad);
     yaw_sin_sum += std::sin(yaw_enc_raw);
     yaw_cos_sum += std::cos(yaw_enc_raw);
-    pitch_enc_sum += static_cast<double>(p.pitch_enc_raw_rad);
+    const double pitch_enc_raw = static_cast<double>(p.pitch_enc_raw_rad);
+    pitch_sin_sum += std::sin(pitch_enc_raw);
+    pitch_cos_sum += std::cos(pitch_enc_raw);
     last = p;
     has_last = true;
   }
@@ -348,8 +354,10 @@ int run_check_signs_wizard(const Options& opts, const real_aim::CalibConfig& cfg
   bool has_prev = false;
   double prev_yaw_imu = 0.0;
   double prev_yaw_enc = 0.0;
+  double prev_pitch_enc = 0.0;
   double yaw_imu_unwrapped = 0.0;
   double yaw_enc_unwrapped = 0.0;
+  double pitch_enc_unwrapped = 0.0;
 
   uint64_t base_count = 0;
   double base_yaw_imu_sum = 0.0;
@@ -428,16 +436,21 @@ int run_check_signs_wizard(const Options& opts, const real_aim::CalibConfig& cfg
       if (!has_prev) {
         yaw_imu_unwrapped = static_cast<double>(state.yaw_imu_rad);
         yaw_enc_unwrapped = static_cast<double>(state.yaw_enc_rad);
+        pitch_enc_unwrapped = static_cast<double>(state.pitch_enc_rad);
         prev_yaw_imu = yaw_imu_unwrapped;
         prev_yaw_enc = yaw_enc_unwrapped;
+        prev_pitch_enc = pitch_enc_unwrapped;
         has_prev = true;
       } else {
         yaw_imu_unwrapped += wrap_pi_double(static_cast<double>(state.yaw_imu_rad) -
                                             prev_yaw_imu);
         yaw_enc_unwrapped += wrap_pi_double(static_cast<double>(state.yaw_enc_rad) -
                                             prev_yaw_enc);
+        pitch_enc_unwrapped += wrap_pi_double(static_cast<double>(state.pitch_enc_rad) -
+                                              prev_pitch_enc);
         prev_yaw_imu = static_cast<double>(state.yaw_imu_rad);
         prev_yaw_enc = static_cast<double>(state.yaw_enc_rad);
+        prev_pitch_enc = static_cast<double>(state.pitch_enc_rad);
       }
 
       const auto now = std::chrono::steady_clock::now();
@@ -451,7 +464,7 @@ int run_check_signs_wizard(const Options& opts, const real_aim::CalibConfig& cfg
         base_yaw_imu_sum += yaw_imu_unwrapped;
         base_pitch_imu_sum += static_cast<double>(state.pitch_imu_rad);
         base_yaw_enc_sum += yaw_enc_unwrapped;
-        base_pitch_enc_sum += static_cast<double>(state.pitch_enc_rad);
+        base_pitch_enc_sum += pitch_enc_unwrapped;
         base_g_body_sum += Eigen::Vector3d(state.g_body[0], state.g_body[1],
                                            state.g_body[2]);
         ++base_count;
@@ -513,7 +526,7 @@ int run_check_signs_wizard(const Options& opts, const real_aim::CalibConfig& cfg
         const double d_pitch_imu_deg =
             (static_cast<double>(state.pitch_imu_rad) - pitch_imu_0) * 180.0 / kPi;
         const double d_pitch_enc_deg =
-            (static_cast<double>(state.pitch_enc_rad) - pitch_enc_0) * 180.0 / kPi;
+            (pitch_enc_unwrapped - pitch_enc_0) * 180.0 / kPi;
         const double d_g_body_x = static_cast<double>(state.g_body[0]) - g_body_0.x();
         if (print_progress_due(now, last_progress)) {
           std::cout << "[Step 3/3] d_pitch_imu=" << d_pitch_imu_deg
@@ -719,9 +732,8 @@ int main(int argc, char** argv) {
       std::cerr << "No valid MCU_TO_HOST packets received\n";
       return 1;
     }
-    const double n = static_cast<double>(acc.count);
     const double yaw_zero = std::atan2(acc.yaw_sin_sum, acc.yaw_cos_sum);
-    const double pitch_zero = acc.pitch_enc_sum / n;
+    const double pitch_zero = std::atan2(acc.pitch_sin_sum, acc.pitch_cos_sum);
     std::cout << "mode: zero-offset samples=" << acc.count << "\n";
     std::cout << "raw_yaw_enc_mean_rad: " << yaw_zero << "\n";
     std::cout << "raw_pitch_enc_mean_rad: " << pitch_zero << "\n";

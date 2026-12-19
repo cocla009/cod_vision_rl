@@ -9,6 +9,9 @@
 #include <string>
 #include <vector>
 
+#include <Eigen/Dense>
+#include <Eigen/Geometry>
+
 #include "common/calib_config.hpp"
 #include "common/types.hpp"
 #include "policy/obs_assembler.hpp"
@@ -72,6 +75,8 @@ VisionPacket make_fresh_vision(int64_t now_ns, uint64_t frame_seq) {
 
 class MockPolicyBackend : public PolicyBackend {
  public:
+  MockPolicyBackend() { next_est_pred.fill(0.1f); }
+
   bool load(const CalibConfig&, std::string* error_msg) override {
     ++load_calls;
     if (error_msg) error_msg->clear();
@@ -90,7 +95,7 @@ class MockPolicyBackend : public PolicyBackend {
     last_obs = obs;
     last_h_in = h_in;
     action_mean = next_action;
-    est_pred.fill(0.1f);
+    est_pred = next_est_pred;
     h_out.fill(1.0f);
     if (nan_h_out) {
       h_out[3] = std::numeric_limits<float>::quiet_NaN();
@@ -107,12 +112,14 @@ class MockPolicyBackend : public PolicyBackend {
   int load_calls = 0;
   int infer_calls = 0;
   std::array<float, 3> next_action{{0.0f, 0.0f, 0.0f}};
+  std::array<float, 15> next_est_pred{};
   std::array<float, 78> last_obs{};
   std::array<float, 685> last_h_in{};
 };
 
 bool test_obs_assembly(const CalibConfig& base) {
   CalibConfig cfg = base;
+  cfg.tunables.latency_trim.vision_age_bias_ms = 0.0;
   auto mock = std::make_unique<MockPolicyBackend>();
   MockPolicyBackend* raw = mock.get();
   raw->next_action = {{0.5f, -0.25f, 1.5f}};
@@ -146,6 +153,7 @@ bool test_obs_assembly(const CalibConfig& base) {
 
   PolicyOutput out = runner.step(vis, st, now);
   CHECK(raw->infer_calls == 1);
+  CHECK(out.inference_valid);
   CHECK(out.fire_ready);
   CHECK(out.cooldown_steps == 0);
   CHECK(nearf(out.action_mean[0], 0.5f));
@@ -237,27 +245,33 @@ bool test_vision_age_and_stale(const CalibConfig& base) {
   obs = a_bias.assemble(vis, st, now, 0, 0, {{0.0f, 0.0f, 0.0f}});
   CHECK(nearf(obs[55], std::clamp((0.040f + 0.010f) / age_norm, 0.0f, 1.0f)));
 
-  // capture_start: raw + fallback_exposure_half_ms + bias
-  CalibConfig cfg_cap = base;
-  cfg_cap.vision.timing_vision.timestamp_source = "capture_start";
-  cfg_cap.vision.timing_vision.fallback_exposure_half_ms = 1.5;
-  cfg_cap.tunables.latency_trim.vision_age_bias_ms = 10.0;
-  ObsAssembler a_cap(cfg_cap);
-  obs = a_cap.assemble(vis, st, now, 0, 0, {{0.0f, 0.0f, 0.0f}});
-  CHECK(nearf(obs[55], std::clamp((0.040f + 0.0015f + 0.010f) / age_norm, 0.0f, 1.0f)));
+  // Unified exposure-center semantics: exposure_ts_ns is already aligned by
+  // CameraDriver for every timestamp_source; ObsAssembler must not re-apply
+  // fallback offsets (no double half-exposure, no constant host_recv age).
+  for (const char* source : {"exposure_center", "capture_start", "host_recv"}) {
+    CalibConfig cfg_src = base;
+    cfg_src.vision.timing_vision.timestamp_source = source;
+    cfg_src.vision.timing_vision.fallback_exposure_half_ms = 1.5;
+    cfg_src.vision.timing_vision.fallback_total_delay_ms = 21.5;
+    cfg_src.tunables.latency_trim.vision_age_bias_ms = 10.0;
+    ObsAssembler a_src(cfg_src);
+    VisionPacket v = vis;
+    v.exposure_ts_ns = now - 40'000'000LL;  // 40 ms age + 10 ms bias
+    CHECK(nearf(a_src.compute_vision_age_s(v, now), 0.050f, 1e-5f));
+    obs = a_src.assemble(v, st, now, 0, 0, {{0.0f, 0.0f, 0.0f}});
+    CHECK(nearf(obs[55], std::clamp((0.040f + 0.010f) / age_norm, 0.0f, 1.0f)));
 
-  // host_recv: fallback_total_delay_ms + bias, independent of exposure ts
-  CalibConfig cfg_host = base;
-  cfg_host.vision.timing_vision.timestamp_source = "host_recv";
-  cfg_host.vision.timing_vision.fallback_total_delay_ms = 21.5;
-  cfg_host.tunables.latency_trim.vision_age_bias_ms = 10.0;
-  ObsAssembler a_host(cfg_host);
-  VisionPacket vis_alt = vis;
-  vis_alt.exposure_ts_ns = now - 300'000'000LL;
-  obs = a_host.assemble(vis, st, now, 0, 0, {{0.0f, 0.0f, 0.0f}});
-  CHECK(nearf(obs[55], std::clamp((0.0215f + 0.010f) / age_norm, 0.0f, 1.0f)));
-  auto obs_alt = a_host.assemble(vis_alt, st, now, 0, 0, {{0.0f, 0.0f, 0.0f}});
-  CHECK(nearf(obs_alt[55], obs[55]));
+    // Holding the same frame: age grows naturally, including host_recv.
+    const float age_at_now = a_src.compute_vision_age_s(v, now);
+    const float age_held = a_src.compute_vision_age_s(v, now + 10'000'000LL);
+    CHECK(nearf(age_held, 0.060f, 1e-5f));
+    CHECK(age_held > age_at_now);
+
+    // Older exposure at the same now_ns -> larger age (not a fixed constant).
+    VisionPacket older = v;
+    older.exposure_ts_ns = now - 100'000'000LL;
+    CHECK(nearf(a_src.compute_vision_age_s(older, now), 0.110f, 1e-5f));
+  }
 
   // Age clamp at 1.0 without stale (300 ms < 500 ms)
   CalibConfig cfg_clamp = base;
@@ -308,11 +322,25 @@ bool test_hidden_reset(const CalibConfig& base) {
   CHECK(runner.is_ready());
 
   int64_t t = 3'000'000'000LL;
+  // Before any valid target is seen, inference is skipped and output stays zero.
+  VisionPacket empty_vis{};
+  empty_vis.frame_seq = 0;
+  empty_vis.exposure_ts_ns = 0;
+  empty_vis.has_valid_target = false;
+  RobotState st = make_state(t);
+  PolicyOutput idle_out = runner.step(empty_vis, st, t);
+  CHECK(raw->infer_calls == 0);
+  CHECK(!idle_out.inference_valid);
+  CHECK(nearf(idle_out.est_pred[0], 0.0f));
+  CHECK(nearf(idle_out.action_mean[0], 0.0f));
+
+  t += 10'000'000LL;
   VisionPacket vis = make_fresh_vision(t, 1);
   vis.target_epoch = 1;
   vis.has_valid_target = true;
-  RobotState st = make_state(t);
+  st = make_state(t);
   runner.step(vis, st, t);
+  CHECK(raw->infer_calls == 1);
   CHECK(nearf(raw->last_h_in[0], 0.0f));  // initial h_state zero
 
   // Next call observes previous h_out (all ones).
@@ -342,9 +370,12 @@ bool test_hidden_reset(const CalibConfig& base) {
   vis.frame_seq = 4;
   vis.exposure_ts_ns = t_loss;  // fresh timestamp but no valid target
   vis.has_valid_target = false;
+  vis.plates[0].clear();
   vis.target_epoch = 2;
   runner.step(vis, st, t_loss);
   CHECK(nearf(raw->last_h_in[0], 1.0f));  // h_state from previous h_out (ones)
+  CHECK(nearf(raw->last_obs[17], 1.0f));  // brief occlusion holds last valid plate
+  CHECK(nearf(raw->last_obs[54], 0.0f));  // is_new_frame=0 while holding
   CHECK(runner.hidden_reset_count() == count);
 
   const int64_t loss_offsets_ms[] = {50, 100, 150, 200, 250, 300, 350, 400, 450};
@@ -353,31 +384,40 @@ bool test_hidden_reset(const CalibConfig& base) {
     st = make_state(ts);
     runner.step(vis, st, ts);
     CHECK(nearf(raw->last_h_in[0], 1.0f));  // no reset yet
+    // Beyond the 50 ms hold window: coast/frozen stages no longer feed the
+    // last valid plate into the observation and skip ONNX inference.
+    CHECK(nearf(runner.last_obs()[17], 0.0f));
     CHECK(runner.hidden_reset_count() == count);
   }
 
-  // At exactly 500 ms -> reset exactly once.
+  // At exactly 500 ms -> reset once and skip inference (zero output, no drift).
+  const int calls_before_500 = raw->infer_calls;
   int64_t ts500 = t_loss + 500'000'000LL;
   st = make_state(ts500);
-  runner.step(vis, st, ts500);
-  CHECK(nearf(raw->last_h_in[0], 0.0f));
+  PolicyOutput out500 = runner.step(vis, st, ts500);
+  CHECK(raw->infer_calls == calls_before_500);
+  CHECK(!out500.inference_valid);
+  CHECK(nearf(out500.est_pred[0], 0.0f));
   CHECK(runner.hidden_reset_count() == count + 1);
   count = runner.hidden_reset_count();
 
-  // Further loss ticks do not reset again.
+  // Further loss ticks keep skipping inference and do not reset again.
   int64_t ts600 = t_loss + 600'000'000LL;
   st = make_state(ts600);
-  runner.step(vis, st, ts600);
-  CHECK(nearf(raw->last_h_in[0], 1.0f));
+  PolicyOutput out600 = runner.step(vis, st, ts600);
+  CHECK(raw->infer_calls == calls_before_500);
+  CHECK(!out600.inference_valid);
+  CHECK(nearf(out600.est_pred[0], 0.0f));
   CHECK(runner.hidden_reset_count() == count);
 
-  // Fresh valid target resets the loss timer; subsequent loss can reset again.
+  // Fresh valid target resumes inference with clean zeroed hidden state.
   int64_t t_fresh = t_loss + 610'000'000LL;
   VisionPacket fresh = make_fresh_vision(t_fresh, 5);
   fresh.target_epoch = 2;
   st = make_state(t_fresh);
   runner.step(fresh, st, t_fresh);
-  CHECK(nearf(raw->last_h_in[0], 1.0f));
+  CHECK(raw->infer_calls == calls_before_500 + 1);
+  CHECK(nearf(raw->last_h_in[0], 0.0f));
   CHECK(runner.hidden_reset_count() == count);
 
   int64_t t_loss2 = t_fresh + 10'000'000LL;
@@ -387,11 +427,254 @@ bool test_hidden_reset(const CalibConfig& base) {
   lost2.has_valid_target = false;
   st = make_state(t_loss2);
   runner.step(lost2, st, t_loss2);
+  const int calls_before_loss2_500 = raw->infer_calls;
   int64_t ts2 = t_loss2 + 500'000'000LL;
   st = make_state(ts2);
   runner.step(lost2, st, ts2);
-  CHECK(nearf(raw->last_h_in[0], 0.0f));
+  CHECK(raw->infer_calls == calls_before_loss2_500);
   CHECK(runner.hidden_reset_count() == count + 1);
+  return true;
+}
+
+bool test_occlusion_relay(const CalibConfig& base) {
+  constexpr double kPi = 3.14159265358979323846;
+  CalibConfig cfg = base;
+  cfg.tunables.latency_trim.vision_age_bias_ms = 0.0;
+  CHECK(std::abs(cfg.runtime.state_machine.occlusion_hold_ms - 50.0) < 1e-9);
+  CHECK(std::abs(cfg.runtime.state_machine.occlusion_coast_ms - 250.0) < 1e-9);
+  CHECK(std::abs(cfg.runtime.state_machine.h_reset_on_vision_loss_ms - 300.0) < 1e-9);
+
+  auto mock = std::make_unique<MockPolicyBackend>();
+  MockPolicyBackend* raw = mock.get();
+  raw->next_action = {{0.0f, 0.0f, 0.0f}};
+  raw->next_est_pred.fill(0.0f);
+  const double p_cx = 2.0;
+  const double p_cy = 0.0;
+  const double p_cz = 0.0;
+  const double v_x = 0.0;
+  const double v_y = 1.0;
+  const double v_z = 0.0;
+  raw->next_est_pred[0] = static_cast<float>(p_cx / 8.0);
+  raw->next_est_pred[1] = static_cast<float>(p_cy / 8.0);
+  raw->next_est_pred[2] = static_cast<float>(p_cz / 8.0);
+  raw->next_est_pred[3] = static_cast<float>(v_x / 4.0);
+  raw->next_est_pred[4] = static_cast<float>(v_y / 4.0);
+  raw->next_est_pred[5] = static_cast<float>(v_z / 4.0);
+  raw->next_est_pred[6] = 0.0f;
+  PolicyRunner runner(cfg, std::move(mock));
+  CHECK(runner.is_ready());
+
+  const double yaw_latched = 0.3;
+  const double pitch_latched = 0.1;
+  const int64_t t0 = 10'000'000'000LL;
+  RobotState st = make_state(t0);
+  VisionPacket vis = make_fresh_vision(t0, 1);
+  vis.exposure_ts_ns = t0;
+  vis.target_epoch = 1;
+  PolicyOutput out = runner.step(vis, st, t0);
+  CHECK(raw->infer_calls == 1);
+  CHECK(out.inference_valid);
+  CHECK(out.fire_ready);
+  CHECK(nearf(out.action_mean[0], 0.0f));
+  CHECK(nearf(out.action_mean[1], 0.0f));
+
+  VisionPacket lost = vis;
+  lost.frame_seq = 2;
+  lost.has_valid_target = false;
+  lost.plates[0].clear();
+  lost.exposure_ts_ns = t0 + 10'000'000LL;
+
+  // 0~50 ms: hold last valid vision frame, run ONNX hold_latched path.
+  int expected_infer_calls = 1;
+  float prev_age_norm = -1.0f;
+  for (int ms : {10, 30, 50}) {
+    const int64_t now = t0 + static_cast<int64_t>(ms) * 1'000'000LL;
+    st = make_state(now);
+    out = runner.step(lost, st, now);
+    ++expected_infer_calls;
+    CHECK(raw->infer_calls == expected_infer_calls);
+    CHECK(out.inference_valid);
+    CHECK(out.fire_ready);
+    CHECK(nearf(raw->last_obs[54], 0.0f));
+    const float age_norm = raw->last_obs[55];
+    CHECK(age_norm > prev_age_norm);
+    prev_age_norm = age_norm;
+  }
+  const int calls_after_hold = raw->infer_calls;
+
+  auto expected_coast_action = [&](double elapsed_ms, double cur_yaw,
+                                   double cur_pitch) {
+    const double tau = 0.15;
+    const double dt_coast = elapsed_ms * 1e-3;
+    const double dt_eff = tau * (1.0 - std::exp(-dt_coast / tau));
+    const Eigen::AngleAxisd yaw_rot(yaw_latched, Eigen::Vector3d::UnitZ());
+    const Eigen::AngleAxisd pitch_rot(-pitch_latched, Eigen::Vector3d::UnitY());
+    const Eigen::Matrix3d R = (yaw_rot * pitch_rot).toRotationMatrix();
+    const Eigen::Vector3d p0 = R * Eigen::Vector3d(p_cx, p_cy, p_cz);
+    const Eigen::Vector3d v0 = R * Eigen::Vector3d(v_x, v_y, v_z);
+    const double v_norm = v0.norm();
+    const double ratio = v_norm / 0.20;
+    const double w_v = std::clamp(ratio * ratio, 0.0, 1.0);
+    const Eigen::Vector3d p_pred = p0 + (w_v * v0) * dt_eff;
+    const double yaw_c = std::atan2(p_pred.y(), p_pred.x());
+    const double pitch_c =
+        std::atan2(p_pred.z(), std::hypot(p_pred.x(), p_pred.y()));
+    const double blend = std::clamp((elapsed_ms - 50.0) / 50.0, 0.0, 1.0);
+    const double w = 0.5 * (1.0 - std::cos(kPi * blend));
+    const double yaw_aim = yaw_latched + w * (yaw_c - yaw_latched);
+    const double pitch_aim = pitch_latched + w * (pitch_c - pitch_latched);
+    std::array<float, 2> res{};
+    res[0] = static_cast<float>(std::clamp((yaw_aim - cur_yaw) / 0.20, -1.0, 1.0));
+    res[1] =
+        static_cast<float>(std::clamp((pitch_aim - cur_pitch) / 0.15, -1.0, 1.0));
+    return res;
+  };
+
+  // 50~250 ms: bounded relative-decay blind coast, forced fire disable.
+  int64_t now = t0 + 60'000'000LL;
+  st = make_state(now);
+  out = runner.step(lost, st, now);
+  CHECK(raw->infer_calls == calls_after_hold);
+  CHECK(out.inference_valid);
+  CHECK(!out.fire_ready);
+  CHECK(out.action_mean[2] <= -0.9f);
+  CHECK(nearf(out.action_mean[2], -1.0f, 1e-6f));
+  auto exp60 = expected_coast_action(60.0, 0.3, 0.1);
+  CHECK(std::abs(out.action_mean[0] - exp60[0]) < 2e-3f);
+  CHECK(std::abs(out.action_mean[1] - exp60[1]) < 2e-3f);
+  // First coast tick is smoothly blended from the latched aim: no command step.
+  CHECK(std::abs(out.action_mean[0]) < 0.05f);
+  CHECK(std::abs(out.action_mean[1]) < 0.05f);
+  CHECK(runner.hidden_reset_count() == 0);
+
+  now = t0 + 140'000'000LL;
+  st = make_state(now);
+  out = runner.step(lost, st, now);
+  const float coast_act0_140 = out.action_mean[0];
+  CHECK(raw->infer_calls == calls_after_hold);
+  CHECK(out.inference_valid);
+  CHECK(!out.fire_ready);
+  CHECK(out.action_mean[2] <= -0.9f);
+
+  now = t0 + 150'000'000LL;
+  st = make_state(now);
+  out = runner.step(lost, st, now);
+  CHECK(raw->infer_calls == calls_after_hold);
+  CHECK(out.inference_valid);
+  CHECK(!out.fire_ready);
+  CHECK(out.action_mean[2] <= -0.9f);
+  auto exp150 = expected_coast_action(150.0, 0.3, 0.1);
+  CHECK(std::abs(out.action_mean[0] - exp150[0]) < 2e-3f);
+  CHECK(std::abs(out.action_mean[1] - exp150[1]) < 2e-3f);
+  CHECK(std::abs(out.action_mean[0]) > 0.1f);
+  CHECK(std::abs(out.action_mean[0] - coast_act0_140) < 0.05f);
+
+  // Coast upper bound 250 ms remains active; beyond it (still < reset) frozen.
+  now = t0 + 250'000'000LL;
+  st = make_state(now);
+  out = runner.step(lost, st, now);
+  CHECK(raw->infer_calls == calls_after_hold);
+  CHECK(out.inference_valid);
+  CHECK(!out.fire_ready);
+  CHECK(out.action_mean[2] <= -0.9f);
+  auto exp250 = expected_coast_action(250.0, 0.3, 0.1);
+  CHECK(std::abs(out.action_mean[0] - exp250[0]) < 2e-3f);
+  CHECK(std::abs(out.action_mean[1] - exp250[1]) < 2e-3f);
+
+  now = t0 + 290'000'000LL;
+  st = make_state(now);
+  out = runner.step(lost, st, now);
+  CHECK(raw->infer_calls == calls_after_hold);
+  CHECK(out.inference_valid);
+  CHECK(!out.fire_ready);
+  CHECK(out.action_mean[2] <= -0.9f);
+  CHECK(nearf(out.action_mean[0], 0.0f, 1e-4f));
+  CHECK(nearf(out.action_mean[1], 0.0f, 1e-4f));
+
+  // Re-acquire before reset: hidden state was not advanced during coast.
+  const int64_t t_fresh = t0 + 295'000'000LL;
+  VisionPacket fresh = make_fresh_vision(t_fresh, 3);
+  fresh.exposure_ts_ns = t_fresh;
+  fresh.target_epoch = 1;
+  st = make_state(t_fresh);
+  out = runner.step(fresh, st, t_fresh);
+  CHECK(raw->infer_calls == calls_after_hold + 1);
+  CHECK(out.inference_valid);
+  CHECK(nearf(raw->last_h_in[0], 1.0f));
+  CHECK(runner.hidden_reset_count() == 0);
+
+  // > h_reset_on_vision_loss_ms: clear hidden state + latches, skip inference.
+  VisionPacket lost2 = fresh;
+  lost2.frame_seq = 4;
+  lost2.has_valid_target = false;
+  lost2.plates[0].clear();
+  lost2.exposure_ts_ns = t_fresh;
+  const int64_t t_coast2 = t_fresh + 100'000'000LL;
+  out = runner.step(lost2, make_state(t_coast2), t_coast2);
+  CHECK(raw->infer_calls == calls_after_hold + 1);
+  CHECK(out.inference_valid);
+  CHECK(!out.fire_ready);
+  const int calls_before_reset = raw->infer_calls;
+  const int64_t t_reset = t_fresh + 310'000'000LL;
+  out = runner.step(lost2, make_state(t_reset), t_reset);
+  CHECK(raw->infer_calls == calls_before_reset);
+  CHECK(!out.inference_valid);
+  CHECK(runner.hidden_reset_count() == 1);
+  CHECK(nearf(out.action_mean[0], 0.0f));
+  CHECK(nearf(out.action_mean[1], 0.0f));
+  CHECK(nearf(out.action_mean[2], 0.0f));
+  CHECK(nearf(out.est_pred[0], 0.0f));
+
+  const int64_t t_reset2 = t_fresh + 320'000'000LL;
+  out = runner.step(lost2, make_state(t_reset2), t_reset2);
+  CHECK(!out.inference_valid);
+  CHECK(runner.hidden_reset_count() == 1);
+
+  const int64_t t_rec = t_fresh + 330'000'000LL;
+  VisionPacket fresh2 = make_fresh_vision(t_rec, 5);
+  fresh2.exposure_ts_ns = t_rec;
+  fresh2.target_epoch = 1;
+  out = runner.step(fresh2, make_state(t_rec), t_rec);
+  CHECK(raw->infer_calls == calls_before_reset + 1);
+  CHECK(out.inference_valid);
+  CHECK(nearf(raw->last_h_in[0], 0.0f));
+  CHECK(runner.hidden_reset_count() == 1);
+
+  // Rotating target (|omega| > 0.8 rad/s): freeze at latched inertial aim.
+  auto mock_rot = std::make_unique<MockPolicyBackend>();
+  MockPolicyBackend* raw_rot = mock_rot.get();
+  raw_rot->next_action = {{0.0f, 0.0f, 0.0f}};
+  raw_rot->next_est_pred.fill(0.0f);
+  raw_rot->next_est_pred[0] = static_cast<float>(p_cx / 8.0);
+  raw_rot->next_est_pred[4] = static_cast<float>(v_y / 4.0);
+  raw_rot->next_est_pred[6] = static_cast<float>(2.0 / 12.0);
+  PolicyRunner runner_rot(cfg, std::move(mock_rot));
+  CHECK(runner_rot.is_ready());
+  const int64_t t1 = 20'000'000'000LL;
+  st = make_state(t1);
+  VisionPacket vis1 = make_fresh_vision(t1, 1);
+  vis1.exposure_ts_ns = t1;
+  vis1.target_epoch = 1;
+  out = runner_rot.step(vis1, st, t1);
+  CHECK(out.inference_valid);
+  CHECK(raw_rot->infer_calls == 1);
+  VisionPacket lost_rot = vis1;
+  lost_rot.frame_seq = 2;
+  lost_rot.has_valid_target = false;
+  lost_rot.plates[0].clear();
+  lost_rot.exposure_ts_ns = t1;
+  const int calls_rot = raw_rot->infer_calls;
+  const int64_t now_rot = t1 + 150'000'000LL;
+  st = make_state(now_rot);
+  st.yaw_imu_rad = 0.34f;
+  st.pitch_imu_rad = 0.13f;
+  out = runner_rot.step(lost_rot, st, now_rot);
+  CHECK(raw_rot->infer_calls == calls_rot);
+  CHECK(out.inference_valid);
+  CHECK(!out.fire_ready);
+  CHECK(out.action_mean[2] <= -0.9f);
+  CHECK(nearf(out.action_mean[0], (0.3f - 0.34f) / 0.20f, 2e-3f));
+  CHECK(nearf(out.action_mean[1], (0.1f - 0.13f) / 0.15f, 2e-3f));
   return true;
 }
 
@@ -420,6 +703,7 @@ bool test_cooldown_and_prev_action(const CalibConfig& base) {
     const bool even = (i % 2 == 0);
     raw->next_action = {{0.5f, -0.25f, even ? 1.5f : -1.5f}};
     PolicyOutput out = runner.step(vis, st, t);
+    CHECK(out.inference_valid);
     const auto& obs = runner.last_obs();
     CHECK(nearf(obs[73], static_cast<float>(expected_ready[i])));
     CHECK(nearf(obs[74], expected_rem[i]));
@@ -487,7 +771,8 @@ bool test_nonfinite_protection(const CalibConfig& base) {
   CHECK(nearf(obs[76], 0.0f));
   CHECK(nearf(obs[77], 1.0f));
 
-  // Backend outputs with NaN hidden state: h_state must be cleared, raw action passes.
+  // Backend outputs with NaN hidden state: h_state must be cleared, tick output
+  // discarded (no corrupted action passthrough) and inference_valid=false.
   auto mock = std::make_unique<MockPolicyBackend>();
   MockPolicyBackend* raw = mock.get();
   raw->next_action = {{0.2f, 0.1f, 0.0f}};
@@ -499,9 +784,14 @@ bool test_nonfinite_protection(const CalibConfig& base) {
   VisionPacket ok_vis = make_fresh_vision(now, 1);
   ok_vis.target_epoch = 1;
   PolicyOutput out = runner.step(ok_vis, ok_state, now);
+  CHECK(!out.inference_valid);
+  CHECK(runner.hidden_reset_count() == 1);
   CHECK(std::isfinite(out.action_mean[0]));
   CHECK(std::isfinite(out.action_mean[1]));
   CHECK(std::isfinite(out.action_mean[2]));
+  CHECK(nearf(out.action_mean[0], 0.0f));
+  CHECK(nearf(out.action_mean[1], 0.0f));
+  CHECK(nearf(out.action_mean[2], 0.0f));
   const float finite_dummy = out.infer_ms;
   CHECK(std::isfinite(finite_dummy));
 
@@ -514,12 +804,15 @@ bool test_nonfinite_protection(const CalibConfig& base) {
   ok_vis.frame_seq = 2;
   ok_vis.exposure_ts_ns = now2 - 10'000'000LL;
   out = runner.step(ok_vis, ok_state, now2);
+  CHECK(!out.inference_valid);
+  CHECK(runner.hidden_reset_count() == 2);
   CHECK(std::isfinite(raw->last_h_in[0]));
   CHECK(std::isnan(raw->last_h_in[0]) == false);
   CHECK(nearf(raw->last_h_in[0], 0.0f));
   CHECK(nearf(raw->last_h_in[684], 0.0f));
-  // Raw action_mean with NaN is passed through untouched to control layer.
-  CHECK(std::isnan(out.action_mean[0]));
+  // Non-finite action must be discarded rather than passed through.
+  for (float a : out.action_mean) CHECK(std::isfinite(a));
+  for (float e : out.est_pred) CHECK(std::isfinite(e));
   for (float v : runner.last_obs()) CHECK(std::isfinite(v));
   return true;
 }
@@ -616,6 +909,7 @@ int main(int argc, char** argv) {
       {"obs_assembly", test_obs_assembly},
       {"vision_age_and_stale", test_vision_age_and_stale},
       {"hidden_reset", test_hidden_reset},
+      {"occlusion_relay", test_occlusion_relay},
       {"cooldown_and_prev_action", test_cooldown_and_prev_action},
       {"nonfinite_protection", test_nonfinite_protection},
       {"real_onnx", test_real_onnx},

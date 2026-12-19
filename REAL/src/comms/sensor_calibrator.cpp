@@ -93,7 +93,17 @@ float SensorCalibrator::last_valid_v_prev_ms() const {
 real_aim::RobotState SensorCalibrator::calibrate(const McuToHostPayload& raw, int64_t rx_ts_ns) {
   real_aim::RobotState state{};
   state.rx_ts_ns = rx_ts_ns;
-  state.enemy_color = (raw.enemy_color == 1u) ? real_aim::Color::BLUE : real_aim::Color::RED;
+  switch (raw.enemy_color) {
+    case 0u:
+      state.enemy_color = real_aim::Color::RED;
+      break;
+    case 1u:
+      state.enemy_color = real_aim::Color::BLUE;
+      break;
+    default:
+      state.enemy_color = real_aim::Color::EXTINGUISH;
+      break;
+  }
   state.aim_enabled = (raw.flags & kFlagAimEnabled) != 0u;
 
   // 1. IMU bias/scale removal and extrinsic rotation into pitch_link body.
@@ -179,8 +189,8 @@ real_aim::RobotState SensorCalibrator::calibrate(const McuToHostPayload& raw, in
   // 4. Encoder signs and zero offsets.
   const double yaw_enc = wrap_pi(yaw_sign_ *
                                  (static_cast<double>(raw.yaw_enc_raw_rad) - yaw_zero_offset_rad_));
-  const double pitch_enc =
-      pitch_sign_ * (static_cast<double>(raw.pitch_enc_raw_rad) - pitch_zero_offset_rad_);
+  const double pitch_enc = wrap_pi(
+      pitch_sign_ * (static_cast<double>(raw.pitch_enc_raw_rad) - pitch_zero_offset_rad_));
   state.yaw_enc_rad = static_cast<float>(yaw_enc);
   state.pitch_enc_rad = static_cast<float>(pitch_enc);
 

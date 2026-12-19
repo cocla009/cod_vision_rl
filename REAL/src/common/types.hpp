@@ -80,6 +80,7 @@ struct PolicyOutput {
   std::array<float, 15> est_pred{};
   float infer_ms = 0.0f;
   bool fire_ready = false;
+  bool inference_valid = false;
   int cooldown_steps = 0;
 };
 

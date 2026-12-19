@@ -17,7 +17,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+SIM_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(SIM_ROOT))
 
 import numpy as np
 import torch
@@ -84,9 +85,9 @@ def test_level_frame_identity() -> None:
 
 
 def test_gt_kinematics_and_ballistics_parity() -> None:
-    with open("configs/robot_config.yaml", encoding="utf-8") as f:
+    with open(SIM_ROOT / "configs/robot_config.yaml", encoding="utf-8") as f:
         robot_cfg = yaml.safe_load(f)
-    with open("configs/train_config.yaml", encoding="utf-8") as f:
+    with open(SIM_ROOT / "configs/train_config.yaml", encoding="utf-8") as f:
         train_cfg = yaml.safe_load(f)
 
     dev = torch.device("cpu")
@@ -134,9 +135,9 @@ def test_gt_kinematics_and_ballistics_parity() -> None:
 def test_models_bptt_and_onnx_export() -> None:
     torch.manual_seed(0)
     np.random.seed(0)
-    with open("configs/robot_config.yaml", encoding="utf-8") as f:
+    with open(SIM_ROOT / "configs/robot_config.yaml", encoding="utf-8") as f:
         robot_cfg = yaml.safe_load(f)
-    with open("configs/train_config.yaml", encoding="utf-8") as f:
+    with open(SIM_ROOT / "configs/train_config.yaml", encoding="utf-8") as f:
         train_cfg = yaml.safe_load(f)
 
     dev = torch.device("cpu")
@@ -1026,9 +1027,9 @@ def test_v40_precompute_parity_drift_and_backward_compat() -> None:
     import onnxruntime as ort
 
     torch.manual_seed(21)
-    with open("configs/robot_config.yaml", encoding="utf-8") as f:
+    with open(SIM_ROOT / "configs/robot_config.yaml", encoding="utf-8") as f:
         robot_cfg = yaml.safe_load(f)
-    with open("configs/train_config.yaml", encoding="utf-8") as f:
+    with open(SIM_ROOT / "configs/train_config.yaml", encoding="utf-8") as f:
         train_cfg = yaml.safe_load(f)
 
     dev = torch.device("cpu")
@@ -1083,7 +1084,7 @@ def test_v40_precompute_parity_drift_and_backward_compat() -> None:
         assert mean_ms < 1.5, f"V4.0 1T CPU latency too slow: mean={mean_ms:.3f}ms"
 
     # Backward compatibility check with archived V3.6 checkpoint if available
-    v36_pt = Path("runs/v3_model_a_v36/v3_final.pt")
+    v36_pt = SIM_ROOT / "runs/v3_model_a_v36/v3_final.pt"
     compat_str = "skipped(no_v36)"
     if v36_pt.exists():
         p36, _ = load_v3_checkpoint(v36_pt, dev)
@@ -1112,9 +1113,9 @@ def test_v41_kalman_prior_e2e_ball_and_cpu_latency() -> None:
     import onnxruntime as ort
 
     torch.manual_seed(31)
-    with open("configs/robot_config.yaml", encoding="utf-8") as f:
+    with open(SIM_ROOT / "configs/robot_config.yaml", encoding="utf-8") as f:
         robot_cfg = yaml.safe_load(f)
-    with open("configs/train_config.yaml", encoding="utf-8") as f:
+    with open(SIM_ROOT / "configs/train_config.yaml", encoding="utf-8") as f:
         train_cfg = yaml.safe_load(f)
 
     dev = torch.device("cpu")

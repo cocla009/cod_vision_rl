@@ -547,6 +547,22 @@ bool test_calibrator_encoders_and_v_prev(const CalibConfig& base) {
   return true;
 }
 
+bool test_calibrator_enemy_color_mapping(const CalibConfig& base) {
+  SensorCalibrator cal(base);
+  auto color_for = [&](uint8_t raw_color) {
+    McuToHostPayload p = make_payload();
+    p.enemy_color = raw_color;
+    p.flags = real_comms::kFlagAimEnabled | real_comms::kFlagImuValid;
+    return cal.calibrate(p, 100).enemy_color;
+  };
+  CHECK(color_for(0u) == real_aim::Color::RED);
+  CHECK(color_for(1u) == real_aim::Color::BLUE);
+  CHECK(color_for(2u) == real_aim::Color::EXTINGUISH);
+  CHECK(color_for(3u) == real_aim::Color::EXTINGUISH);
+  CHECK(color_for(255u) == real_aim::Color::EXTINGUISH);
+  return true;
+}
+
 bool test_comms_manager_loopback(const CalibConfig& base) {
   CalibConfig cfg = base;
   cfg.runtime.comms.rx_timeout_ms = 5.0;
@@ -627,6 +643,383 @@ bool test_comms_manager_loopback(const CalibConfig& base) {
   return true;
 }
 
+bool test_protocol_v2_codec_and_crc(const CalibConfig&) {
+  using real_comms::HostToMcuPayloadV2;
+  using real_comms::McuToHostPayloadV2;
+
+  const char* vector = "123456789";
+  CHECK(real_comms::crc16_ccitt(reinterpret_cast<const uint8_t*>(vector), 9) == 0x29B1u);
+  CHECK(real_comms::crc16_ccitt(nullptr, 0) == 0xFFFFu);
+
+  CHECK(sizeof(HostToMcuPayloadV2) == 28);
+  CHECK(sizeof(McuToHostPayloadV2) == 84);
+  CHECK(real_comms::kHostToMcuPayloadV2Size == 28);
+  CHECK(real_comms::kMcuToHostPayloadV2Size == 84);
+  CHECK(real_comms::kHostToMcuFrameV2Size == 34);
+  CHECK(real_comms::kMcuToHostFrameV2Size == 90);
+
+  HostToMcuPayloadV2 tx{};
+  tx.seq = 0x1234;
+  tx.control_active = 1;
+  tx.fire = 1;
+  tx.flags = real_comms::kHostFlagFfValid | real_comms::kHostFlagFireEdge;
+  tx.reserved = 0;
+  tx.fire_req_id = 0xBEEF;
+  tx.yaw_cmd_rad = 0.25f;
+  tx.pitch_cmd_rad = -0.5f;
+  tx.yaw_rate_ff_rads = 1.5f;
+  tx.pitch_rate_ff_rads = -2.0f;
+  tx.host_ts_us = 0x11223344u;
+
+  const std::vector<uint8_t> txf = real_comms::encode_tx_frame_v2(tx);
+  CHECK(txf.size() == 34);
+  CHECK(txf[0] == 0xA5);
+  CHECK(txf[1] == 0x02);
+  CHECK(txf[2] == 28);
+  CHECK(txf[3] == 0x34 && txf[4] == 0x12);  // little-endian seq
+  CHECK(txf.back() == 0x5A);
+  {
+    const uint16_t crc = real_comms::crc16_ccitt(txf.data() + 1, 2 + 28);
+    CHECK(txf[31] == static_cast<uint8_t>(crc & 0xFFu));
+    CHECK(txf[32] == static_cast<uint8_t>((crc >> 8) & 0xFFu));
+  }
+  HostToMcuPayloadV2 tx_decoded{};
+  CHECK(real_comms::decode_tx_frame_v2(txf.data(), txf.size(), tx_decoded));
+  CHECK(tx_decoded.seq == tx.seq && tx_decoded.control_active == 1 &&
+        tx_decoded.fire == 1 && tx_decoded.flags == tx.flags);
+  CHECK(tx_decoded.reserved == 0 && tx_decoded.fire_req_id == tx.fire_req_id);
+  CHECK(tx_decoded.yaw_cmd_rad == tx.yaw_cmd_rad &&
+        tx_decoded.pitch_cmd_rad == tx.pitch_cmd_rad);
+  CHECK(tx_decoded.yaw_rate_ff_rads == tx.yaw_rate_ff_rads &&
+        tx_decoded.pitch_rate_ff_rads == tx.pitch_rate_ff_rads);
+  CHECK(tx_decoded.host_ts_us == tx.host_ts_us);
+  CHECK(!real_comms::decode_tx_frame_v2(txf.data(), txf.size() - 1, tx_decoded));
+  CHECK(!real_comms::decode_tx_frame_v2(nullptr, txf.size(), tx_decoded));
+  {
+    std::vector<uint8_t> bad = txf;
+    bad[10] ^= 0x01;  // single-bit flip in payload must fail CRC
+    CHECK(!real_comms::decode_tx_frame_v2(bad.data(), bad.size(), tx_decoded));
+  }
+
+  McuToHostPayloadV2 rx{};
+  rx.seq = 0x4321;
+  rx.enemy_color = 1;
+  rx.flags = 0x07;
+  rx.quat_wxyz[0] = 1.0f;
+  rx.quat_wxyz[1] = 0.0f;
+  rx.quat_wxyz[2] = 0.0f;
+  rx.quat_wxyz[3] = 0.0f;
+  rx.yaw_imu_rad = 0.3f;
+  rx.pitch_imu_rad = -0.1f;
+  rx.chassis_pitch_tilt_rad = 0.02f;
+  rx.gyro_raw_rads[0] = 1.0f;
+  rx.gyro_raw_rads[1] = 2.0f;
+  rx.gyro_raw_rads[2] = 3.0f;
+  rx.accel_raw_ms2[0] = 0.1f;
+  rx.accel_raw_ms2[1] = 0.2f;
+  rx.accel_raw_ms2[2] = 9.81f;
+  rx.yaw_enc_raw_rad = 0.4f;
+  rx.pitch_enc_raw_rad = -0.2f;
+  rx.v_prev_ms = 24.5f;
+  rx.heat_remaining = 77.5f;
+  rx.mcu_ts_us = 0xAABBCCDDu;
+  rx.status_flags = real_comms::kMcuStatusFrictionReady |
+                    real_comms::kMcuStatusFeederReady |
+                    real_comms::kMcuStatusFfActive;
+  rx.last_fire_ack_id = 0x1010;
+  rx.shots_fired_count = 42;
+  rx.error_code = 3;
+
+  const std::vector<uint8_t> rxf = real_comms::encode_rx_frame_v2(rx);
+  CHECK(rxf.size() == 90);
+  CHECK(rxf[0] == 0xA5 && rxf[1] == 0x02 && rxf[2] == 84);
+  CHECK(rxf.back() == 0x5A);
+  McuToHostPayloadV2 rx_decoded{};
+  CHECK(real_comms::decode_rx_frame_v2(rxf.data(), rxf.size(), rx_decoded));
+  CHECK(rx_decoded.seq == rx.seq && rx_decoded.enemy_color == 1 &&
+        rx_decoded.flags == 0x07);
+  CHECK(rx_decoded.yaw_imu_rad == rx.yaw_imu_rad &&
+        rx_decoded.pitch_imu_rad == rx.pitch_imu_rad);
+  CHECK(rx_decoded.mcu_ts_us == rx.mcu_ts_us &&
+        rx_decoded.status_flags == rx.status_flags);
+  CHECK(rx_decoded.last_fire_ack_id == rx.last_fire_ack_id &&
+        rx_decoded.shots_fired_count == rx.shots_fired_count &&
+        rx_decoded.error_code == rx.error_code);
+  {
+    std::vector<uint8_t> bad = rxf;
+    bad[40] ^= 0x01;  // single-bit payload flip
+    CHECK(!real_comms::decode_rx_frame_v2(bad.data(), bad.size(), rx_decoded));
+  }
+
+  // StreamParser v2: fragmented stream with leading/between noise resyncs.
+  StreamParser parser;
+  parser.set_protocol_version(2);
+  CHECK(parser.protocol_version() == 2);
+  std::vector<uint8_t> stream;
+  const std::vector<uint8_t> noise1 = {0x00, 0xA5, 0x11, 0x22, 0xA5};
+  stream.insert(stream.end(), noise1.begin(), noise1.end());
+  stream.insert(stream.end(), rxf.begin(), rxf.end());
+  const std::vector<uint8_t> noise2 = {0xFF, 0x0D, 0x0A};
+  stream.insert(stream.end(), noise2.begin(), noise2.end());
+  McuToHostPayloadV2 rx2 = rx;
+  rx2.seq = 0x4322;
+  rx2.yaw_imu_rad = 0.55f;
+  const std::vector<uint8_t> rxf2 = real_comms::encode_rx_frame_v2(rx2);
+  stream.insert(stream.end(), rxf2.begin(), rxf2.end());
+  std::size_t pos = 0;
+  std::size_t chunk = 1;
+  while (pos < stream.size()) {
+    const std::size_t take = std::min(chunk, stream.size() - pos);
+    parser.feed(stream.data() + pos, take);
+    pos += take;
+    chunk = (chunk % 7) + 1;
+  }
+  const auto got = parser.take_payloads_v2();
+  CHECK(got.size() == 2);
+  CHECK(got[0].seq == rx.seq && got[0].yaw_imu_rad == rx.yaw_imu_rad);
+  CHECK(got[1].seq == rx2.seq && got[1].yaw_imu_rad == rx2.yaw_imu_rad);
+  CHECK(parser.rx_frames_ok() == 2);
+
+  // Single-bit flip in a v2 frame: rejected with rx_crc_errors increment and
+  // parser resynchronizes on the following valid frame.
+  StreamParser corrupt;
+  corrupt.set_protocol_version(2);
+  std::vector<uint8_t> bad_rx = rxf;
+  bad_rx[20] ^= 0x01;
+  corrupt.feed(bad_rx);
+  CHECK(corrupt.rx_frames_ok() == 0);
+  CHECK(corrupt.rx_crc_errors() >= 1);
+  McuToHostPayloadV2 out{};
+  CHECK(!corrupt.pop_payload_v2(out));
+  corrupt.feed(rxf2);
+  CHECK(corrupt.rx_frames_ok() == 1);
+  CHECK(corrupt.pop_payload_v2(out));
+  CHECK(out.seq == rx2.seq);
+
+  // Clean v2 stream: zero CRC/EOF errors.
+  StreamParser clean;
+  clean.set_protocol_version(2);
+  clean.feed(rxf);
+  clean.feed(rxf2);
+  const auto clean_got = clean.take_payloads_v2();
+  CHECK(clean_got.size() == 2);
+  CHECK(clean.rx_frames_ok() == 2);
+  CHECK(clean.rx_crc_errors() == 0);
+  CHECK(clean.rx_eof_errors() == 0);
+
+  // Default parser remains v1; v2 frames must not be mistaken for v1 frames.
+  StreamParser v1_parser;
+  CHECK(v1_parser.protocol_version() == 1);
+  v1_parser.feed(rxf);
+  CHECK(v1_parser.rx_frames_ok() == 0);
+  return true;
+}
+
+bool test_comms_manager_v2_tx_and_rx(const CalibConfig& base) {
+  using real_comms::HostToMcuPayloadV2;
+  using real_comms::McuToHostPayloadV2;
+
+  CalibConfig cfg = base;
+  cfg.runtime.comms.protocol_version = 2;
+  cfg.runtime.comms.rx_timeout_ms = 5.0;
+  cfg.runtime.comms.tx_yaw_sign = -1.0;
+  cfg.runtime.comms.tx_pitch_sign = 1.0;
+  cfg.runtime.comms.tx_yaw_offset_rad = 0.3;
+  cfg.runtime.comms.tx_pitch_offset_rad = -0.1;
+  auto mock = std::make_unique<MockTransport>();
+  MockTransport* raw = mock.get();
+  CommsManager mgr(cfg, std::move(mock));
+  CHECK(mgr.start());
+
+  GimbalCommand cmd{};
+  cmd.control_active = true;
+  cmd.fire = true;
+  cmd.yaw_cmd_rad = 0.5f;
+  cmd.pitch_cmd_rad = -0.2f;
+  CHECK(mgr.send_command_with_ff(cmd, 1.2f, -0.4f, true, 0x1234));
+
+  std::vector<uint8_t> tx = raw->tx_bytes();
+  CHECK(tx.size() == real_comms::kHostToMcuFrameV2Size);
+  HostToMcuPayloadV2 p{};
+  CHECK(real_comms::decode_tx_frame_v2(tx.data(), tx.size(), p));
+  CHECK(p.control_active == 1 && p.fire == 1);
+  CHECK((p.flags & real_comms::kHostFlagFfValid) != 0);
+  CHECK((p.flags & real_comms::kHostFlagFireEdge) != 0);
+  CHECK(p.reserved == 0);
+  CHECK(p.fire_req_id == 0x1234);
+  CHECK(nearf(p.yaw_cmd_rad, static_cast<float>(wrap_pi(-1.0 * 0.5 + 0.3))));
+  CHECK(nearf(p.pitch_cmd_rad, -0.2f - 0.1f));
+  // Feedforward rates: sign applied, angle offsets NOT applied.
+  CHECK(nearf(p.yaw_rate_ff_rads, -1.2f));
+  CHECK(nearf(p.pitch_rate_ff_rads, -0.4f));
+  CHECK(p.host_ts_us > 0);
+
+  // Holding fire does not re-assert fire_edge.
+  CHECK(mgr.send_command_with_ff(cmd, 0.0f, 0.0f, false, 0x1235));
+  tx = raw->tx_bytes();
+  CHECK(tx.size() == 2 * real_comms::kHostToMcuFrameV2Size);
+  HostToMcuPayloadV2 p2{};
+  CHECK(real_comms::decode_tx_frame_v2(
+      tx.data() + real_comms::kHostToMcuFrameV2Size,
+      real_comms::kHostToMcuFrameV2Size, p2));
+  CHECK((p2.flags & real_comms::kHostFlagFfValid) == 0);
+  CHECK((p2.flags & real_comms::kHostFlagFireEdge) == 0);
+  CHECK(p2.seq == static_cast<uint16_t>(p.seq + 1));
+
+  // Plain send_command also emits a valid v2 frame.
+  GimbalCommand plain{};
+  plain.control_active = true;
+  plain.yaw_cmd_rad = 0.1f;
+  plain.pitch_cmd_rad = 0.05f;
+  CHECK(mgr.send_command(plain));
+  tx = raw->tx_bytes();
+  CHECK(tx.size() == 3 * real_comms::kHostToMcuFrameV2Size);
+  HostToMcuPayloadV2 p3{};
+  CHECK(real_comms::decode_tx_frame_v2(
+      tx.data() + 2 * real_comms::kHostToMcuFrameV2Size,
+      real_comms::kHostToMcuFrameV2Size, p3));
+  CHECK(p3.control_active == 1 && p3.fire == 0);
+  CHECK((p3.flags & real_comms::kHostFlagFfValid) == 0);
+  CHECK(p3.yaw_rate_ff_rads == 0.0f && p3.pitch_rate_ff_rads == 0.0f);
+
+  // RX v2 path feeds the calibrator and stats.
+  McuToHostPayloadV2 rx{};
+  rx.seq = 7;
+  rx.enemy_color = 1;
+  rx.flags = real_comms::kFlagAimEnabled | real_comms::kFlagImuValid;
+  rx.quat_wxyz[0] = 1.0f;
+  rx.quat_wxyz[1] = 0.0f;
+  rx.quat_wxyz[2] = 0.0f;
+  rx.quat_wxyz[3] = 0.0f;
+  rx.yaw_imu_rad = 0.25f;
+  rx.pitch_imu_rad = 0.1f;
+  rx.chassis_pitch_tilt_rad = 0.02f;
+  rx.accel_raw_ms2[2] = 9.81f;
+  rx.v_prev_ms = 24.5f;
+  rx.heat_remaining = 80.0f;
+  raw->push_rx(real_comms::encode_rx_frame_v2(rx));
+  CHECK(wait_until([&] {
+    const RobotState st = mgr.get_latest_state();
+    return st.valid && st.rx_ts_ns > 0;
+  }, 1000));
+  const RobotState st = mgr.get_latest_state();
+  CHECK(st.valid);
+  CHECK(nearf(st.yaw_imu_rad, 0.25f, 1e-4f));
+  CHECK(nearf(st.pitch_imu_rad, 0.1f, 1e-4f));
+  CHECK(nearf(st.heat_remaining, 80.0f));
+  const CommsStats stats = mgr.get_stats();
+  CHECK(stats.rx_frames_ok >= 1);
+  CHECK(stats.rx_crc_errors == 0);
+  CHECK(stats.rx_eof_errors == 0);
+  mgr.stop();
+  return true;
+}
+
+bool test_comms_manager_imu_history(const CalibConfig& base) {
+  CalibConfig cfg = base;
+  cfg.runtime.comms.protocol_version = 1;
+  cfg.runtime.comms.rx_timeout_ms = 5.0;
+  cfg.timing.imu.packet_rate_hz = 1000.0;
+  auto mock = std::make_unique<MockTransport>();
+  MockTransport* raw = mock.get();
+  CommsManager mgr(cfg, std::move(mock));
+  CHECK(mgr.start());
+
+  const double deg = kPi / 180.0;
+  auto make_frame = [&](uint16_t seq, double pitch_deg) {
+    McuToHostPayload p = make_payload();
+    p.seq = seq;
+    p.flags = real_comms::kFlagAimEnabled | real_comms::kFlagImuValid;
+    p.pitch_imu_rad = static_cast<float>(pitch_deg * deg);
+    p.accel_raw_ms2[0] = 0.0f;
+    p.accel_raw_ms2[1] = 0.0f;
+    p.accel_raw_ms2[2] = 9.81f;
+    return p;
+  };
+  auto append = [](std::vector<uint8_t>& dst, const McuToHostPayload& p) {
+    const auto f = real_comms::encode_rx_frame(p);
+    dst.insert(dst.end(), f.begin(), f.end());
+  };
+
+  // Three coalesced frames in one read_some(): seq 20(-60 deg), 21(0), 22(+60).
+  std::vector<uint8_t> batch;
+  append(batch, make_frame(20, -60.0));
+  append(batch, make_frame(21, 0.0));
+  append(batch, make_frame(22, 60.0));
+  raw->push_rx(batch);
+  CHECK(wait_until([&] {
+    const RobotState st = mgr.get_latest_state();
+    return st.valid && nearf(st.pitch_imu_rad, static_cast<float>(60.0 * deg), 1e-4f);
+  }, 1000));
+  const RobotState st = mgr.get_latest_state();
+  const int64_t t_newest = st.rx_ts_ns;
+  CHECK(t_newest > 0);
+
+  Eigen::Vector3f g;
+  // Exact newest sample (+60 deg): (-sin60, 0, -cos60).
+  CHECK(mgr.query_g_body_at(t_newest, g));
+  CHECK(nearf(g.x(), static_cast<float>(-std::sin(60.0 * deg)), 1e-3f));
+  CHECK(nearf(g.y(), 0.0f, 1e-3f));
+  CHECK(nearf(g.z(), static_cast<float>(-std::cos(60.0 * deg)), 1e-3f));
+  CHECK(nearf(g.norm(), 1.0f, 1e-4f));
+
+  // Back-extrapolated 1 ms earlier -> seq 21 (0 deg): (0, 0, -1).
+  CHECK(mgr.query_g_body_at(t_newest - 1'000'000LL, g));
+  CHECK(nearf(g.x(), 0.0f, 1e-3f));
+  CHECK(nearf(g.z(), -1.0f, 1e-3f));
+
+  // Midpoint between seq 20(-60) and seq 21(0) -> -30 deg, re-normalized.
+  CHECK(mgr.query_g_body_at(t_newest - 1'500'000LL, g));
+  CHECK(nearf(g.x(), static_cast<float>(std::sin(30.0 * deg)), 1e-3f));
+  CHECK(nearf(g.z(), static_cast<float>(-std::cos(30.0 * deg)), 1e-3f));
+  CHECK(nearf(g.norm(), 1.0f, 1e-4f));
+
+  // Slightly-newer samples (<=15 ms) fall back to latest; >15 ms rejected.
+  CHECK(mgr.query_g_body_at(t_newest + 10'000'000LL, g));
+  CHECK(nearf(g.x(), static_cast<float>(-std::sin(60.0 * deg)), 1e-3f));
+  CHECK(nearf(g.norm(), 1.0f, 1e-4f));
+  CHECK(!mgr.query_g_body_at(t_newest + 20'000'000LL, g));
+  // Stale query (>50 ms older than latest) rejected.
+  CHECK(!mgr.query_g_body_at(t_newest - 60'000'000LL, g));
+
+  // Gap > 25 ms between batches: queries inside the hole must be rejected.
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  std::vector<uint8_t> batch2;
+  append(batch2, make_frame(23, 10.0));
+  append(batch2, make_frame(24, 10.0));
+  append(batch2, make_frame(25, 10.0));
+  raw->push_rx(batch2);
+  CHECK(wait_until([&] {
+    const RobotState s = mgr.get_latest_state();
+    return nearf(s.pitch_imu_rad, static_cast<float>(10.0 * deg), 1e-4f);
+  }, 1000));
+  const int64_t t_batch2 = mgr.get_latest_state().rx_ts_ns;
+  CHECK(t_batch2 - t_newest > 25'000'000LL);
+  CHECK(!mgr.query_g_body_at(t_newest + 5'000'000LL, g));
+
+  // Reconnect increments session_epoch: pre-reconnect timestamps are rejected.
+  const int64_t t_pre_reconnect = mgr.get_latest_state().rx_ts_ns;
+  raw->fail_next_reads(1);
+  CHECK(wait_until([&] { return mgr.get_stats().reconnect_count >= 1; }, 1500));
+  CHECK(!mgr.query_g_body_at(t_pre_reconnect, g));
+
+  // New session works again after a fresh frame.
+  raw->push_rx(real_comms::encode_rx_frame(make_frame(40, 30.0)));
+  CHECK(wait_until([&] {
+    const RobotState s = mgr.get_latest_state();
+    return nearf(s.pitch_imu_rad, static_cast<float>(30.0 * deg), 1e-4f);
+  }, 1500));
+  const RobotState st_new = mgr.get_latest_state();
+  CHECK(mgr.query_g_body_at(st_new.rx_ts_ns, g));
+  CHECK(nearf(g.x(), static_cast<float>(-std::sin(30.0 * deg)), 1e-3f));
+  CHECK(nearf(g.z(), static_cast<float>(-std::cos(30.0 * deg)), 1e-3f));
+  CHECK(nearf(g.norm(), 1.0f, 1e-4f));
+  CHECK(!mgr.query_g_body_at(t_pre_reconnect, g));
+
+  mgr.stop();
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -649,7 +1042,11 @@ int main(int argc, char** argv) {
       {"calibrator_imu_transform", test_calibrator_imu_transform},
       {"calibrator_attitude_signs", test_calibrator_attitude_signs},
       {"calibrator_encoders_and_v_prev", test_calibrator_encoders_and_v_prev},
+      {"calibrator_enemy_color_mapping", test_calibrator_enemy_color_mapping},
       {"comms_manager_loopback", test_comms_manager_loopback},
+      {"protocol_v2_codec_and_crc", test_protocol_v2_codec_and_crc},
+      {"comms_manager_v2_tx_and_rx", test_comms_manager_v2_tx_and_rx},
+      {"comms_manager_imu_history", test_comms_manager_imu_history},
   };
   int passed = 0;
   int total = 0;

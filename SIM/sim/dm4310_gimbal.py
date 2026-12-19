@@ -16,17 +16,23 @@ from .math_utils import wrap_angle, euler_yaw_elev_roll_to_rotmat, gravity_in_bo
 
 
 class DM4310GimbalSim:
+    TRACE_COLUMNS = ("yaw", "yaw_vel", "tau_yaw", "pitch", "pitch_vel", "yaw_des", "pitch_des")
+
     def __init__(
         self,
         num_envs: int,
         robot_cfg: dict,
         dr_cfg: dict,
         device: torch.device,
+        dt: float = 0.01,
+        enable_trace: bool | None = None,
     ) -> None:
         self.N = num_envs
         self.device = device
         self.robot_cfg = robot_cfg
         self.dr_cfg = dr_cfg
+        # Control / IMU observation period (used by the optional Real2Sim accel LPF)
+        self.imu_dt = float(dt)
 
         # Nominal parameters from URDF (果冻布丁总装配.urdf)
         self.J_yaw_nom = float(robot_cfg["joints"]["yaw"]["inertia_zz_kgm2"])        # 0.10747
@@ -74,6 +80,13 @@ class DM4310GimbalSim:
         self.kd_pitch = torch.full((self.N,), 2.0, device=device)
         self.fc_yaw = torch.full((self.N,), 0.10, device=device)
         self.fc_pitch = torch.full((self.N,), 0.05, device=device)
+        # Optional asymmetric yaw Coulomb friction (Real2Sim hook).  When the dr_cfg
+        # keys are absent both sides alias the legacy symmetric fc_yaw exactly.
+        self.fc_yaw_pos = torch.full((self.N,), 0.10, device=device)
+        self.fc_yaw_neg = torch.full((self.N,), 0.10, device=device)
+        self._has_fc_yaw_pos = "coulomb_friction_yaw_pos_nm" in dr_cfg
+        self._has_fc_yaw_neg = "coulomb_friction_yaw_neg_nm" in dr_cfg
+        self._asym_yaw_friction = self._has_fc_yaw_pos or self._has_fc_yaw_neg
         self.bv_yaw = torch.full((self.N,), 0.03, device=device)
         self.bv_pitch = torch.full((self.N,), 0.015, device=device)
         self.backlash_yaw = torch.zeros(self.N, device=device)
@@ -95,6 +108,17 @@ class DM4310GimbalSim:
         self.accel_bias = torch.zeros((self.N, 3), device=device)
         self.enc_noise_std = float(dr_cfg.get("encoder_noise_std_rad", 0.001))
 
+        # Optional 15 Hz first-order accel LPF (default 0.0 = disabled, bit-exact legacy)
+        self.accel_lpf_hz = float(dr_cfg.get("accel_lpf_hz", 0.0) or 0.0)
+        self.accel_lpf_state = torch.zeros((self.N, 3), device=device)
+        self.accel_lpf_has = torch.zeros(self.N, dtype=torch.bool, device=device)
+
+        # Optional 1 kHz env-0 trace hook (default False = zero training overhead)
+        if enable_trace is None:
+            enable_trace = bool(dr_cfg.get("enable_trace", False))
+        self.enable_trace = bool(enable_trace)
+        self._trace: list[tuple[float, float, float, float, float, float, float]] = []
+
         # Backlash memory states (motor shaft angle offset inside deadband)
         self.yaw_backlash_state = torch.zeros(self.N, device=device)
         self.pitch_backlash_state = torch.zeros(self.N, device=device)
@@ -105,6 +129,24 @@ class DM4310GimbalSim:
         center = 0.5 * (lo + hi) if mid is None else mid
         half = 0.5 * (hi - lo) * dr_scale
         return center + (2.0 * torch.rand(n, device=self.device) - 1.0) * half
+
+    def _sample_side_friction(self, spec, env_ids: torch.Tensor, dr_scale: float) -> torch.Tensor:
+        """Sample an optional friction side: scalar = fixed N*m, [lo, hi] = DR range."""
+        if isinstance(spec, (list, tuple)):
+            return self._rand_range(env_ids, spec, dr_scale)
+        return torch.full((env_ids.numel(),), float(spec), device=self.device)
+
+    def pop_trace(self) -> torch.Tensor:
+        """Return and clear the recorded env-0 1 kHz trace [T, 7].
+
+        Column order matches ``TRACE_COLUMNS``:
+        (yaw, yaw_vel, tau_yaw, pitch, pitch_vel, yaw_des, pitch_des).
+        """
+        if not self._trace:
+            return torch.empty((0, 7), dtype=torch.float32)
+        out = torch.tensor(self._trace, dtype=torch.float32)
+        self._trace.clear()
+        return out
 
     def reset(
         self,
@@ -153,6 +195,23 @@ class DM4310GimbalSim:
             ab_lo, ab_hi = dr["accel_bias_ms2"]
             self.accel_bias[env_ids] = (2.0 * torch.rand((env_ids.numel(), 3), device=self.device) - 1.0) * (0.5 * (ab_hi - ab_lo) * dr_scale)
 
+        # Optional asymmetric yaw Coulomb friction overrides (applies even with DR disabled).
+        # When the keys are absent this is a pure copy of the legacy symmetric fc_yaw and
+        # the legacy friction branch is used verbatim (bit-exact).
+        self.fc_yaw_pos[env_ids] = self.fc_yaw[env_ids]
+        self.fc_yaw_neg[env_ids] = self.fc_yaw[env_ids]
+        if self._asym_yaw_friction:
+            side_scale = dr_scale if (dr.get("enabled", True) and dr_scale > 0.0) else 0.0
+            if self._has_fc_yaw_pos:
+                self.fc_yaw_pos[env_ids] = self._sample_side_friction(
+                    dr["coulomb_friction_yaw_pos_nm"], env_ids, side_scale
+                )
+            if self._has_fc_yaw_neg:
+                self.fc_yaw_neg[env_ids] = self._sample_side_friction(
+                    dr["coulomb_friction_yaw_neg_nm"], env_ids, side_scale
+                )
+        self.accel_lpf_has[env_ids] = False
+
     def _dm4310_torque_limit(self, tau_cmd: torch.Tensor, rel_omega: torch.Tensor) -> torch.Tensor:
         """
         DM4310 v1.1 24V Torque-Speed Envelope:
@@ -182,26 +241,66 @@ class DM4310GimbalSim:
         dt_sub: float = 0.001,
         num_substeps: int = 10,
     ) -> None:
-        """Advance gimbal 1000 Hz IMU-cascade PID + velocity feedforward + DM4310 actuator physics."""
+        """Advance gimbal 1000 Hz IMU-cascade PID + velocity feedforward + DM4310 actuator physics.
+
+        ``yaw_des`` / ``pitch_des`` may be either [N] (held constant across all substeps,
+        legacy interface) or [N, num_substeps] (per-1 ms command sequence from the
+        sub-step communication-delay queue).
+        """
+        seq_mode = yaw_des.dim() == 2
+        if seq_mode:
+            if yaw_des.shape[1] != num_substeps or pitch_des.shape[1] != num_substeps:
+                raise ValueError(
+                    f"Expected per-substep commands shaped [N, {num_substeps}], "
+                    f"got {tuple(yaw_des.shape)} and {tuple(pitch_des.shape)}"
+                )
+            yaw_seq_raw = yaw_des
+            pitch_seq_raw = pitch_des
+            # Step-level feedforward references the newest command of the step.
+            yaw_des_step = yaw_seq_raw[:, -1]
+            pitch_des_step = pitch_seq_raw[:, -1]
+        else:
+            if yaw_des.dim() != 1 or pitch_des.dim() != 1:
+                raise ValueError(
+                    f"Expected yaw_des/pitch_des as [N] or [N, {num_substeps}], "
+                    f"got {tuple(yaw_des.shape)} and {tuple(pitch_des.shape)}"
+                )
+            yaw_des_step = yaw_des
+            pitch_des_step = pitch_des
+            yaw_seq_raw = yaw_des_step.unsqueeze(1).expand(-1, num_substeps)
+            pitch_seq_raw = pitch_des_step.unsqueeze(1).expand(-1, num_substeps)
+
         # Clamp commanded pitch target to Option A hard limits (MCU safety)
-        pitch_des_c = torch.clamp(pitch_des, self.pitch_hard_min, self.pitch_hard_max)
+        pitch_des_c = torch.clamp(pitch_des_step, self.pitch_hard_min, self.pitch_hard_max)
+        pitch_seq_c = (
+            torch.clamp(pitch_seq_raw, self.pitch_hard_min, self.pitch_hard_max)
+            if seq_mode else pitch_des_c
+        )
 
         # MCU-side reference velocity feedforward from consecutive target angles (40ms LPF prevents step overshoot!)
         dt_ctrl = dt_sub * float(num_substeps)
-        raw_yaw_ff = torch.clamp(wrap_angle(yaw_des - self.prev_yaw_des) / dt_ctrl, -6.0, 6.0)
+        raw_yaw_ff = torch.clamp(wrap_angle(yaw_des_step - self.prev_yaw_des) / dt_ctrl, -6.0, 6.0)
         raw_pitch_ff = torch.clamp((pitch_des_c - self.prev_pitch_des) / dt_ctrl, -3.0, 3.0)
         self.yaw_vel_ff = 0.75 * self.yaw_vel_ff + 0.25 * raw_yaw_ff
         self.pitch_vel_ff = 0.75 * self.pitch_vel_ff + 0.25 * raw_pitch_ff
         # Never push feedforward outward into Option A mechanical stops!
         self.pitch_vel_ff = torch.where(pitch_des_c <= self.pitch_soft_min + 0.02, torch.clamp(self.pitch_vel_ff, min=0.0), self.pitch_vel_ff)
         self.pitch_vel_ff = torch.where(pitch_des_c >= self.pitch_soft_max - 0.02, torch.clamp(self.pitch_vel_ff, max=0.0), self.pitch_vel_ff)
-        self.prev_yaw_des = yaw_des.clone()
+        self.prev_yaw_des = yaw_des_step.clone()
         self.prev_pitch_des = pitch_des_c.clone()
 
-        for _ in range(num_substeps):
+        trace_on = self.enable_trace
+        for si in range(num_substeps):
+            if seq_mode:
+                yaw_des_s = yaw_seq_raw[:, si]
+                pitch_des_s = pitch_seq_c[:, si]
+            else:
+                yaw_des_s = yaw_des_step
+                pitch_des_s = pitch_des_c
+
             # --- 1. MCU 1 kHz Inertial-Frame Cascade PD + Velocity & Gravity Feedforward ---
-            yaw_err = wrap_angle(yaw_des - self.yaw)
-            pitch_err = pitch_des_c - self.pitch
+            yaw_err = wrap_angle(yaw_des_s - self.yaw)
+            pitch_err = pitch_des_s - self.pitch
 
             # Backlash deadband reduces effective positional feedback slightly
             yaw_err_eff = torch.sign(yaw_err) * torch.clamp(yaw_err.abs() - self.backlash_yaw, min=0.0)
@@ -220,8 +319,14 @@ class DM4310GimbalSim:
             tau_pitch_act = self._dm4310_torque_limit(tau_pitch_cmd, rel_pitch_vel)
 
             # --- 3. Physical Friction, Slip-Ring Coupling, & Gravity ---
-            # Smooth tanh Coulomb friction avoids chattering at 0 velocity
-            tau_yaw_fric = self.fc_yaw * torch.tanh(rel_yaw_vel * 15.0) + self.bv_yaw * rel_yaw_vel
+            # Smooth tanh Coulomb friction avoids chattering at 0 velocity.
+            # Optional asymmetric yaw Coulomb friction: magnitude depends on motion direction;
+            # absent config uses the legacy symmetric fc_yaw expression verbatim.
+            if self._asym_yaw_friction:
+                fc_yaw_eff = torch.where(rel_yaw_vel >= 0.0, self.fc_yaw_pos, self.fc_yaw_neg)
+                tau_yaw_fric = fc_yaw_eff * torch.tanh(rel_yaw_vel * 15.0) + self.bv_yaw * rel_yaw_vel
+            else:
+                tau_yaw_fric = self.fc_yaw * torch.tanh(rel_yaw_vel * 15.0) + self.bv_yaw * rel_yaw_vel
             # Extra slip-ring drag proportional to chassis spinning speed relative to gimbal
             tau_slip_ring = self.slip_ring_c * rel_yaw_vel
 
@@ -252,6 +357,19 @@ class DM4310GimbalSim:
             self.tau_yaw = tau_yaw_act
             self.tau_pitch = tau_pitch_act
 
+            if trace_on:
+                yaw_des_rec = yaw_seq_raw[0, si] if seq_mode else yaw_des_step[0]
+                pitch_des_rec = pitch_seq_raw[0, si] if seq_mode else pitch_des_step[0]
+                self._trace.append((
+                    float(self.yaw[0].item()),
+                    float(self.yaw_vel[0].item()),
+                    float(tau_yaw_act[0].item()),
+                    float(self.pitch[0].item()),
+                    float(self.pitch_vel[0].item()),
+                    float(yaw_des_rec.item()),
+                    float(pitch_des_rec.item()),
+                ))
+
     def get_rotmat_world(self, chassis_roll: torch.Tensor) -> torch.Tensor:
         """Gimbal pitch-link rotation matrix in world Z-up frame: [N, 3, 3]."""
         return euler_yaw_elev_roll_to_rotmat(self.yaw, self.pitch, chassis_roll)
@@ -262,6 +380,7 @@ class DM4310GimbalSim:
         chassis_pitch: torch.Tensor,
         chassis_roll: torch.Tensor,
         chassis_lin_acc_world: torch.Tensor,
+        dt: float | None = None,
     ) -> dict[str, torch.Tensor]:
         """
         Compute realistic C-board (link_1) IMU readings and DM4310 encoder angles.
@@ -299,6 +418,21 @@ class DM4310GimbalSim:
         # Add IMU noise + bias + friction wheel vibration
         gyro_meas = omega_body + self.gyro_bias + torch.randn_like(omega_body) * self.gyro_noise_std.unsqueeze(-1)
         accel_meas = a_body_true + self.accel_bias + torch.randn_like(a_body_true) * self.accel_noise_std.unsqueeze(-1)
+
+        # Optional Real2Sim 15 Hz first-order LPF on calibrated noisy accel_sf_body,
+        # matching REAL/src/comms/comms_manager.cpp (alpha = 1 - exp(-dt / tau)).
+        # g_body is gravity-only and intentionally left completely untouched.
+        if self.accel_lpf_hz > 0.0:
+            dt_eff = self.imu_dt if dt is None else float(dt)
+            tau = 1.0 / (2.0 * math.pi * self.accel_lpf_hz)
+            alpha = 1.0 - math.exp(-dt_eff / tau)
+            first = (~self.accel_lpf_has).unsqueeze(-1)
+            prev_state = torch.where(first, accel_meas, self.accel_lpf_state)
+            self.accel_lpf_state = torch.where(
+                first, accel_meas, prev_state + alpha * (accel_meas - prev_state)
+            )
+            self.accel_lpf_has = torch.ones_like(self.accel_lpf_has)
+            accel_meas = self.accel_lpf_state
 
         # DM4310 relative encoders (gimbal relative to chassis)
         yaw_enc = wrap_angle(self.yaw - chassis_yaw) + torch.randn(self.N, device=self.device) * self.enc_noise_std

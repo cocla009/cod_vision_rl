@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <memory>
 
+#include <Eigen/Dense>
+
 #include "common/calib_config.hpp"
 #include "common/types.hpp"
 #include "comms/transport.hpp"
@@ -12,6 +14,7 @@ namespace real_comms {
 struct CommsStats {
   uint64_t rx_frames_ok = 0;
   uint64_t rx_eof_errors = 0;
+  uint64_t rx_crc_errors = 0;
   uint64_t tx_frames_sent = 0;
   uint64_t tx_errors = 0;
   uint64_t reconnect_count = 0;
@@ -35,6 +38,22 @@ class CommsManager {
 
   real_aim::RobotState get_latest_state() const;
   bool send_command(const real_aim::GimbalCommand& cmd);
+  // v2 protocol extension: sends the gimbal command plus per-axis rate
+  // feedforward and a single-shot request id. On v1 it degrades to
+  // send_command() and ignores the v2-only fields.
+  // Feedforward rates receive tx_yaw_sign / tx_pitch_sign only (no angle
+  // offset, no wrap); angles keep the existing sign + offset transform.
+  bool send_command_with_ff(const real_aim::GimbalCommand& cmd,
+                            float yaw_rate_ff_rads,
+                            float pitch_rate_ff_rads,
+                            bool ff_valid,
+                            uint16_t fire_req_id);
+
+  // Interpolated body-frame gravity at an exposure timestamp from the 1 kHz
+  // IMU history. Rejects cross-reconnect / cross-gap / stale (>50 ms) queries
+  // and normalizes the returned vector.
+  bool query_g_body_at(int64_t ts_ns, Eigen::Vector3f& out_g_body) const;
+
   CommsStats get_stats() const;
 
  private:

@@ -893,7 +893,8 @@ bool write_temp_handeye_config(const std::filesystem::path& src_config,
 }
 
 bool generate_handeye_dataset(const std::filesystem::path& data_dir,
-                              const Eigen::Matrix3d& R_true) {
+                              const Eigen::Matrix3d& R_true,
+                              const Eigen::Matrix3d& R_pitch_from_imu) {
   constexpr int kCols = 7;
   constexpr int kRows = 5;
   constexpr double kSquareM = 0.025;
@@ -968,7 +969,9 @@ bool generate_handeye_dataset(const std::filesystem::path& data_dir,
     const std::string filename = name_ss.str();
     if (!cv::imwrite((data_dir / filename).string(), img)) return false;
 
-    const Eigen::Quaterniond q(P);
+    // Raw IMU orientation includes R_pitch_from_imu so the tool's calibrated
+    // pitch_link orientation equals P.
+    const Eigen::Quaterniond q(P * R_pitch_from_imu);
     csv << filename << "," << q.w() << "," << q.x() << "," << q.y()
         << "," << q.z() << "," << yaw_rad << "," << pitch_rad << ",7\n";
   }
@@ -1069,7 +1072,15 @@ bool test_calib_handeye(const std::string& tool_dir, const std::string& config_p
   CHECK(!ec);
   const std::filesystem::path tmp_cfg = tmp.path / "robot_calib.yaml";
   CHECK(write_temp_handeye_config(config_path, tmp_cfg));
-  CHECK(generate_handeye_dataset(data_dir, R_true));
+  CalibConfig cfg_for_handeye;
+  try {
+    cfg_for_handeye = real_aim::load_calib_config(config_path);
+  } catch (const std::exception&) {
+    return false;
+  }
+  CHECK(generate_handeye_dataset(
+      data_dir, R_true,
+      cfg_for_handeye.extrinsics.imu_to_pitch_link.R_pitch_from_imu));
 
   const auto exe = tool_exe(tool_dir, "calib_handeye");
   std::string out;

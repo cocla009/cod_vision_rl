@@ -263,11 +263,18 @@ def reconstruct_enemy_geometry(frame, prev_theta0=None, dt_s=0.0, theta_alpha=1.
         n_world = mat_vec(R, n_body)
         theta_vis = math.atan2(n_world[1], n_world[0])
         if prev_theta0 is not None and 0.0 < theta_alpha < 1.0:
-            err = wrap_pi(theta_vis - prev_theta0)
-            if abs(err) > math.radians(60.0):
-                theta0 = theta_vis
+            dt_clamped = clamp(dt_s, 0.0, 0.2)
+            if abs(enemy["omega"]) >= 0.4:
+                theta_pred = wrap_pi(prev_theta0 + enemy["omega"] * dt_clamped)
             else:
-                theta0 = wrap_pi(prev_theta0 + theta_alpha * err)
+                theta_pred = prev_theta0
+            # Align 4-fold symmetric chassis heading mod 90 deg so plate swaps
+            # advance continuously instead of snapping back 90 deg.
+            diff = wrap_pi(theta_vis - theta_pred)
+            half_pi = math.pi * 0.5
+            k_turn = round(diff / half_pi)
+            err_mod90 = wrap_pi(diff - k_turn * half_pi)
+            theta0 = wrap_pi(theta_pred + theta_alpha * err_mod90)
         else:
             theta0 = theta_vis
     elif prev_theta0 is not None:
@@ -502,6 +509,17 @@ class RerunLogger:
             except Exception as exc:
                 print("[WARN] clear %s failed: %s" % (path, exc), flush=True)
 
+    def reset_session(self):
+        """Reset per-session smoothing state and safely clear stale 3D entities."""
+        try:
+            self.trail.clear()
+            self.theta0 = None
+            self.last_frame_now_ns = None
+            for path in ("world/enemy_model", "world/vision_plates", "world/ego"):
+                self._clear_entity(path, recursive=True)
+        except Exception as exc:
+            print("[WARN] session reset cleanup failed: %s" % exc, flush=True)
+
     def set_time(self, seconds):
         rr = self.rr
         sec = float(seconds)
@@ -665,7 +683,9 @@ class RerunLogger:
             self._clear_entity("world/vision_plates/normals", recursive=False)
 
         p_c_w = geom["p_c_world"]
-        has_enemy = bool(frame["vision"]["has_valid_target"]) or (vec_norm(p_c_w) > 0.25)
+        has_enemy = bool(frame["vision"]["has_valid_target"]) or (
+            bool(gc["control_active"]) and (vec_norm(p_c_w) > 0.25)
+        )
         if not has_enemy:
             self._clear_entity("world/enemy_model", recursive=True)
             self.trail.clear()
@@ -761,7 +781,6 @@ def run_listen(args):
     print("[INFO] listening on %s:%d" % (host, port), flush=True)
 
     pending = {}
-    first_ts_ns = None
     rx_frames = 0
     ui_frames = 0
     dropped_frames = 0
@@ -771,11 +790,50 @@ def run_listen(args):
     det_chunks = 0
     incomplete_dropped = 0
     prev_rx_now_ns = None
+    prev_seq_id = None
+    last_rx_mono = None
     latest_frame = None
     latest_raw_img = None
     latest_det_img = None
     last_log_mono = None
     last_stat = time.monotonic()
+    # Receiver-side monotonic display clock.  Used for curves, 3D and images in
+    # live mode so a stale source exposure timestamp can never move the Rerun
+    # timeline backwards.
+    viewer_start_mono = time.monotonic()
+    viewer_time_base = 0.0
+    last_viewer_t_sec = None
+
+    def viewer_now():
+        nonlocal last_viewer_t_sec
+        t = viewer_time_base + (time.monotonic() - viewer_start_mono)
+        if last_viewer_t_sec is not None and t < last_viewer_t_sec:
+            t = last_viewer_t_sec
+        last_viewer_t_sec = t
+        return t
+
+    def reset_session(reason):
+        nonlocal pending, latest_frame, latest_raw_img, latest_det_img
+        nonlocal prev_rx_now_ns, prev_seq_id, last_log_mono
+        nonlocal viewer_start_mono, viewer_time_base
+        pending.clear()
+        latest_frame = None
+        latest_raw_img = None
+        latest_det_img = None
+        prev_rx_now_ns = None
+        prev_seq_id = None
+        last_log_mono = None
+        # Advance the monotonic display clock base so the new session continues
+        # right after the previous point instead of jumping by the gap or
+        # moving backwards.
+        now_mono = time.monotonic()
+        if last_viewer_t_sec is not None:
+            viewer_time_base = last_viewer_t_sec + 0.001
+        else:
+            viewer_time_base = 0.0
+        viewer_start_mono = now_mono
+        logger.reset_session()
+        print("[INFO] Rerun session reset detected (%s)" % reason, flush=True)
 
     def cleanup_pending(now):
         nonlocal incomplete_dropped
@@ -817,6 +875,18 @@ def run_listen(args):
                             total_chunks < 1 or chunk_idx >= total_chunks or
                             len(data) < RERUN_HEADER_STRUCT.size + payload_len):
                         continue
+                    now_rx_mono = time.monotonic()
+                    reset_reason = None
+                    if (last_rx_mono is not None and
+                            now_rx_mono - last_rx_mono > 2.0):
+                        reset_reason = "rx_gap=%.2fs" % (now_rx_mono - last_rx_mono)
+                    if (prev_seq_id is not None and prev_seq_id > 100 and
+                            seq_id < 20):
+                        reset_reason = "seq_id_rewind=%d->%d" % (prev_seq_id, seq_id)
+                    if reset_reason is not None:
+                        reset_session(reset_reason)
+                    last_rx_mono = now_rx_mono
+                    prev_seq_id = seq_id
                     if msg_type == 2:
                         if channel == 0:
                             raw_chunks += 1
@@ -845,9 +915,11 @@ def run_listen(args):
                         if msg_type == 1 and len(payload) == FRAME_SIZE:
                             try:
                                 frame = decode_frame(payload)
-                                if first_ts_ns is None:
-                                    first_ts_ns = frame["now_ns"]
-                                t_sec = (frame["now_ns"] - first_ts_ns) * 1e-9
+                                if (prev_rx_now_ns is not None and
+                                        frame["now_ns"] - prev_rx_now_ns < -500_000_000):
+                                    reset_session(
+                                        "now_ns_rewind=%.3fs" %
+                                        ((frame["now_ns"] - prev_rx_now_ns) * 1e-9))
                                 rx_frames += 1
                                 actual_dt_ms = 0.0
                                 if prev_rx_now_ns is not None:
@@ -855,18 +927,15 @@ def run_listen(args):
                                 prev_rx_now_ns = frame["now_ns"]
                                 if latest_frame is not None:
                                     dropped_frames += 1
-                                latest_frame = (frame, t_sec, actual_dt_ms)
+                                latest_frame = (frame, actual_dt_ms)
                             except Exception as exc:
                                 print("[WARN] frame decode failed: %s" % exc, flush=True)
                         elif msg_type == 2:
-                            if first_ts_ns is None:
-                                first_ts_ns = ts_ns
-                            t_sec = (ts_ns - first_ts_ns) * 1e-9
                             if channel == 0:
-                                latest_raw_img = (payload, t_sec)
+                                latest_raw_img = payload
                                 raw_img += 1
                             elif channel == 1:
-                                latest_det_img = (payload, t_sec)
+                                latest_det_img = payload
                                 det_img += 1
 
             now = time.monotonic()
@@ -875,18 +944,17 @@ def run_listen(args):
                 min_period = (1.0 / ui_hz) if ui_hz > 0.0 else 0.0
                 if (ui_hz <= 0.0 or last_log_mono is None or
                         now - last_log_mono >= min_period):
-                    frame, t_sec, actual_dt_ms = latest_frame
-                    logger.log_frame(frame, t_sec, loop_dt_ms_override=actual_dt_ms)
+                    frame, actual_dt_ms = latest_frame
+                    logger.log_frame(frame, viewer_now(),
+                                     loop_dt_ms_override=actual_dt_ms)
                     ui_frames += 1
                     last_log_mono = now
                     latest_frame = None
             if latest_raw_img is not None:
-                payload, t_sec = latest_raw_img
-                logger.log_image("camera/raw", payload, t_sec)
+                logger.log_image("camera/raw", latest_raw_img, viewer_now())
                 latest_raw_img = None
             if latest_det_img is not None:
-                payload, t_sec = latest_det_img
-                logger.log_image("camera/detected", payload, t_sec)
+                logger.log_image("camera/detected", latest_det_img, viewer_now())
                 latest_det_img = None
             if now - last_stat >= 2.0:
                 print_stat()

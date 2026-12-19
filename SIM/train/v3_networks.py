@@ -21,6 +21,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from train.networks import RunningObsNormalizer
+from train.v3_ballistics_cfg import (
+    DT_AIM_FF_MAX_S,
+    DEFAULT_BALLISTICS_CFG as _BALLISTICS_CFG,
+)
 
 
 # Nominal camera optical center in pitch_link frame (+X fwd, +Y left, +Z up), from configs/robot_config.yaml
@@ -29,13 +33,19 @@ CAM_OFFSET_NOM = (0.1650, -0.0174, -0.0097)  # Legacy V3.0-V3.6 default (kept fo
 CAM_OFFSET_PIVOT_NOM = (0.1650, -0.0524, -0.0097)
 # Exact IMU lever arm in pitch_link frame matching sim/dm4310_gimbal.py:L268
 R_IMU_PITCH = (-0.0455, 0.0, 0.0031)
-MUZZLE_FWD_M = 0.2360
-GRAVITY_MS2 = 9.81
-AIR_DRAG_K_NOM = 0.019
-V_BULLET_NOM = 24.5
-PITCH_MIN_RAD = math.radians(-10.0)
-PITCH_MAX_RAD = math.radians(45.0)
-COS_INC_65 = math.cos(math.radians(65.0))
+# Shared ballistic / selection constants (single source of truth: v3_ballistics_cfg.py)
+MUZZLE_FWD_M = _BALLISTICS_CFG.muzzle_fwd_m
+GRAVITY_MS2 = _BALLISTICS_CFG.gravity_ms2
+AIR_DRAG_K_NOM = _BALLISTICS_CFG.air_drag_k_nom
+V_BULLET_NOM = _BALLISTICS_CFG.v_bullet_nom
+PITCH_MIN_RAD = _BALLISTICS_CFG.pitch_min_rad
+PITCH_MAX_RAD = _BALLISTICS_CFG.pitch_max_rad
+COS_INC_65 = _BALLISTICS_CFG.cos_inc_65
+SLOW_W_MAX = _BALLISTICS_CFG.slow_w_max
+HYST_GAIN = _BALLISTICS_CFG.hyst_gain
+HYST_FRONT_LO = _BALLISTICS_CFG.hyst_front_lo
+HYST_FRONT_SPAN = _BALLISTICS_CFG.hyst_front_span
+HYST_ANG_SIGMA = _BALLISTICS_CFG.hyst_ang_sigma
 
 
 def singer_disp_coeff(dt: torch.Tensor, tau_singer: float = 0.18) -> torch.Tensor:
@@ -374,28 +384,24 @@ def predict_4plates_in_level_frame(
     return pos_4, norm_4, theta
 
 
-def differentiable_4plate_ballistics(
+def _solve_4plate_ballistics_single_ff(
     state: dict[str, torch.Tensor],
     elev_cur: torch.Tensor,
-    beta_lookahead: float = 0.0,
-    dt_slew: float = 0.03,
-    use_plate_hyst: bool = False,
-    use_front_gate: bool = False,
-    dt_acc_max: float = 0.25,
-    use_singer_acc: bool = False,
-    tau_singer: float = 0.18,
-    dt_aim_ff: float = 0.0,
+    ff: float,
+    dt_acc_max: float,
+    use_singer_acc: bool,
+    tau_singer: float,
+    v_bullet_nom: float,
+    pitch_min_rad: float,
+    pitch_max_rad: float,
 ) -> dict[str, torch.Tensor]:
     """
-    Zero-parameter ONNX-native 4-step iterative air-drag ballistic solver for all 4 plates in L(t).
-    Matches sim/ballistics.py physics identically under constant nominal bullet speed (24.5 m/s)
-    and air drag (k = 0.019 1/m). Optional dt_aim_ff (e.g. 0.025s in V4.1) analytically compensates
-    for actuator delay + DM4310 PD servo ramp-tracking lag + trigger-to-exit delay while keeping
-    gravity drop strictly over projectile flight time tof.
+    Original single-feedforward 4-step iterative air-drag ballistic solver for all 4 plates.
+    Kept operation-for-operation identical to the legacy implementation so that the
+    equal-axis path (ff_yaw == ff_pitch) is bit-exact with older exported graphs.
     """
     lead_shape = elev_cur.shape
     tof = elev_cur.new_full(lead_shape + (4,), 0.12)
-    ff = float(max(0.0, dt_aim_ff))
 
     for _ in range(4):
         pos_4, _norm_4, _ = predict_4plates_in_level_frame(
@@ -408,7 +414,7 @@ def differentiable_4plate_ballistics(
         dz = pos_4[..., 2] + 0.5 * GRAVITY_MS2 * tof * tof
         elev_est = torch.atan2(dz, horiz_raw)
         horiz_flight = torch.clamp(horiz_raw - MUZZLE_FWD_M * torch.cos(elev_est), min=0.05)
-        v_h = torch.clamp(V_BULLET_NOM * torch.cos(elev_est), min=10.0)
+        v_h = torch.clamp(v_bullet_nom * torch.cos(elev_est), min=10.0)
         kx = torch.clamp(AIR_DRAG_K_NOM * horiz_flight, min=1e-5, max=2.0)
         tof = (torch.exp(kx) - 1.0) / (AIR_DRAG_K_NOM * v_h)
         tof = torch.clamp(tof, min=0.01, max=0.45)
@@ -422,16 +428,135 @@ def differentiable_4plate_ballistics(
     )
     dz = pos_4[..., 2] + 0.5 * GRAVITY_MS2 * tof * tof
     dyaw_4 = torch.atan2(pos_4[..., 1], pos_4[..., 0])
-    elev_4 = torch.clamp(torch.atan2(dz, horiz_raw), PITCH_MIN_RAD, PITCH_MAX_RAD)
+    elev_4 = torch.clamp(torch.atan2(dz, horiz_raw), pitch_min_rad, pitch_max_rad)
     dpitch_4 = elev_4 - elev_cur.unsqueeze(-1)
 
     p_norm = torch.clamp(torch.linalg.norm(pos_4, dim=-1, keepdim=True), min=1e-6)
     cos_inc_4 = (-(pos_4 / p_norm) * norm_4).sum(dim=-1)
-    valid_face = cos_inc_4 > COS_INC_65
+    return {
+        "dyaw_4": dyaw_4,
+        "dpitch_4": dpitch_4,
+        "tof": tof,
+        "pos_4": pos_4,
+        "norm_4": norm_4,
+        "cos_inc_4": cos_inc_4,
+    }
+
+
+def differentiable_4plate_ballistics(
+    state: dict[str, torch.Tensor],
+    elev_cur: torch.Tensor,
+    beta_lookahead: float = 0.0,
+    dt_slew: float = 0.03,
+    use_plate_hyst: bool = False,
+    use_front_gate: bool = False,
+    dt_acc_max: float = 0.25,
+    use_singer_acc: bool = False,
+    tau_singer: float = 0.18,
+    dt_aim_ff: float = 0.0,
+    dt_aim_ff_yaw: float | None = None,
+    dt_aim_ff_pitch: float | None = None,
+    slow_w_max: float = _BALLISTICS_CFG.slow_w_max,
+    hyst_gain: float = _BALLISTICS_CFG.hyst_gain,
+    v_bullet_nom: float = _BALLISTICS_CFG.v_bullet_nom,
+    pitch_min_rad: float = _BALLISTICS_CFG.pitch_min_rad,
+    pitch_max_rad: float = _BALLISTICS_CFG.pitch_max_rad,
+) -> dict[str, torch.Tensor]:
+    """
+    Zero-parameter ONNX-native 4-step iterative air-drag ballistic solver for all 4 plates in L(t).
+    Matches sim/ballistics.py physics identically under constant nominal bullet speed (24.5 m/s)
+    and air drag (k = 0.019 1/m). Optional dt_aim_ff (e.g. 0.025s in V4.1) analytically compensates
+    for actuator delay + DM4310 PD servo ramp-tracking lag + trigger-to-exit delay while keeping
+    gravity drop strictly over projectile flight time tof.
+
+    Split-axis feedforward:
+      - dt_aim_ff_yaw / dt_aim_ff_pitch (None -> fallback to dt_aim_ff) allow asymmetric Yaw/Pitch
+        servo-lag compensation (e.g. real robot ~60-90 ms Yaw vs ~30 ms Pitch).
+      - When ff_yaw == ff_pitch the legacy single-extrapolation path is used verbatim (bit-exact).
+      - Otherwise Yaw leads are evaluated at tof + ff_yaw and Pitch leads at tof + ff_pitch, while
+        the gravity-drop compensation term still uses only the projectile flight time tof.
+    """
+    if slow_w_max is None:
+        slow_w_max = _BALLISTICS_CFG.slow_w_max
+    if hyst_gain is None:
+        hyst_gain = _BALLISTICS_CFG.hyst_gain
+    if v_bullet_nom is None:
+        v_bullet_nom = _BALLISTICS_CFG.v_bullet_nom
+    if pitch_min_rad is None:
+        pitch_min_rad = _BALLISTICS_CFG.pitch_min_rad
+    if pitch_max_rad is None:
+        pitch_max_rad = _BALLISTICS_CFG.pitch_max_rad
+
+    ff_yaw = float(max(0.0, dt_aim_ff if dt_aim_ff_yaw is None else dt_aim_ff_yaw))
+    ff_pitch = float(max(0.0, dt_aim_ff if dt_aim_ff_pitch is None else dt_aim_ff_pitch))
+
+    if ff_yaw == ff_pitch:
+        # Legacy single-extrapolation path (bit-exact with pre-split implementation)
+        ff = ff_yaw
+        sol = _solve_4plate_ballistics_single_ff(
+            state, elev_cur, ff, dt_acc_max, use_singer_acc, tau_singer,
+            v_bullet_nom, pitch_min_rad, pitch_max_rad,
+        )
+        dyaw_4 = sol["dyaw_4"]
+        dpitch_4 = sol["dpitch_4"]
+        tof = sol["tof"]
+        pos_4 = sol["pos_4"]
+        norm_4 = sol["norm_4"]
+        cos_inc_4 = sol["cos_inc_4"]
+        ff_lookahead = ff
+    else:
+        # Split-axis path: shared projectile flight time tof, Yaw evaluated at tof + ff_yaw
+        # while Pitch is evaluated at tof + ff_pitch (gravity drop still uses only tof).
+        # During tof iteration horizontal range comes from the Yaw-time prediction and height
+        # from the Pitch-time prediction so both axes contribute consistently.
+        lead_shape = elev_cur.shape
+        tof = elev_cur.new_full(lead_shape + (4,), 0.12)
+        for _ in range(4):
+            pos_y, _norm_y, _ = predict_4plates_in_level_frame(
+                state, tof + ff_yaw, dt_acc_max=dt_acc_max, use_singer_acc=use_singer_acc, tau_singer=tau_singer
+            )
+            pos_p, _norm_p, _ = predict_4plates_in_level_frame(
+                state, tof + ff_pitch, dt_acc_max=dt_acc_max, use_singer_acc=use_singer_acc, tau_singer=tau_singer
+            )
+            horiz_raw = torch.clamp(
+                torch.sqrt(pos_y[..., 0] * pos_y[..., 0] + pos_y[..., 1] * pos_y[..., 1] + 1e-10),
+                min=0.15,
+            )
+            dz = pos_p[..., 2] + 0.5 * GRAVITY_MS2 * tof * tof
+            elev_est = torch.atan2(dz, horiz_raw)
+            horiz_flight = torch.clamp(horiz_raw - MUZZLE_FWD_M * torch.cos(elev_est), min=0.05)
+            v_h = torch.clamp(v_bullet_nom * torch.cos(elev_est), min=10.0)
+            kx = torch.clamp(AIR_DRAG_K_NOM * horiz_flight, min=1e-5, max=2.0)
+            tof = (torch.exp(kx) - 1.0) / (AIR_DRAG_K_NOM * v_h)
+            tof = torch.clamp(tof, min=0.01, max=0.45)
+
+        pos_y, _norm_y, _ = predict_4plates_in_level_frame(
+            state, tof + ff_yaw, dt_acc_max=dt_acc_max, use_singer_acc=use_singer_acc, tau_singer=tau_singer
+        )
+        pos_4, norm_4, _ = predict_4plates_in_level_frame(
+            state, tof + ff_pitch, dt_acc_max=dt_acc_max, use_singer_acc=use_singer_acc, tau_singer=tau_singer
+        )
+        horiz_raw = torch.clamp(
+            torch.sqrt(pos_4[..., 0] * pos_4[..., 0] + pos_4[..., 1] * pos_4[..., 1] + 1e-10),
+            min=0.15,
+        )
+        dz = pos_4[..., 2] + 0.5 * GRAVITY_MS2 * tof * tof
+        dyaw_4 = torch.atan2(pos_y[..., 1], pos_y[..., 0])
+        elev_4 = torch.clamp(torch.atan2(dz, horiz_raw), pitch_min_rad, pitch_max_rad)
+        dpitch_4 = elev_4 - elev_cur.unsqueeze(-1)
+        p_norm = torch.clamp(torch.linalg.norm(pos_4, dim=-1, keepdim=True), min=1e-6)
+        cos_inc_4 = (-(pos_4 / p_norm) * norm_4).sum(dim=-1)
+        ff_lookahead = ff_pitch
+
+    valid_face = cos_inc_4 > _BALLISTICS_CFG.cos_inc_65
 
     if beta_lookahead > 0.0:
         pos_f, norm_f, _ = predict_4plates_in_level_frame(
-            state, tof + ff + dt_slew, dt_acc_max=dt_acc_max, use_singer_acc=use_singer_acc, tau_singer=tau_singer
+            state,
+            tof + ff_lookahead + dt_slew,
+            dt_acc_max=dt_acc_max,
+            use_singer_acc=use_singer_acc,
+            tau_singer=tau_singer,
         )
         pf_norm = torch.clamp(torch.linalg.norm(pos_f, dim=-1, keepdim=True), min=1e-6)
         cos_inc_f = (-(pos_f / pf_norm) * norm_f).sum(dim=-1)
@@ -442,13 +567,19 @@ def differentiable_4plate_ballistics(
     ang_err_4 = torch.sqrt(dyaw_4 * dyaw_4 + dpitch_4 * dpitch_4 + 1e-10)
     invalid_pen = torch.where(valid_face, torch.zeros_like(cos_score), torch.full_like(cos_score, 10.0))
     if use_plate_hyst:
-        # V3.4 M1 + V3.5 M3: low-speed & frontality-gated hysteresis: full 0.26 lock <=50 deg, releases >=61.3 deg
-        slow_w = torch.clamp(1.0 - state["omega"].abs() / 2.5, 0.0, 1.0).unsqueeze(-1)
+        # V3.4 M1 + V3.5 M3: low-speed & frontality-gated hysteresis (defaults: 0.26 lock, releases >=61.3 deg)
+        slow_w = torch.clamp(1.0 - state["omega"].abs() / slow_w_max, 0.0, 1.0).unsqueeze(-1)
         if use_front_gate:
-            front_gate = torch.clamp((cos_inc_4 - 0.48) / 0.16, 0.0, 1.0)
+            front_gate = torch.clamp(
+                (cos_inc_4 - _BALLISTICS_CFG.hyst_front_lo) / _BALLISTICS_CFG.hyst_front_span,
+                0.0,
+                1.0,
+            )
         else:
             front_gate = torch.ones_like(cos_inc_4)
-        hyst_bonus = 0.26 * slow_w * front_gate * torch.exp(-((ang_err_4 / 0.055) ** 2))
+        hyst_bonus = hyst_gain * slow_w * front_gate * torch.exp(
+            -((ang_err_4 / _BALLISTICS_CFG.hyst_ang_sigma) ** 2)
+        )
         cost_4 = -cos_score + 0.04 * ang_err_4 - hyst_bonus + invalid_pen
     else:
         cost_4 = -cos_score + 0.04 * ang_err_4 + invalid_pen
@@ -463,6 +594,38 @@ def differentiable_4plate_ballistics(
     best_cos = (mask * cos_inc_4).sum(dim=-1)
     best_tof = (mask * tof).sum(dim=-1)
 
+    # Guardrail/diagnostic: 0.0 when all 4 plates have invalid faces
+    has_valid_face = valid_face.any(dim=-1).to(dyaw_4.dtype)
+
+    # Analytic in-graph selected-plate line-of-sight angular velocity (zero-retrain velocity FF).
+    # Plate velocity at aim state: v_plate = v_rel + omega * r_4 * tangent(theta);
+    # tangent(theta) is derived from the same normal vector produced by plate selection.
+    r_4 = torch.stack([state["r_A"], state["r_B"], state["r_A"], state["r_B"]], dim=-1)  # [..., 4]
+    zeros_t = torch.zeros_like(norm_4[..., 0])
+    tangent_4 = torch.stack([-norm_4[..., 1], norm_4[..., 0], zeros_t], dim=-1)  # [..., 4, 3]
+    v_plate = state["v_rel"].unsqueeze(-2) + (
+        state["omega"].unsqueeze(-1) * r_4
+    ).unsqueeze(-1) * tangent_4  # [..., 4, 3]
+
+    px = pos_4[..., 0]
+    py = pos_4[..., 1]
+    pz = pos_4[..., 2]
+    vx = v_plate[..., 0]
+    vy = v_plate[..., 1]
+    vz = v_plate[..., 2]
+
+    den_yaw = torch.clamp(px * px + py * py, min=1e-4)
+    yaw_rate_4 = (px * vy - py * vx) / den_yaw
+
+    horiz_p = torch.clamp(torch.sqrt(px * px + py * py + 1e-10), min=0.15)
+    dhoriz_p = (px * vx + py * vy) / horiz_p
+    z_eff = pz + 0.5 * GRAVITY_MS2 * tof * tof
+    den_pitch = torch.clamp(horiz_p * horiz_p + z_eff * z_eff, min=1e-4)
+    pitch_rate_4 = (horiz_p * vz - z_eff * dhoriz_p) / den_pitch
+
+    yaw_rate_ff = (mask * yaw_rate_4).sum(dim=-1)
+    pitch_rate_ff = (mask * pitch_rate_4).sum(dim=-1)
+
     return {
         "dyaw_4": dyaw_4,
         "dpitch_4": dpitch_4,
@@ -475,6 +638,9 @@ def differentiable_4plate_ballistics(
         "best_dpitch": best_dpitch,
         "best_cos": best_cos,
         "best_tof": best_tof,
+        "has_valid_face": has_valid_face,
+        "yaw_rate_ff": yaw_rate_ff,
+        "pitch_rate_ff": pitch_rate_ff,
     }
 
 
@@ -1286,6 +1452,13 @@ class V3NeuralPhysicsPolicy(nn.Module):
         use_fire_v41: bool = False,
         head_dropout: float = 0.0,
         dt_aim_ff: float = 0.0,
+        dt_aim_ff_yaw: float | None = None,
+        dt_aim_ff_pitch: float | None = None,
+        slow_w_max: float = _BALLISTICS_CFG.slow_w_max,
+        hyst_gain: float = _BALLISTICS_CFG.hyst_gain,
+        v_bullet_nom: float = _BALLISTICS_CFG.v_bullet_nom,
+        pitch_min_rad: float = _BALLISTICS_CFG.pitch_min_rad,
+        pitch_max_rad: float = _BALLISTICS_CFG.pitch_max_rad,
     ) -> None:
         super().__init__()
         self.model_type = "model_a_neural_physics"
@@ -1320,7 +1493,19 @@ class V3NeuralPhysicsPolicy(nn.Module):
         self.use_ball_lead_loss = bool(use_ball_lead_loss)
         self.use_fire_v41 = bool(use_fire_v41)
         self.head_dropout = float(max(0.0, min(head_dropout, 0.3)))
-        self.dt_aim_ff = float(max(0.0, min(dt_aim_ff, 0.08)))
+        # dt_aim_ff upper bound relaxed 0.08 -> 0.15 s to cover real-robot ~60-90 ms naked Yaw lag baseline.
+        self.dt_aim_ff = float(max(0.0, min(dt_aim_ff, DT_AIM_FF_MAX_S)))
+        self.dt_aim_ff_yaw = float(
+            max(0.0, min(self.dt_aim_ff if dt_aim_ff_yaw is None else dt_aim_ff_yaw, DT_AIM_FF_MAX_S))
+        )
+        self.dt_aim_ff_pitch = float(
+            max(0.0, min(self.dt_aim_ff if dt_aim_ff_pitch is None else dt_aim_ff_pitch, DT_AIM_FF_MAX_S))
+        )
+        self.slow_w_max = float(_BALLISTICS_CFG.slow_w_max if slow_w_max is None else slow_w_max)
+        self.hyst_gain = float(_BALLISTICS_CFG.hyst_gain if hyst_gain is None else hyst_gain)
+        self.v_bullet_nom = float(_BALLISTICS_CFG.v_bullet_nom if v_bullet_nom is None else v_bullet_nom)
+        self.pitch_min_rad = float(_BALLISTICS_CFG.pitch_min_rad if pitch_min_rad is None else pitch_min_rad)
+        self.pitch_max_rad = float(_BALLISTICS_CFG.pitch_max_rad if pitch_max_rad is None else pitch_max_rad)
 
         if self.use_v4_causal:
             if self.use_kalman_prior:
@@ -1610,6 +1795,13 @@ class V3NeuralPhysicsPolicy(nn.Module):
                 use_singer_acc=self.use_singer_acc,
                 tau_singer=self.tau_singer,
                 dt_aim_ff=self.dt_aim_ff,
+                dt_aim_ff_yaw=self.dt_aim_ff_yaw,
+                dt_aim_ff_pitch=self.dt_aim_ff_pitch,
+                slow_w_max=self.slow_w_max,
+                hyst_gain=self.hyst_gain,
+                v_bullet_nom=self.v_bullet_nom,
+                pitch_min_rad=self.pitch_min_rad,
+                pitch_max_rad=self.pitch_max_rad,
             )
 
             # Compact 4-plate & selected-plate feature vectors

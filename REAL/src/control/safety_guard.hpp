@@ -48,6 +48,10 @@ class SafetyGuard {
   bool has_fired_before_ = false;
   int64_t last_fire_ts_ns_ = 0;
 
+  bool has_seen_valid_vision_ = false;
+  bool has_valid_exposure_ = false;
+  int64_t last_valid_exposure_ts_ns_ = 0;
+  uint64_t last_valid_frame_seq_ = 0;
   bool has_vision_loss_start_ = false;
   int64_t vision_loss_start_ns_ = 0;
 };

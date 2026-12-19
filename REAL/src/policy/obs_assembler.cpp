@@ -32,18 +32,14 @@ bool vec3_finite(const std::array<float, 3>& v) {
 ObsAssembler::ObsAssembler(const real_aim::CalibConfig& config) : config_(config) {}
 
 float ObsAssembler::compute_vision_age_s(const real_aim::VisionPacket& vis, int64_t now_ns) const {
-  const auto& tv = config_.vision.timing_vision;
+  // vision.exposure_ts_ns is already aligned to exposure-center time on the
+  // host monotonic clock by CameraDriver::compute_exposure_ts_ns(), regardless
+  // of timing.vision.timestamp_source. Never re-apply fallback delays here:
+  // doing so would double-count them, and a fixed constant would stop the age
+  // from growing while a frame is held.
   const double raw_age_s = static_cast<double>(now_ns - vis.exposure_ts_ns) * 1e-9;
   const double bias_s = config_.tunables.latency_trim.vision_age_bias_ms * 1e-3;
-  double age_s = 0.0;
-  if (tv.timestamp_source == "capture_start") {
-    age_s = raw_age_s + tv.fallback_exposure_half_ms * 1e-3 + bias_s;
-  } else if (tv.timestamp_source == "host_recv") {
-    age_s = tv.fallback_total_delay_ms * 1e-3 + bias_s;
-  } else {
-    // "exposure_center" (default)
-    age_s = raw_age_s + bias_s;
-  }
+  const double age_s = raw_age_s + bias_s;
   return static_cast<float>(std::max(0.0, age_s));
 }
 

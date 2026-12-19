@@ -68,15 +68,31 @@ void TargetSelector::reset() {
   has_lock_ = false;
   locked_id_ = ArmorName::NOT_ARMOR;
   last_seen_ts_ns_ = 0;
-  target_epoch_ = 0;
+  // Keep target_epoch monotonic across explicit resets: old frames from the
+  // previous session must never share an epoch with a newly re-locked target.
+  ++target_epoch_;
+  clear_switch_candidate();
 }
 
 Color TargetSelector::resolve_enemy_color() const {
   return enemy_color_;
 }
 
+void TargetSelector::clear_switch_candidate() {
+  switch_candidate_ = ArmorName::NOT_ARMOR;
+  switch_candidate_frames_ = 0;
+}
+
 void TargetSelector::set_enemy_color(Color enemy_color) {
+  if (enemy_color == enemy_color_) {
+    return;
+  }
   enemy_color_ = enemy_color;
+  has_lock_ = false;
+  locked_id_ = ArmorName::NOT_ARMOR;
+  last_seen_ts_ns_ = 0;
+  clear_switch_candidate();
+  ++target_epoch_;
 }
 
 void TargetSelector::fill_class_info(ArmorName name, TargetSelectionResult& result) const {
@@ -159,20 +175,56 @@ TargetSelectionResult TargetSelector::select(const std::vector<Armor>& armors, i
   const int64_t hold_ns = static_cast<int64_t>(std::llround(config_.target_selection.lock_hold_ms * 1e6));
   const bool locked_visible = has_lock_ && groups.find(locked_id_) != groups.end();
 
-  bool choose_new = false;
   ArmorName chosen = ArmorName::NOT_ARMOR;
   if (locked_visible) {
     chosen = locked_id_;
     last_seen_ts_ns_ = std::max(last_seen_ts_ns_, exposure_ts_ns);
+    clear_switch_candidate();
   } else if (has_lock_ && (exposure_ts_ns - last_seen_ts_ns_) <= hold_ns) {
-    // Locked target temporarily missing: hold lock, output no valid plate so the
-    // RL policy coasts on its internal GRU/Kalman prediction.
-    result.has_valid_target = false;
-    result.locked_id = locked_id_;
-    result.target_epoch = target_epoch_;
-    fill_class_info(locked_id_, result);
-    return result;
+    // Locked target temporarily missing: hold the lock and coast on the RL
+    // policy's internal prediction. If the original target has been missing
+    // longer than switch_after_missing_ms and another candidate is observed
+    // for switch_confirm_frames consecutive frames, switch early.
+    const int64_t missing_ns = exposure_ts_ns - last_seen_ts_ns_;
+    const int64_t switch_after_ns = static_cast<int64_t>(
+        std::llround(config_.target_selection.switch_after_missing_ms * 1e6));
+    const int confirm_frames =
+        std::max(1, config_.target_selection.switch_confirm_frames);
+    bool switched_early = false;
+    if (missing_ns > switch_after_ns && !groups.empty()) {
+      const ArmorName candidate = pick_new_target(groups, armors);
+      if (candidate != ArmorName::NOT_ARMOR &&
+          groups.find(candidate) != groups.end()) {
+        if (candidate == switch_candidate_) {
+          ++switch_candidate_frames_;
+        } else {
+          switch_candidate_ = candidate;
+          switch_candidate_frames_ = 1;
+        }
+        if (switch_candidate_frames_ >= confirm_frames) {
+          locked_id_ = candidate;
+          has_lock_ = true;
+          last_seen_ts_ns_ = exposure_ts_ns;
+          ++target_epoch_;
+          clear_switch_candidate();
+          chosen = candidate;
+          switched_early = true;
+        }
+      } else {
+        clear_switch_candidate();
+      }
+    } else {
+      clear_switch_candidate();
+    }
+    if (!switched_early) {
+      result.has_valid_target = false;
+      result.locked_id = locked_id_;
+      result.target_epoch = target_epoch_;
+      fill_class_info(locked_id_, result);
+      return result;
+    }
   } else {
+    clear_switch_candidate();
     if (groups.empty()) {
       if (has_lock_ && (exposure_ts_ns - last_seen_ts_ns_) > hold_ns) {
         has_lock_ = false;
@@ -184,7 +236,6 @@ TargetSelectionResult TargetSelector::select(const std::vector<Armor>& armors, i
       fill_class_info(locked_id_, result);
       return result;
     }
-    choose_new = true;
     chosen = pick_new_target(groups, armors);
     if (groups.find(chosen) == groups.end()) {
       result.has_valid_target = false;
@@ -201,7 +252,6 @@ TargetSelectionResult TargetSelector::select(const std::vector<Armor>& armors, i
       ++target_epoch_;
     }
   }
-  (void)choose_new;
 
   auto& idxs = groups[chosen];
   std::sort(idxs.begin(), idxs.end(), [&armors](std::size_t lhs, std::size_t rhs) {

@@ -440,6 +440,109 @@ bool test_full_chain_integration(const CalibConfig& base) {
   return true;
 }
 
+bool test_mode_switch_clears_state_and_blocks_unauthorized(const CalibConfig& base) {
+  CalibConfig cfg = base;
+  cfg.runtime.comms.rx_timeout_ms = 5.0;
+  cfg.runtime.blackbox_log.enabled = false;
+
+  auto mock = std::make_unique<MockTransport>();
+  MockTransport* raw = mock.get();
+  CommsManager comms(cfg, std::move(mock));
+  CHECK(comms.start());
+
+  PolicyRunner policy(cfg, std::make_unique<MockBackend>());
+  CHECK(policy.is_ready());
+  real_control::SafetyGuard guard(cfg);
+  real_vision::VisionPipeline vision(cfg.vision);
+
+  std::atomic<uint16_t> feeder_seq{0};
+  PeriodicFeeder feeder([&] {
+    const uint16_t seq = feeder_seq.fetch_add(1, std::memory_order_relaxed);
+    raw->push_rx(real_comms::encode_rx_frame(make_mcu_payload(seq)));
+  });
+  CHECK(wait_until([&] {
+    const RobotState st = comms.get_latest_state();
+    return st.valid && st.rx_ts_ns > 0;
+  }, 1000));
+
+  const real_vision::Armor armor = make_synthetic_armor(cfg.vision);
+  const int64_t now_ns = steady_now_ns();
+  const RobotState state = comms.get_latest_state();
+  CHECK(state.valid && state.aim_enabled);
+  const Eigen::Vector3f g(state.g_body[0], state.g_body[1], state.g_body[2]);
+  vision.update_g_body(g);
+  vision.set_enemy_color(state.enemy_color);
+
+  const VisionPacket vis_lock = vision.process_detections({armor}, now_ns, g);
+  CHECK(vis_lock.has_valid_target);
+  CHECK(vis_lock.target_epoch >= 1);
+
+  const PolicyOutput out_auto = policy.step(vis_lock, state, now_ns);
+  CHECK(out_auto.inference_valid);
+  const GimbalCommand cmd_auto =
+      guard.compute_command(out_auto, state, vis_lock, now_ns);
+  CHECK(std::isfinite(cmd_auto.yaw_cmd_rad));
+  CHECK(std::isfinite(cmd_auto.pitch_cmd_rad));
+
+  // Unauthorized paths must release control and never fire.
+  RobotState disabled_state = state;
+  disabled_state.aim_enabled = false;
+  const GimbalCommand cmd_disabled =
+      guard.compute_command(out_auto, disabled_state, vis_lock, now_ns + 1);
+  CHECK(!cmd_disabled.control_active && !cmd_disabled.fire);
+  CHECK(guard.last_status() == real_control::GuardStatus::AIM_DISABLED);
+
+  RobotState invalid_state = state;
+  invalid_state.valid = false;
+  const GimbalCommand cmd_invalid =
+      guard.compute_command(out_auto, invalid_state, vis_lock, now_ns + 2);
+  CHECK(!cmd_invalid.control_active && !cmd_invalid.fire);
+  CHECK(guard.last_status() == real_control::GuardStatus::IMU_STALE);
+
+  // AUTO_AIM -> IDLE transition actions: clear hidden state, guard history and
+  // vision target lock.
+  const uint64_t resets_before = policy.hidden_reset_count();
+  policy.reset();
+  guard.reset();
+  vision.reset_lock();
+  CHECK(policy.hidden_reset_count() == resets_before + 1);
+  CHECK(guard.last_status() == real_control::GuardStatus::OK);
+
+  const VisionPacket vis_empty =
+      vision.process_detections({}, now_ns + 10'000'000LL, g);
+  CHECK(!vis_empty.has_valid_target);
+  CHECK(vis_empty.locked_id == real_aim::ArmorName::NOT_ARMOR);
+  CHECK(vis_empty.target_epoch > vis_lock.target_epoch);
+
+  // IDLE -> AUTO_AIM: only a frame produced after latching enable_frame_seq
+  // is accepted for the new session.
+  const uint64_t enable_frame_seq = vis_empty.frame_seq;
+  const VisionPacket vis_relock =
+      vision.process_detections({armor}, now_ns + 20'000'000LL, g);
+  CHECK(vis_relock.frame_seq > enable_frame_seq);
+  CHECK(vis_relock.has_valid_target);
+  CHECK(vis_relock.target_epoch > vis_empty.target_epoch);
+
+  // Physical fire cooldown is preserved across policy.reset(); inference
+  // resumes cleanly on the fresh frame.
+  policy.notify_fire_executed();
+  policy.reset();
+  const PolicyOutput out_resume =
+      policy.step(vis_relock, state, now_ns + 20'000'000LL);
+  CHECK(out_resume.inference_valid);
+  CHECK(out_resume.cooldown_steps > 0);
+
+  // Even with a firing-valid policy output, invalid state cannot control/fire.
+  const GimbalCommand cmd_invalid_after = guard.compute_command(
+      out_resume, invalid_state, vis_relock, now_ns + 20'000'000LL);
+  CHECK(!cmd_invalid_after.control_active && !cmd_invalid_after.fire);
+
+  feeder.stop();
+  vision.stop();
+  comms.stop();
+  return true;
+}
+
 struct TestPathCleanup {
   std::filesystem::path dir;
   std::string file;
@@ -481,6 +584,36 @@ std::string extract_line_value(const std::string& text, const std::string& prefi
     value.pop_back();
   }
   return value;
+}
+
+bool parse_token_uint(const std::string& text, const std::string& token,
+                      uint64_t& out) {
+  const std::size_t pos = text.find(token);
+  if (pos == std::string::npos) return false;
+  const std::size_t start = pos + token.size();
+  std::size_t end = start;
+  while (end < text.size() &&
+         std::isdigit(static_cast<unsigned char>(text[end]))) {
+    ++end;
+  }
+  if (end == start) return false;
+  try {
+    out = std::stoull(text.substr(start, end - start));
+  } catch (const std::exception&) {
+    return false;
+  }
+  return true;
+}
+
+bool run_app_capture(const std::string& cmd, std::string& output) {
+  FILE* pipe = popen(cmd.c_str(), "r");
+  if (pipe == nullptr) return false;
+  char buffer[512];
+  while (std::fgets(buffer, sizeof(buffer), pipe) != nullptr) {
+    output += buffer;
+  }
+  const int status = pclose(pipe);
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 bool write_synthetic_armor_video(const std::filesystem::path& path) {
@@ -541,6 +674,7 @@ bool test_virtual_mcu_video_replay(const std::string& cfg_path,
   }
 
   CHECK(output.find("video:") != std::string::npos);
+  CHECK(output.find("[INFO] mode switch: IDLE -> AUTO_AIM") != std::string::npos);
   const std::size_t frames_pos = output.find("vision: frames=");
   CHECK(frames_pos != std::string::npos);
   const std::size_t num_start = frames_pos + std::string("vision: frames=").size();
@@ -594,6 +728,41 @@ bool test_virtual_mcu_video_replay(const std::string& cfg_path,
   return true;
 }
 
+bool test_dry_run_summary(const std::string& cfg_path,
+                          const std::filesystem::path& app_bin) {
+  CHECK(std::filesystem::exists(app_bin));
+  const std::filesystem::path tmp = make_temp_dir();
+  TestPathCleanup cleanup;
+  cleanup.dir = tmp;
+  const std::string cmd =
+      shell_quote(app_bin.string()) + " --config " + shell_quote(cfg_path) +
+      " --dry-run --steps 30 --session-tag task028_dry_run 2>&1";
+  std::string output;
+  if (!run_app_capture(cmd, output)) {
+    std::cerr << "real_aim_app --dry-run failed\n" << output << "\n";
+    return false;
+  }
+  CHECK(output.find("[INFO] mode switch: IDLE -> AUTO_AIM") != std::string::npos);
+  uint64_t mode_switches = 0;
+  uint64_t deadline_overruns = 0;
+  uint64_t loop_overrun_ticks = 0;
+  CHECK(parse_token_uint(output, "mode_switches=", mode_switches));
+  CHECK(parse_token_uint(output, "deadline_overruns=", deadline_overruns));
+  CHECK(parse_token_uint(output, "loop_overrun_ticks=", loop_overrun_ticks));
+  CHECK(mode_switches >= 1);
+  // No target in dry-run: guard/policy must not issue any release-exempt
+  // control or fire request.
+  uint64_t fire_requests = 0;
+  CHECK(parse_token_uint(output, "fire: requests=", fire_requests));
+  CHECK(fire_requests == 0);
+  const std::string bbx_path =
+      extract_line_value(output, "blackbox logger started: ");
+  if (!bbx_path.empty() && bbx_path != "(disabled)") {
+    cleanup.file = bbx_path;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -622,6 +791,14 @@ int main(int argc, char** argv) {
     }
     app_bin = app_bin.parent_path() / "real_aim_app";
   }
+  const bool mode_switch_ok =
+      test_mode_switch_clears_state_and_blocks_unauthorized(cfg);
+  if (mode_switch_ok) {
+    std::cout << "[PASS] app_integration/mode_state_machine\n";
+  } else {
+    std::cerr << "[FAIL] app_integration/mode_state_machine\n";
+  }
+
   const bool video_replay_ok = test_virtual_mcu_video_replay(cfg_path, app_bin);
   if (video_replay_ok) {
     std::cout << "[PASS] app_integration/virtual_mcu_video_replay\n";
@@ -629,7 +806,15 @@ int main(int argc, char** argv) {
     std::cerr << "[FAIL] app_integration/virtual_mcu_video_replay\n";
   }
 
-  const int passed = (full_chain_ok ? 1 : 0) + (video_replay_ok ? 1 : 0);
-  std::cout << "app_integration: " << passed << "/2 passed\n";
-  return (full_chain_ok && video_replay_ok) ? 0 : 1;
+  const bool dry_run_ok = test_dry_run_summary(cfg_path, app_bin);
+  if (dry_run_ok) {
+    std::cout << "[PASS] app_integration/dry_run_summary\n";
+  } else {
+    std::cerr << "[FAIL] app_integration/dry_run_summary\n";
+  }
+
+  const int passed = (full_chain_ok ? 1 : 0) + (mode_switch_ok ? 1 : 0) +
+                     (video_replay_ok ? 1 : 0) + (dry_run_ok ? 1 : 0);
+  std::cout << "app_integration: " << passed << "/4 passed\n";
+  return (full_chain_ok && mode_switch_ok && video_replay_ok && dry_run_ok) ? 0 : 1;
 }

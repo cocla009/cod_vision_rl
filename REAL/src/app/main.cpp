@@ -50,7 +50,7 @@ void print_usage(const char* prog) {
   std::cout << "Usage: " << prog
             << " [--config <path>] [--no-camera] [--dry-run] [--steps <N>]"
                " [--session-tag <tag>] [--rerun-addr <host:port>]"
-               " [--rerun-img-hz <0..60>]\n"
+               " [--rerun-img-hz <0..60>] [--rerun-raw-img]\n"
             << "       [--video <path>] [--video-fps <hz>] [--video-loop]"
                " [--virtual-mcu] [--enemy-color <red|blue>]"
                " [--virtual-pitch-deg <deg>]\n";
@@ -106,6 +106,30 @@ std::string color_string(real_aim::Color color) {
     case real_aim::Color::PURPLE: return "PURPLE";
   }
   return "UNKNOWN";
+}
+
+enum class RunMode { IDLE, AUTO_AIM };
+
+const char* guard_status_name(real_control::GuardStatus status) {
+  switch (status) {
+    case real_control::GuardStatus::OK: return "OK";
+    case real_control::GuardStatus::AIM_DISABLED: return "AIM_DISABLED";
+    case real_control::GuardStatus::REJECTED_NAN: return "REJECTED_NAN";
+    case real_control::GuardStatus::IMU_STALE: return "IMU_STALE";
+    case real_control::GuardStatus::WATCHDOG_TIMEOUT: return "WATCHDOG_TIMEOUT";
+    case real_control::GuardStatus::VISION_LOSS_HOLD: return "VISION_LOSS_HOLD";
+    case real_control::GuardStatus::VISION_LOSS_RELEASE: return "VISION_LOSS_RELEASE";
+  }
+  return "UNKNOWN";
+}
+
+real_aim::GimbalCommand make_release_command() {
+  real_aim::GimbalCommand cmd{};
+  cmd.control_active = false;
+  cmd.yaw_cmd_rad = 0.0f;
+  cmd.pitch_cmd_rad = 0.0f;
+  cmd.fire = false;
+  return cmd;
 }
 
 cv::Mat draw_detected_overlay(const cv::Mat& raw_small,
@@ -280,6 +304,7 @@ struct Options {
   std::string session_tag;
   std::string rerun_addr;
   double rerun_img_hz = 15.0;
+  bool rerun_raw_img = false;
   std::string video_path;
   double video_fps = 0.0;
   bool video_loop = false;
@@ -356,6 +381,8 @@ bool parse_args(int argc, char** argv, Options& opts) {
         std::cerr << "Invalid --rerun-img-hz value: " << value << "\n";
         return false;
       }
+    } else if (arg == "--rerun-raw-img") {
+      opts.rerun_raw_img = true;
     } else if (arg == "--video") {
       if (i + 1 >= argc) {
         std::cerr << "Missing value for --video\n";
@@ -546,6 +573,11 @@ int main(int argc, char** argv) {
     return 1;
   }
   std::cout << "[INFO] comms manager started (background RX/reconnect active)" << std::endl;
+  // Exposure-time gravity for PnP only (never double-rotate ONNX inputs).
+  vision.set_g_body_query(
+      [comms_ptr = comms.get()](int64_t exposure_ts_ns, Eigen::Vector3f& out_g_body) {
+        return comms_ptr->query_g_body_at(exposure_ts_ns, out_g_body);
+      });
   const bool camera_enabled = (!opts.dry_run && !opts.no_camera && !video_enabled);
   const bool vision_input_enabled = camera_enabled || video_enabled;
   if (camera_enabled) {
@@ -603,6 +635,7 @@ int main(int argc, char** argv) {
   std::thread rerun_img_thread;
   if (rerun_active && vision_input_enabled && opts.rerun_img_hz > 0.0) {
     vision.set_debug_capture_enabled(true);
+    vision.set_debug_capture_hz(opts.rerun_img_hz);
     rerun_img_thread = std::thread([&]() {
       const int64_t min_period_ns =
           static_cast<int64_t>(1e9 / opts.rerun_img_hz);
@@ -633,11 +666,13 @@ int main(int argc, char** argv) {
         } else {
           raw_small = snap.raw_bgr;
         }
-        std::vector<uchar> raw_jpg;
-        if (cv::imencode(".jpg", raw_small, raw_jpg, jpeg_params)) {
-          rerun_bridge.push_image_jpeg(
-              real_telemetry::kRerunChanRawImage, snap.exposure_ts_ns,
-              std::vector<uint8_t>(raw_jpg.begin(), raw_jpg.end()));
+        if (opts.rerun_raw_img) {
+          std::vector<uchar> raw_jpg;
+          if (cv::imencode(".jpg", raw_small, raw_jpg, jpeg_params)) {
+            rerun_bridge.push_image_jpeg(
+                real_telemetry::kRerunChanRawImage, snap.exposure_ts_ns,
+                std::vector<uint8_t>(raw_jpg.begin(), raw_jpg.end()));
+          }
         }
         const cv::Mat det_small = draw_detected_overlay(raw_small, snap, cfg.vision);
         std::vector<uchar> det_jpg;
@@ -649,7 +684,8 @@ int main(int argc, char** argv) {
       }
     });
     std::cout << "[INFO] rerun image thread started at " << opts.rerun_img_hz
-              << " Hz" << std::endl;
+              << " Hz (raw_img=" << (opts.rerun_raw_img ? 1 : 0) << ")"
+              << std::endl;
   }
 
   std::atomic<bool> video_stop{false};
@@ -714,6 +750,12 @@ int main(int argc, char** argv) {
   }
 
   uint64_t ticks = 0;
+  uint64_t fire_requests = 0;
+  uint64_t fire_tx_ok = 0;
+  uint64_t fire_tx_fail = 0;
+  uint64_t deadline_overruns = 0;
+  uint64_t loop_overrun_ticks = 0;
+  uint64_t mode_switches = 0;
   bool logged_state_valid = false;
   bool logged_first_vision_frame = false;
   bool logged_first_target = false;
@@ -721,12 +763,46 @@ int main(int argc, char** argv) {
   bool warned_no_vision = false;
   uint64_t last_vision_frame_seq = 0;
   bool last_vision_target_valid = false;
+  const int64_t imu_stale_ns = static_cast<int64_t>(
+      std::llround(std::max(0.0, cfg.timing.imu.stale_timeout_ms) * 1e6));
+  const int64_t watchdog_ns = static_cast<int64_t>(
+      std::llround(std::max(0.0, cfg.safety.watchdog.timeout_ms) * 1e6));
+  const int64_t deadline_ns = std::min(2 * period_ns, watchdog_ns);
+  RunMode run_mode = RunMode::IDLE;
+  bool arm_pending = false;
+  uint64_t enable_frame_seq = 0;
+  uint64_t last_reconnect_count = comms->get_stats().reconnect_count;
+
+  auto enter_idle = [&](const std::string& reason) {
+    const bool was_auto_aim = (run_mode == RunMode::AUTO_AIM);
+    // Clean every piece of AUTO_AIM session state; physical fire cooldown
+    // history in PolicyRunner / SafetyGuard is intentionally preserved.
+    policy.reset();
+    guard.reset();
+    vision.reset_lock();
+    arm_pending = false;
+    enable_frame_seq = 0;
+    if (was_auto_aim) {
+      run_mode = RunMode::IDLE;
+      ++mode_switches;
+      std::cout << "[INFO] mode switch: AUTO_AIM -> IDLE (" << reason << ")"
+                << std::endl;
+    } else {
+      std::cout << "[INFO] mode reset: IDLE (" << reason << ")" << std::endl;
+    }
+  };
+
   const int64_t loop_start_ns = monotonic_now_ns();
   int64_t next_status_ns = loop_start_ns + 1'000'000'000LL;
   auto next_tick = std::chrono::steady_clock::now();
   while (g_running != 0 && (opts.steps == 0 || ticks < opts.steps)) {
     const int64_t now_ns = monotonic_now_ns();
     const real_aim::RobotState state = comms->get_latest_state();
+    const real_comms::CommsStats cs_tick = comms->get_stats();
+    const bool reconnect_event = cs_tick.reconnect_count > last_reconnect_count;
+    if (reconnect_event) {
+      last_reconnect_count = cs_tick.reconnect_count;
+    }
     latest_g_body_x.store(state.g_body[0], std::memory_order_relaxed);
     latest_g_body_y.store(state.g_body[1], std::memory_order_relaxed);
     latest_g_body_z.store(state.g_body[2], std::memory_order_relaxed);
@@ -737,13 +813,114 @@ int main(int argc, char** argv) {
     last_vision_frame_seq = vis.frame_seq;
     last_vision_target_valid = vis.has_valid_target;
 
-    const real_aim::PolicyOutput out = policy.step(vis, state, now_ns);
-    const real_aim::GimbalCommand cmd = guard.compute_command(out, state, vis, now_ns);
-    if (cmd.fire) {
-      policy.notify_fire_executed();
+    // Explicit IDLE / AUTO_AIM mode state machine.
+    if (run_mode == RunMode::AUTO_AIM) {
+      if (reconnect_event || !state.valid || !state.aim_enabled) {
+        std::string reason;
+        if (reconnect_event) {
+          reason = "serial_reconnect";
+        } else if (!state.valid) {
+          reason = "state_invalid";
+        } else {
+          reason = "aim_disabled";
+        }
+        enter_idle(reason);
+      }
+    } else if (reconnect_event) {
+      enter_idle("serial_reconnect");
+    } else if (state.valid && state.aim_enabled) {
+      const bool imu_fresh =
+          state.rx_ts_ns > 0 && (now_ns - state.rx_ts_ns) <= imu_stale_ns;
+      if (!imu_fresh) {
+        arm_pending = false;
+      } else {
+        if (!arm_pending) {
+          arm_pending = true;
+          enable_frame_seq = vis.frame_seq;
+        }
+        // Require a vision packet produced after entering AUTO_AIM (when a
+        // vision input exists) so backlogged IDLE frames never feed the new
+        // session. In no-vision modes this wait is skipped.
+        const bool fresh_frame_ready =
+            (!vision_input_enabled) || (vis.frame_seq > enable_frame_seq);
+        if (fresh_frame_ready) {
+          run_mode = RunMode::AUTO_AIM;
+          arm_pending = false;
+          ++mode_switches;
+          std::cout << "[INFO] mode switch: IDLE -> AUTO_AIM (frame_seq="
+                    << vis.frame_seq << ")" << std::endl;
+        }
+      }
+    } else {
+      arm_pending = false;
     }
 
-    (void)comms->send_command(cmd);
+    real_aim::PolicyOutput out{};
+    real_aim::GimbalCommand cmd{};
+    if (run_mode == RunMode::AUTO_AIM) {
+      out = policy.step(vis, state, now_ns);
+      cmd = guard.compute_command(out, state, vis, now_ns);
+      const real_control::GuardStatus guard_status = guard.last_status();
+      if (guard_status == real_control::GuardStatus::WATCHDOG_TIMEOUT ||
+          guard_status == real_control::GuardStatus::IMU_STALE) {
+        enter_idle(std::string("guard=") + guard_status_name(guard_status));
+        cmd = make_release_command();
+      } else {
+        // Pre-send deadline and authorization recheck against the freshest
+        // monotonic time and MCU state snapshot.
+        const int64_t send_now_ns = monotonic_now_ns();
+        const real_aim::RobotState latest_state = comms->get_latest_state();
+        const bool deadline_missed =
+            (send_now_ns - now_ns) > deadline_ns;
+        if (deadline_missed) {
+          ++deadline_overruns;
+        }
+        const bool latest_unauthorized =
+            (!latest_state.valid) || (!latest_state.aim_enabled);
+        const bool latest_imu_stale =
+            (!latest_state.valid) || (latest_state.rx_ts_ns <= 0) ||
+            ((send_now_ns - latest_state.rx_ts_ns) > imu_stale_ns);
+        if (deadline_missed || latest_unauthorized || latest_imu_stale) {
+          cmd = make_release_command();
+          if (latest_unauthorized || latest_imu_stale) {
+            std::string reason;
+            if (!latest_state.valid) {
+              reason = "latest_state_invalid";
+            } else if (!latest_state.aim_enabled) {
+              reason = "latest_aim_disabled";
+            } else {
+              reason = "latest_imu_stale";
+            }
+            enter_idle(reason);
+          }
+        }
+      }
+    } else {
+      // IDLE: keep camera/vision warm, skip inference so hidden state does
+      // not drift while idle, and always send a clean release command.
+      out.inference_valid = false;
+      out.fire_ready = false;
+      out.infer_ms = 0.0f;
+      out.action_mean.fill(0.0f);
+      out.est_pred.fill(0.0f);
+      out.cooldown_steps = 0;
+      cmd = make_release_command();
+    }
+
+    if (cmd.fire) {
+      ++fire_requests;
+      // Conservative cooldown: keep the physical cooldown even if the TX fails;
+      // never auto-retry an unconfirmed request.
+      policy.notify_fire_executed();
+    }
+    const bool tx_ok = comms->send_command(cmd);
+    if (cmd.fire) {
+      if (tx_ok) {
+        ++fire_tx_ok;
+      } else {
+        ++fire_tx_fail;
+      }
+    }
     real_aim::BlackBoxFrame frame{};
     frame.now_ns = now_ns;
     frame.vision = vis;
@@ -844,7 +1021,10 @@ int main(int argc, char** argv) {
     ++ticks;
     next_tick += std::chrono::nanoseconds(period_ns);
     const auto after = std::chrono::steady_clock::now();
-    if (after > next_tick + std::chrono::nanoseconds(period_ns)) {
+    if (after > next_tick) {
+      // Overrun tick: strictly skip catch-up instead of running dense ticks
+      // that would fabricate 10 ms motion.
+      ++loop_overrun_ticks;
       next_tick = after;
     }
     std::this_thread::sleep_until(next_tick);
@@ -856,7 +1036,9 @@ int main(int argc, char** argv) {
   release.yaw_cmd_rad = 0.0f;
   release.pitch_cmd_rad = 0.0f;
   release.fire = false;
-  (void)comms->send_command(release);
+  if (!comms->send_command(release)) {
+    std::cerr << "[WARN] failed to send final release command\n";
+  }
 
   if (rerun_img_thread.joinable()) {
     rerun_img_stop.store(true, std::memory_order_relaxed);
@@ -881,6 +1063,8 @@ int main(int argc, char** argv) {
   std::cout << "mode: " << mode_label << "\n";
   std::cout << "ticks: " << ticks << "\n";
   std::cout << "policy: ready=1 hidden_reset_count=" << policy.hidden_reset_count() << "\n";
+  std::cout << "fire: requests=" << fire_requests
+            << " tx_ok=" << fire_tx_ok << " tx_fail=" << fire_tx_fail << "\n";
   std::cout << "blackbox: frames_recorded=" << ts.frames_recorded
             << " frames_written=" << ts.frames_written
             << " frames_dropped=" << ts.frames_dropped << " infer_ms_p50=" << std::fixed
@@ -893,6 +1077,9 @@ int main(int argc, char** argv) {
             << " reconnect_count=" << cs.reconnect_count << "\n";
   std::cout << "vision: frames=" << last_vision_frame_seq
             << " target_valid=" << (last_vision_target_valid ? 1 : 0) << "\n";
+  std::cout << "runtime: deadline_overruns=" << deadline_overruns
+            << " loop_overrun_ticks=" << loop_overrun_ticks
+            << " mode_switches=" << mode_switches << "\n";
   const real_telemetry::RerunBridgeStats rs = rerun_bridge.stats();
   std::cout << "rerun: frames_sent=" << rs.frames_sent
             << " images_sent=" << rs.images_sent
