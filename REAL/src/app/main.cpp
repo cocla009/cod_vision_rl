@@ -809,6 +809,10 @@ int main(int argc, char** argv) {
   bool arm_pending = false;
   uint64_t enable_frame_seq = 0;
   uint64_t last_reconnect_count = comms->get_stats().reconnect_count;
+  float yaw_ff_lpf_rads = 0.0f;
+  float pitch_ff_lpf_rads = 0.0f;
+  bool ff_lpf_initialized = false;
+  uint64_t ff_last_target_epoch = 0;
 
   auto enter_idle = [&](const std::string& reason) {
     const bool was_auto_aim = (run_mode == RunMode::AUTO_AIM);
@@ -819,6 +823,10 @@ int main(int argc, char** argv) {
     vision.reset_lock();
     arm_pending = false;
     enable_frame_seq = 0;
+    yaw_ff_lpf_rads = 0.0f;
+    pitch_ff_lpf_rads = 0.0f;
+    ff_lpf_initialized = false;
+    ff_last_target_epoch = 0;
     if (was_auto_aim) {
       run_mode = RunMode::IDLE;
       ++mode_switches;
@@ -962,10 +970,42 @@ int main(int argc, char** argv) {
     if (run_mode == RunMode::AUTO_AIM && cmd.control_active && out.inference_valid) {
       const real_policy::AuxFeedforward& aux_ff = policy.last_aux_ff();
       if (aux_ff.valid) {
-        yaw_rate_ff_rads = aux_ff.yaw_rate_ff_rads;
-        pitch_rate_ff_rads = aux_ff.pitch_rate_ff_rads;
+        // Attenuate unidirectional yaw_rate_ff during target spin so the MCU
+        // velocity loop is not dragged off-center while the gimbal only needs
+        // small oscillations around the spin center (est_pred[6] = omega / 12).
+        constexpr float kSpinFadeStartRads = 1.2f;
+        constexpr float kSpinFadeEndRads = 3.0f;
+        constexpr float kFfLpfAlpha = 0.35f;
+        const float omega_abs = std::isfinite(out.est_pred[6])
+                                    ? (std::abs(out.est_pred[6]) * 12.0f)
+                                    : 0.0f;
+        const float spin_scale =
+            std::clamp((kSpinFadeEndRads - omega_abs) /
+                           (kSpinFadeEndRads - kSpinFadeStartRads),
+                       0.0f, 1.0f);
+        const float target_yaw_ff = aux_ff.yaw_rate_ff_rads * spin_scale;
+        const float target_pitch_ff = aux_ff.pitch_rate_ff_rads;
+        if (!ff_lpf_initialized || vis.target_epoch != ff_last_target_epoch) {
+          yaw_ff_lpf_rads = target_yaw_ff;
+          pitch_ff_lpf_rads = target_pitch_ff;
+          ff_lpf_initialized = true;
+          ff_last_target_epoch = vis.target_epoch;
+        } else {
+          yaw_ff_lpf_rads += kFfLpfAlpha * (target_yaw_ff - yaw_ff_lpf_rads);
+          pitch_ff_lpf_rads += kFfLpfAlpha * (target_pitch_ff - pitch_ff_lpf_rads);
+        }
+        yaw_rate_ff_rads = yaw_ff_lpf_rads;
+        pitch_rate_ff_rads = pitch_ff_lpf_rads;
         ff_valid = true;
+      } else {
+        ff_lpf_initialized = false;
+        yaw_ff_lpf_rads = 0.0f;
+        pitch_ff_lpf_rads = 0.0f;
       }
+    } else {
+      ff_lpf_initialized = false;
+      yaw_ff_lpf_rads = 0.0f;
+      pitch_ff_lpf_rads = 0.0f;
     }
     const bool tx_ok = comms->send_command_with_ff(
         cmd, yaw_rate_ff_rads, pitch_rate_ff_rads, ff_valid, tx_fire_req_id);
