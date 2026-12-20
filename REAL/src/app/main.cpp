@@ -1154,12 +1154,20 @@ int main(int argc, char** argv) {
               const float nrm_y = vis.plates[0].pnp_rot6d[1];
               if (std::isfinite(nrm_x) && std::isfinite(nrm_y) &&
                   nrm_x < -0.1f) {
+                const float vis_age_s = std::clamp(
+                    static_cast<float>(vision_age_ns) * 1e-9f, 0.0f, 0.05f);
+                const float t_phase = vis_age_s + t_imp;
                 const float phi_now = std::atan2(nrm_y, -nrm_x);
-                const float phi_imp = phi_now - omega_signed_lpf * t_imp;
+                const float phi_imp = phi_now - omega_signed_lpf * t_phase;
                 float rem = std::fmod(phi_imp + kQuarterPi, kHalfPi);
                 if (rem < 0.0f) rem += kHalfPi;
                 rem -= kQuarterPi;
-                if (std::abs(rem) <= 0.125f) {  // +/-7.16 deg dead-center
+                // Directional phase relative to spin motion (- -> 0 -> +) so
+                // firing triggers across dead-center [-3 deg, +6 deg] instead
+                // of firing early on the leading edge.
+                const float srem =
+                    rem * ((omega_signed_lpf < 0.0f) ? 1.0f : -1.0f);
+                if (srem >= -0.0524f && srem <= 0.1047f) {
                   cmd.fire = true;
                 }
               }
@@ -1169,28 +1177,19 @@ int main(int argc, char** argv) {
       }
 
       if (center_lock_weight <= 0.5f && cmd.fire) {
-        // 1) Slow/medium spin sweet-spot + steady-gimbal fire gate.
+        // Gentle leaving-plate suppression during slow/medium spin only;
+        // preserve full fire rate during strafe and incoming/center windows.
         if (omega_abs_lpf >= 1.5f && vis.has_valid_target &&
             vis.plates[0].is_valid()) {
           const float nrm_y = vis.plates[0].pnp_rot6d[1];
-          const float gyro_z = state.gyro_body_rads[2];
           if (std::isfinite(nrm_y)) {
             const float omega_sign =
                 (omega_signed_lpf >= 0.0f) ? 1.0f : -1.0f;
             const float phase_leaving = nrm_y * (-omega_sign);
-            if (phase_leaving > 0.10f || phase_leaving < -0.35f) {
+            if (phase_leaving > 0.15f) {
               cmd.fire = false;
             }
           }
-          if (std::isfinite(gyro_z) && std::abs(gyro_z) > 0.80f) {
-            cmd.fire = false;
-          }
-        }
-        // 2) Strafe reversal / large step catch-up tracking-error gate (>2.2 deg).
-        const float track_err_abs =
-            std::abs(wrap_pi_f(cmd.yaw_cmd_rad - state.yaw_imu_rad));
-        if (track_err_abs > 0.0384f) {
-          cmd.fire = false;
         }
       }
     } else {
