@@ -344,6 +344,7 @@ struct Options {
   bool virtual_mcu = false;
   uint8_t enemy_color = 0;  // 0 = RED, 1 = BLUE
   double virtual_pitch_deg = 0.0;
+  bool legacy_host_spin_shaping = false;
   bool show_help = false;
 };
 
@@ -485,6 +486,8 @@ bool parse_args(int argc, char** argv, Options& opts) {
         std::cerr << "Invalid --virtual-pitch-deg value: " << value << "\n";
         return false;
       }
+    } else if (arg == "--legacy-host-spin-shaping") {
+      opts.legacy_host_spin_shaping = true;
     } else if (arg == "--help" || arg == "-h") {
       opts.show_help = true;
       return true;
@@ -980,15 +983,10 @@ int main(int argc, char** argv) {
       cmd = make_release_command();
     }
 
-    // Spin-aware control shaping:
-    //   1) World-frame alpha-beta spin-center tracker (rejects 5 Hz plate-switch
-    //      velocity ripple while tracking slow chassis translation with zero lag)
-    //      + Schmitt trigger (5.5 / 4.2 rad/s, dwell 150 / 250 ms, 0.25 s ramp)
-    //      + phase-predictive center-window firing for fast spin.
-    //   2) Sweet-spot + steady-gimbal fire gate for slow/medium spin
-    //      (1.5 <= |omega| < 5.5 rad/s).
-    //   3) Tracking-error fire gate during non-center-lock strafe reversals.
-    if (run_mode == RunMode::AUTO_AIM && cmd.control_active && out.inference_valid) {
+    // Optional legacy host-side spin shaping (disabled by default; use
+    // --legacy-host-spin-shaping only for old models without ONNX-native
+    // center-lock and FireProbHead calibration).
+    if (opts.legacy_host_spin_shaping && run_mode == RunMode::AUTO_AIM && cmd.control_active && out.inference_valid) {
       constexpr float kPi = 3.14159265358979323846f;
       constexpr float kHalfPi = 0.5f * kPi;
       constexpr float kQuarterPi = 0.25f * kPi;
@@ -1233,10 +1231,11 @@ int main(int argc, char** argv) {
         constexpr float kSpinFadeStartRads = 1.2f;
         constexpr float kSpinFadeEndRads = 3.0f;
         constexpr float kFfLpfAlpha = 0.55f;
-        const float spin_scale =
-            std::clamp((kSpinFadeEndRads - omega_abs_lpf) /
-                           (kSpinFadeEndRads - kSpinFadeStartRads),
-                       0.0f, 1.0f);
+        const float spin_scale = opts.legacy_host_spin_shaping
+            ? std::clamp((kSpinFadeEndRads - omega_abs_lpf) /
+                             (kSpinFadeEndRads - kSpinFadeStartRads),
+                         0.0f, 1.0f)
+            : 1.0f;
         const float target_yaw_ff = aux_ff.yaw_rate_ff_rads * spin_scale;
         const float target_pitch_ff = aux_ff.pitch_rate_ff_rads;
         if (!ff_lpf_initialized || vis.target_epoch != ff_last_target_epoch) {
