@@ -28,6 +28,10 @@ class TargetAndEgoArena:
 
         # Pitch pivot height above ego ground from URDF: 0.2876 m
         self.ego_pitch_height = float(robot_cfg["joints"]["pitch"]["origin_height_above_ground_m"])
+        p_lim = robot_cfg.get("joints", {}).get("pitch", {}).get("limits_std_elev_deg", {})
+        pitch_hard_min_deg = float(p_lim.get("hard_min_deg", -10.0))
+        # Keep 1 deg margin above hard_min_deg (legacy -10 -> 9.0 deg; Real2Sim -24 -> 22.0 deg)
+        self.max_depress_sample_deg = min(max(abs(pitch_hard_min_deg) - 1.0, 5.0), 22.0)
         ch = robot_cfg["chassis_ego"]
         self.ego_v_max = float(ch["max_linear_vel_ms"])          # 2.5 m/s
         self.ego_a_max = float(ch["max_linear_acc_ms2"])         # 2.0 m/s^2
@@ -180,8 +184,12 @@ class TargetAndEgoArena:
         # Still sample full [d_lo, d_hi] when flat/low-to-high, and ensure feasible min distance for high-to-low
         # (or let curriculum train on feasible high-to-low distances >= ~1.8m when dz > 0.35m while still testing 0.5m flat!)
         dz_view = (ego_z + self.ego_pitch_height) - (tgt_z + z_base)
-        # Minimum distance where target isn't hopelessly beyond -10.5 deg hard stop (tan(10 deg) ≈ 0.176 -> d >= dz/0.18)
-        d_min_eff = torch.clamp(dz_view / math.tan(math.radians(9.0)), min=d_lo, max=min(3.8, d_hi - 0.5))
+        # Minimum distance where target isn't hopelessly beyond the robot's pitch depression limit
+        d_min_eff = torch.clamp(
+            dz_view / math.tan(math.radians(self.max_depress_sample_deg)),
+            min=d_lo,
+            max=min(3.8, d_hi - 0.5),
+        )
         u_d = torch.rand(n, device=dev)
         # 50% log-uniform (rich near-range), 50% uniform (rich far-range up to 8m)
         log_d = torch.exp(torch.log(d_min_eff) + u_d * (math.log(d_hi) - torch.log(d_min_eff)))

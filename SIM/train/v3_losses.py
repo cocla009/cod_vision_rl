@@ -770,7 +770,9 @@ def _compute_model_a_loss_fp32(
 
     # Residual regularization: keep residual small overall, and extra calm on truly static targets
     res_rad = out["res_rad"]
-    res_sq = (res_rad[..., 0] / 0.05) ** 2 + (res_rad[..., 1] / 0.035) ** 2
+    res_y_scale = max(float(getattr(policy, "res_max_yaw_rad", 0.05)), 0.02)
+    res_p_scale = max(float(getattr(policy, "res_max_pitch_rad", 0.035)), 0.02)
+    res_sq = (res_rad[..., 0] / res_y_scale) ** 2 + (res_rad[..., 1] / res_p_scale) ** 2
     res_w = 0.02 + 0.18 * gt["is_static_rel"]
     loss_res_reg = _masked_mean(res_w * res_sq, valid_mask)
 

@@ -632,6 +632,7 @@ def differentiable_4plate_ballistics(
     # Blends best_dyaw toward predicted robot spin center and switches yaw_rate_ff to
     # center angular velocity so the gimbal stays rock-solid on high-speed spin without
     # external C++ overrides, allowing FireProbHead to learn optimal center-crossing fire.
+    best_plate_dyaw = best_dyaw
     if center_lock_hi_rads > center_lock_lo_rads and center_lock_hi_rads > 0.0:
         w_cl = torch.clamp(
             (state["omega"].abs() - float(center_lock_lo_rads))
@@ -665,6 +666,7 @@ def differentiable_4plate_ballistics(
         "norm_4": norm_4,
         "best_idx": best_idx,
         "best_dyaw": best_dyaw,
+        "best_plate_dyaw": best_plate_dyaw,
         "best_dpitch": best_dpitch,
         "best_cos": best_cos,
         "best_tof": best_tof,
@@ -1909,9 +1911,13 @@ class V3NeuralPhysicsPolicy(nn.Module):
                 th_h_hat = torch.clamp(0.125 / d_safe, min=0.02)
                 p_xy2 = torch.clamp(p_c_d[..., 0] * p_c_d[..., 0] + p_c_d[..., 1] * p_c_d[..., 1], min=0.16)
                 los_yaw_rate = (p_c_d[..., 0] * v_rel_d[..., 1] - p_c_d[..., 1] * v_rel_d[..., 0]) / p_xy2
+                # Use pre-center-lock best_plate_dyaw so FireProbHead always sees true
+                # angular error to the incoming armor plate (bit-identical when center_lock is off,
+                # and avoids the center-lock blind spot where final_dyaw -> 0 between plates).
+                fire_plate_dyaw = ball["best_plate_dyaw"].detach() + res_yaw
                 fire_v41_extra = torch.stack(
                     [
-                        torch.clamp(final_dyaw.detach() / th_w_hat, min=-4.0, max=4.0),
+                        torch.clamp(fire_plate_dyaw.detach() / th_w_hat, min=-4.0, max=4.0),
                         torch.clamp(final_dpitch.detach() / th_h_hat, min=-4.0, max=4.0),
                         torch.clamp(d_hat / 5.0, min=0.0, max=2.0),
                         torch.clamp((gyro_z_L - los_yaw_rate) / 6.0, min=-2.0, max=2.0),

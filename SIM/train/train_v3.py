@@ -945,6 +945,9 @@ def main() -> None:
     p.add_argument("--hyst_gain", type=float, default=-1.0, help="Optional override for plate-selection hyst_gain")
     p.add_argument("--center_lock_lo", type=float, default=0.0, help="High-spin center-lock ramp start |omega| (rad/s)")
     p.add_argument("--center_lock_hi", type=float, default=0.0, help="High-spin center-lock ramp end |omega| (rad/s)")
+    p.add_argument("--res_max_yaw_rad", type=float, default=-1.0, help="Optional override for ResidualHead yaw bound (rad; <0 keeps default 0.05/ckpt)")
+    p.add_argument("--tau_target_nonspin_hps", type=float, default=15.0, help="Per-round best_tau selector NonSpHPS target (12.5 for Real2Sim v2)")
+    p.add_argument("--tau_target_min_spin_hps", type=float, default=5.0, help="Per-round best_tau selector MinSpHPS target")
     p.add_argument("--pitch_min_deg", type=float, default=None, help="Optional override for pitch_min_rad on resume")
     p.add_argument("--pitch_max_deg", type=float, default=None, help="Optional override for pitch_max_rad on resume")
     p.add_argument("--seed", type=int, default=42)
@@ -996,6 +999,8 @@ def main() -> None:
             if args.center_lock_hi > args.center_lock_lo and args.center_lock_hi > 0.0:
                 policy.center_lock_lo_rads = float(args.center_lock_lo)
                 policy.center_lock_hi_rads = float(args.center_lock_hi)
+            if args.res_max_yaw_rad > 0.0:
+                policy.res_max_yaw_rad = float(args.res_max_yaw_rad)
             if args.use_ball_lead_loss:
                 policy.use_ball_lead_loss = True
             if args.use_fire_v41:
@@ -1007,7 +1012,8 @@ def main() -> None:
         print(
             f"[V3 Resume] Loaded {args.resume} | fire_tau={float(policy.fire_tau.item()):.2f} | "
             f"ff_yaw={getattr(policy, 'dt_aim_ff_yaw', 0.0)*1000:.1f}ms ff_pitch={getattr(policy, 'dt_aim_ff_pitch', 0.0)*1000:.1f}ms | "
-            f"v_nom={getattr(policy, 'v_bullet_nom', 24.5):.2f}m/s cl=[{getattr(policy, 'center_lock_lo_rads', 0.0):.1f},{getattr(policy, 'center_lock_hi_rads', 0.0):.1f}] | "
+            f"v_nom={getattr(policy, 'v_bullet_nom', 24.5):.2f}m/s cl=[{getattr(policy, 'center_lock_lo_rads', 0.0):.1f},{getattr(policy, 'center_lock_hi_rads', 0.0):.1f}] "
+            f"res_y={math.degrees(getattr(policy, 'res_max_yaw_rad', 0.05)):.2f}deg | "
             f"ball_e2e={int(getattr(policy, 'use_ball_lead_loss', False))} fire41={int(getattr(policy, 'use_fire_v41', False))} | "
             f"pitch=[{math.degrees(getattr(policy, 'pitch_min_rad', -0.1745)):.1f}, {math.degrees(getattr(policy, 'pitch_max_rad', 0.7854)):.1f}]deg",
             flush=True,
@@ -1019,6 +1025,7 @@ def main() -> None:
             num_layers=args.num_layers,
             act_scale_yaw=act_sy,
             act_scale_pitch=act_sp,
+            res_max_yaw_rad=float(args.res_max_yaw_rad) if args.res_max_yaw_rad > 0.0 else 0.05,
             use_third_order_spin=bool(args.third_order_spin),
             beta_lookahead=args.beta_lookahead,
             dt_slew=args.dt_slew,
@@ -1196,19 +1203,25 @@ def main() -> None:
                 flush=True,
             )
 
-        # Select best working point satisfying user's frozen stratified HPS rule with generous MuJoCo margin:
-        # NonSpHPS >= 15.00 and MinSpHPS >= 5.00 (fallback >= 4.20 / 14.50) -> maximize AllHit
+        # Select best working point satisfying stratified HPS rule:
+        # NonSpHPS >= tau_target_nonspin_hps and MinSpHPS >= tau_target_min_spin_hps -> maximize AllHit
         best_tau = args.fire_tau
         best_hit = -1.0
+        t_nonsp = float(args.tau_target_nonspin_hps)
+        t_minsp = float(args.tau_target_min_spin_hps)
         for tk, m in eval_res.items():
             t_val = float(tk.split("_")[1])
-            if m["min_spin_cell_hps"] >= 5.0 and m["nonspin_hps"] >= 15.0 and m["all_hit"] > best_hit:
+            if m["min_spin_cell_hps"] >= t_minsp and m["nonspin_hps"] >= t_nonsp and m["all_hit"] > best_hit:
                 best_hit = m["all_hit"]
                 best_tau = t_val
         if best_hit < 0.0:
             for tk, m in eval_res.items():
                 t_val = float(tk.split("_")[1])
-                if m["min_spin_cell_hps"] >= 4.2 and m["nonspin_hps"] >= 14.5 and m["all_hit"] > best_hit:
+                if (
+                    m["min_spin_cell_hps"] >= max(t_minsp - 0.8, 3.0)
+                    and m["nonspin_hps"] >= max(t_nonsp - 0.5, 10.0)
+                    and m["all_hit"] > best_hit
+                ):
                     best_hit = m["all_hit"]
                     best_tau = t_val
         policy.set_fire_tau(best_tau)
