@@ -110,6 +110,13 @@ def collect_trajectories(
     use_singer_acc: bool = False,
     tau_singer: float = 0.18,
     dt_aim_ff: float = 0.0,
+    dt_aim_ff_yaw: float | None = None,
+    dt_aim_ff_pitch: float | None = None,
+    slow_w_max: float = _BALLISTICS_CFG.slow_w_max,
+    hyst_gain: float = _BALLISTICS_CFG.hyst_gain,
+    v_bullet_nom: float = _BALLISTICS_CFG.v_bullet_nom,
+    center_lock_lo_rads: float = 0.0,
+    center_lock_hi_rads: float = 0.0,
 ) -> dict[str, torch.Tensor]:
     """
     Collect full unbroken trajectories of shape [T, N_total, ...] stored on CPU RAM.
@@ -246,6 +253,13 @@ def collect_trajectories(
                 use_singer_acc=use_singer_acc,
                 tau_singer=tau_singer,
                 dt_aim_ff=dt_aim_ff,
+                dt_aim_ff_yaw=dt_aim_ff_yaw,
+                dt_aim_ff_pitch=dt_aim_ff_pitch,
+                slow_w_max=slow_w_max,
+                hyst_gain=hyst_gain,
+                v_bullet_nom=v_bullet_nom,
+                center_lock_lo_rads=center_lock_lo_rads,
+                center_lock_hi_rads=center_lock_hi_rads,
             )
             if use_replay_phit:
                 R_wb_t = env.gimbal.get_rotmat_world(env.arena.ego_roll_tilt)
@@ -263,7 +277,12 @@ def collect_trajectories(
                 ep_gt.setdefault(k, []).append(v.detach().clone())
 
             # Compute action
-            if dt_aim_ff > 0.0:
+            ff_any = max(
+                float(dt_aim_ff),
+                float(dt_aim_ff_yaw) if dt_aim_ff_yaw is not None else 0.0,
+                float(dt_aim_ff_pitch) if dt_aim_ff_pitch is not None else 0.0,
+            )
+            if ff_any > 0.0 or center_lock_hi_rads > center_lock_lo_rads:
                 oracle_aim = torch.stack(
                     [
                         torch.clamp(gt["best_dyaw"] / float(env.act_scale_yaw), -1.0, 1.0),
@@ -827,6 +846,8 @@ def save_v3_checkpoint(
                 "v_bullet_nom": getattr(policy, "v_bullet_nom", _BALLISTICS_CFG.v_bullet_nom),
                 "pitch_min_rad": getattr(policy, "pitch_min_rad", _BALLISTICS_CFG.pitch_min_rad),
                 "pitch_max_rad": getattr(policy, "pitch_max_rad", _BALLISTICS_CFG.pitch_max_rad),
+                "center_lock_lo_rads": getattr(policy, "center_lock_lo_rads", 0.0),
+                "center_lock_hi_rads": getattr(policy, "center_lock_hi_rads", 0.0),
             }
         )
     torch.save({"v3_cfg": cfg, "state_dict": policy.state_dict(), "meta": meta}, str(ckpt_path))
@@ -919,6 +940,11 @@ def main() -> None:
     p.add_argument("--train_modules", choices=["all", "fire_head", "fire_residual"], default="all", help="Staged fine-tuning scope (freeze backbone when != all)")
     p.add_argument("--dt_aim_ff_yaw", type=float, default=-1.0, help="Optional override for dt_aim_ff_yaw (s) on resume")
     p.add_argument("--dt_aim_ff_pitch", type=float, default=-1.0, help="Optional override for dt_aim_ff_pitch (s) on resume")
+    p.add_argument("--v_bullet_nom", type=float, default=-1.0, help="Optional override for v_bullet_nom (m/s)")
+    p.add_argument("--slow_w_max", type=float, default=-1.0, help="Optional override for plate-selection slow_w_max (rad/s)")
+    p.add_argument("--hyst_gain", type=float, default=-1.0, help="Optional override for plate-selection hyst_gain")
+    p.add_argument("--center_lock_lo", type=float, default=0.0, help="High-spin center-lock ramp start |omega| (rad/s)")
+    p.add_argument("--center_lock_hi", type=float, default=0.0, help="High-spin center-lock ramp end |omega| (rad/s)")
     p.add_argument("--pitch_min_deg", type=float, default=None, help="Optional override for pitch_min_rad on resume")
     p.add_argument("--pitch_max_deg", type=float, default=None, help="Optional override for pitch_max_rad on resume")
     p.add_argument("--seed", type=int, default=42)
@@ -957,6 +983,23 @@ def main() -> None:
                 policy.dt_aim_ff_yaw = float(args.dt_aim_ff_yaw)
             if args.dt_aim_ff_pitch >= 0.0:
                 policy.dt_aim_ff_pitch = float(args.dt_aim_ff_pitch)
+            if args.v_bullet_nom > 0.0:
+                policy.v_bullet_nom = float(args.v_bullet_nom)
+            if args.slow_w_max > 0.0:
+                policy.slow_w_max = float(args.slow_w_max)
+            if args.hyst_gain >= 0.0:
+                policy.hyst_gain = float(args.hyst_gain)
+            if args.beta_lookahead > 0.0:
+                policy.beta_lookahead = float(args.beta_lookahead)
+            if args.dt_slew > 0.0:
+                policy.dt_slew = float(args.dt_slew)
+            if args.center_lock_hi > args.center_lock_lo and args.center_lock_hi > 0.0:
+                policy.center_lock_lo_rads = float(args.center_lock_lo)
+                policy.center_lock_hi_rads = float(args.center_lock_hi)
+            if args.use_ball_lead_loss:
+                policy.use_ball_lead_loss = True
+            if args.use_fire_v41:
+                policy.use_fire_v41 = True
             if args.pitch_min_deg is not None:
                 policy.pitch_min_rad = math.radians(float(args.pitch_min_deg))
             if args.pitch_max_deg is not None:
@@ -964,6 +1007,8 @@ def main() -> None:
         print(
             f"[V3 Resume] Loaded {args.resume} | fire_tau={float(policy.fire_tau.item()):.2f} | "
             f"ff_yaw={getattr(policy, 'dt_aim_ff_yaw', 0.0)*1000:.1f}ms ff_pitch={getattr(policy, 'dt_aim_ff_pitch', 0.0)*1000:.1f}ms | "
+            f"v_nom={getattr(policy, 'v_bullet_nom', 24.5):.2f}m/s cl=[{getattr(policy, 'center_lock_lo_rads', 0.0):.1f},{getattr(policy, 'center_lock_hi_rads', 0.0):.1f}] | "
+            f"ball_e2e={int(getattr(policy, 'use_ball_lead_loss', False))} fire41={int(getattr(policy, 'use_fire_v41', False))} | "
             f"pitch=[{math.degrees(getattr(policy, 'pitch_min_rad', -0.1745)):.1f}, {math.degrees(getattr(policy, 'pitch_max_rad', 0.7854)):.1f}]deg",
             flush=True,
         )
@@ -1087,6 +1132,13 @@ def main() -> None:
             use_singer_acc=bool(args.use_singer_acc),
             tau_singer=float(args.tau_singer),
             dt_aim_ff=float(getattr(policy, "dt_aim_ff", args.dt_aim_ff)),
+            dt_aim_ff_yaw=float(getattr(policy, "dt_aim_ff_yaw", getattr(policy, "dt_aim_ff", args.dt_aim_ff))),
+            dt_aim_ff_pitch=float(getattr(policy, "dt_aim_ff_pitch", getattr(policy, "dt_aim_ff", args.dt_aim_ff))),
+            slow_w_max=float(getattr(policy, "slow_w_max", _BALLISTICS_CFG.slow_w_max)),
+            hyst_gain=float(getattr(policy, "hyst_gain", _BALLISTICS_CFG.hyst_gain)),
+            v_bullet_nom=float(getattr(policy, "v_bullet_nom", _BALLISTICS_CFG.v_bullet_nom)),
+            center_lock_lo_rads=float(getattr(policy, "center_lock_lo_rads", 0.0)),
+            center_lock_hi_rads=float(getattr(policy, "center_lock_hi_rads", 0.0)),
         )
         n_traj = new_ds["obs"].shape[1]
         print(f"[Collect R{r}] {n_traj} trajs x {args.seq_len} steps ({n_traj*args.seq_len:,} frames) in {time.time()-t0:.1f}s", flush=True)

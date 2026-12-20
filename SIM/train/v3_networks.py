@@ -461,6 +461,8 @@ def differentiable_4plate_ballistics(
     v_bullet_nom: float = _BALLISTICS_CFG.v_bullet_nom,
     pitch_min_rad: float = _BALLISTICS_CFG.pitch_min_rad,
     pitch_max_rad: float = _BALLISTICS_CFG.pitch_max_rad,
+    center_lock_lo_rads: float = 0.0,
+    center_lock_hi_rads: float = 0.0,
 ) -> dict[str, torch.Tensor]:
     """
     Zero-parameter ONNX-native 4-step iterative air-drag ballistic solver for all 4 plates in L(t).
@@ -625,6 +627,34 @@ def differentiable_4plate_ballistics(
 
     yaw_rate_ff = (mask * yaw_rate_4).sum(dim=-1)
     pitch_rate_ff = (mask * pitch_rate_4).sum(dim=-1)
+
+    # Optional ONNX-native smooth high-spin center-lock (disabled when hi <= lo or hi <= 0).
+    # Blends best_dyaw toward predicted robot spin center and switches yaw_rate_ff to
+    # center angular velocity so the gimbal stays rock-solid on high-speed spin without
+    # external C++ overrides, allowing FireProbHead to learn optimal center-crossing fire.
+    if center_lock_hi_rads > center_lock_lo_rads and center_lock_hi_rads > 0.0:
+        w_cl = torch.clamp(
+            (state["omega"].abs() - float(center_lock_lo_rads))
+            / float(center_lock_hi_rads - center_lock_lo_rads),
+            0.0,
+            1.0,
+        )
+        t_c = best_tof + ff_yaw
+        pc_pred = state["p_c"] + state["v_rel"] * t_c.unsqueeze(-1)
+        if use_singer_acc:
+            acc_kc = singer_disp_coeff(torch.clamp(t_c, min=0.0, max=0.45), tau_singer=tau_singer)
+            pc_pred_xy = pc_pred[..., :2] + state["a_rel_xy"] * acc_kc.unsqueeze(-1)
+        else:
+            t_ca = torch.clamp(t_c, min=0.0, max=float(dt_acc_max))
+            pc_pred_xy = pc_pred[..., :2] + 0.5 * state["a_rel_xy"] * (t_ca * t_ca).unsqueeze(-1)
+        pc_x = torch.clamp(pc_pred_xy[..., 0], min=0.15)
+        pc_y = pc_pred_xy[..., 1]
+        dyaw_center = torch.atan2(pc_y, pc_x)
+        best_dyaw = (1.0 - w_cl) * best_dyaw + w_cl * dyaw_center
+
+        den_c = torch.clamp(pc_x * pc_x + pc_y * pc_y, min=1e-4)
+        yaw_rate_center = (pc_x * state["v_rel"][..., 1] - pc_y * state["v_rel"][..., 0]) / den_c
+        yaw_rate_ff = (1.0 - w_cl) * yaw_rate_ff + w_cl * yaw_rate_center
 
     return {
         "dyaw_4": dyaw_4,
@@ -1459,6 +1489,8 @@ class V3NeuralPhysicsPolicy(nn.Module):
         v_bullet_nom: float = _BALLISTICS_CFG.v_bullet_nom,
         pitch_min_rad: float = _BALLISTICS_CFG.pitch_min_rad,
         pitch_max_rad: float = _BALLISTICS_CFG.pitch_max_rad,
+        center_lock_lo_rads: float = 0.0,
+        center_lock_hi_rads: float = 0.0,
     ) -> None:
         super().__init__()
         self.model_type = "model_a_neural_physics"
@@ -1506,6 +1538,8 @@ class V3NeuralPhysicsPolicy(nn.Module):
         self.v_bullet_nom = float(_BALLISTICS_CFG.v_bullet_nom if v_bullet_nom is None else v_bullet_nom)
         self.pitch_min_rad = float(_BALLISTICS_CFG.pitch_min_rad if pitch_min_rad is None else pitch_min_rad)
         self.pitch_max_rad = float(_BALLISTICS_CFG.pitch_max_rad if pitch_max_rad is None else pitch_max_rad)
+        self.center_lock_lo_rads = float(max(0.0, center_lock_lo_rads))
+        self.center_lock_hi_rads = float(max(0.0, center_lock_hi_rads))
 
         if self.use_v4_causal:
             if self.use_kalman_prior:
@@ -1802,6 +1836,8 @@ class V3NeuralPhysicsPolicy(nn.Module):
                 v_bullet_nom=self.v_bullet_nom,
                 pitch_min_rad=self.pitch_min_rad,
                 pitch_max_rad=self.pitch_max_rad,
+                center_lock_lo_rads=getattr(self, "center_lock_lo_rads", 0.0),
+                center_lock_hi_rads=getattr(self, "center_lock_hi_rads", 0.0),
             )
 
             # Compact 4-plate & selected-plate feature vectors

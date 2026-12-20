@@ -76,13 +76,19 @@ class RMAutoAimEnv:
         self.prev_action = torch.zeros((self.N, ACTION_DIM), device=self.device)
         self.prev2_action = torch.zeros((self.N, ACTION_DIM), device=self.device)
 
-        # Action latency 1 ms sub-step ring buffer (supports 3~9 ms and any 0~40 ms delay).
-        # Ring length 64 >= max delay (40) + one control step (10) so slots read at delay
-        # never alias the slots being written in the current step.
-        self.act_buf_sub_len = 64
+        # Action latency 1 ms sub-step ring buffer (supports split-axis Yaw/Pitch
+        # delays up to 80 ms, e.g. real robot Yaw ~45 ms / Pitch ~18 ms).
+        # Ring length 96 >= max delay (80) + one control step (10) so slots read
+        # at delay never alias the slots being written in the current step.
+        self.act_buf_sub_len = 96
         self.act_delay_sub_buf = torch.zeros((self.N, self.act_buf_sub_len, 2), device=self.device)
         self.act_sub_ptr = 0
         self.act_delay_substeps = torch.full((self.N,), self.substeps, dtype=torch.long, device=self.device)
+        self.act_delay_yaw_substeps = torch.full((self.N,), self.substeps, dtype=torch.long, device=self.device)
+        self.act_delay_pitch_substeps = torch.full((self.N,), self.substeps, dtype=torch.long, device=self.device)
+        self._split_action_delay = (
+            "action_delay_yaw_ms" in self.dr_cfg or "action_delay_pitch_ms" in self.dr_cfg
+        )
         # Backward-compatible coarse delay field (steps of 10 ms)
         self.act_delay_steps = self.act_delay_substeps // self.substeps
 
@@ -191,8 +197,19 @@ class RMAutoAimEnv:
         if dr.get("enabled", True) and dr_scale > 0.0:
             ad_lo, ad_hi = dr["action_delay_ms"]
             ad_ms = 0.5 * (ad_lo + ad_hi) + (torch.rand(n, device=dev) - 0.5) * (ad_hi - ad_lo) * dr_scale
-            # 1 ms resolution (0..40 ms), preserving sub-10ms communication delay exactly
-            self.act_delay_substeps[env_ids] = torch.clamp(torch.round(ad_ms).long(), 0, 40)
+            # 1 ms resolution (0..80 ms), preserving sub-10ms communication delay exactly
+            self.act_delay_substeps[env_ids] = torch.clamp(torch.round(ad_ms).long(), 0, 80)
+            if self._split_action_delay:
+                ay_lo, ay_hi = dr.get("action_delay_yaw_ms", dr["action_delay_ms"])
+                ap_lo, ap_hi = dr.get("action_delay_pitch_ms", dr["action_delay_ms"])
+                ay_ms = 0.5 * (ay_lo + ay_hi) + (torch.rand(n, device=dev) - 0.5) * (ay_hi - ay_lo) * dr_scale
+                ap_ms = 0.5 * (ap_lo + ap_hi) + (torch.rand(n, device=dev) - 0.5) * (ap_hi - ap_lo) * dr_scale
+                self.act_delay_yaw_substeps[env_ids] = torch.clamp(torch.round(ay_ms).long(), 0, 80)
+                self.act_delay_pitch_substeps[env_ids] = torch.clamp(torch.round(ap_ms).long(), 0, 80)
+                self.act_delay_substeps[env_ids] = self.act_delay_yaw_substeps[env_ids]
+            else:
+                self.act_delay_yaw_substeps[env_ids] = self.act_delay_substeps[env_ids]
+                self.act_delay_pitch_substeps[env_ids] = self.act_delay_substeps[env_ids]
             self.act_delay_steps[env_ids] = self.act_delay_substeps[env_ids] // self.substeps
 
             fd_lo, fd_hi = dr["fire_delay_ms"]
@@ -221,7 +238,16 @@ class RMAutoAimEnv:
         else:
             # Legacy no-DR fallback: 1 control step (10 ms) delay
             self.act_delay_substeps[env_ids] = self.substeps
-            self.act_delay_steps[env_ids] = 1
+            if self._split_action_delay:
+                ay_lo, ay_hi = dr.get("action_delay_yaw_ms", dr["action_delay_ms"])
+                ap_lo, ap_hi = dr.get("action_delay_pitch_ms", dr["action_delay_ms"])
+                self.act_delay_yaw_substeps[env_ids] = int(round(0.5 * (ay_lo + ay_hi)))
+                self.act_delay_pitch_substeps[env_ids] = int(round(0.5 * (ap_lo + ap_hi)))
+                self.act_delay_substeps[env_ids] = self.act_delay_yaw_substeps[env_ids]
+            else:
+                self.act_delay_yaw_substeps[env_ids] = self.substeps
+                self.act_delay_pitch_substeps[env_ids] = self.substeps
+            self.act_delay_steps[env_ids] = self.act_delay_substeps[env_ids] // self.substeps
             self.fire_delay_s[env_ids] = 0.035
             if self._dual_fire_delay:
                 c_lo, c_hi = dr.get("fire_delay_cold_ms", [76.0, 76.0])
@@ -424,12 +450,15 @@ class RMAutoAimEnv:
         write_idx = sub_idx % self.act_buf_sub_len
         self.act_delay_sub_buf[:, write_idx, 0] = yaw_cmd_now.unsqueeze(-1)
         self.act_delay_sub_buf[:, write_idx, 1] = pitch_cmd_now.unsqueeze(-1)
-        read_idx = (
-            sub_idx.unsqueeze(0) - self.act_delay_substeps.unsqueeze(1)
+        read_idx_yaw = (
+            sub_idx.unsqueeze(0) - self.act_delay_yaw_substeps.unsqueeze(1)
         ) % self.act_buf_sub_len  # [N, substeps]
-        env_rows = ar.unsqueeze(1).expand_as(read_idx)
-        yaw_des = self.act_delay_sub_buf[env_rows, read_idx, 0]
-        pitch_des = self.act_delay_sub_buf[env_rows, read_idx, 1]
+        read_idx_pitch = (
+            sub_idx.unsqueeze(0) - self.act_delay_pitch_substeps.unsqueeze(1)
+        ) % self.act_buf_sub_len  # [N, substeps]
+        env_rows = ar.unsqueeze(1).expand_as(read_idx_yaw)
+        yaw_des = self.act_delay_sub_buf[env_rows, read_idx_yaw, 0]
+        pitch_des = self.act_delay_sub_buf[env_rows, read_idx_pitch, 1]
         self.act_sub_ptr = (self.act_sub_ptr + self.substeps) % self.act_buf_sub_len
 
         # --- 2. Strict <= 20 Hz Fire Control Evaluation (before advancing arena, matching trigger instant) ---

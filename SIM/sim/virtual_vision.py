@@ -68,6 +68,7 @@ class VirtualVisionPipeline:
         self.buf_ptr = 0
 
         self.vis_delay_steps = torch.full((self.N,), 2, dtype=torch.long, device=device)
+        self.vis_age_subframe_jitter_s = float(dr_cfg.get("vision_age_subframe_jitter_ms", 0.0) or 0.0) * 0.001
         self.cam_period_s = torch.full((self.N,), 1.0 / 60.0, device=device)
         self.cam_accum_s = torch.zeros(self.N, device=device)
 
@@ -334,7 +335,11 @@ class VirtualVisionPipeline:
         self.cam_accum_s = torch.clamp(self.cam_accum_s, min=0.0)
 
         self.latched_pkt = torch.where(arrived.unsqueeze(-1), delayed_pkt, self.latched_pkt)
-        self.vision_age_s = torch.where(arrived, d_steps.float() * self.dt, self.vision_age_s + self.dt)
+        new_age_s = d_steps.float() * self.dt
+        if self.vis_age_subframe_jitter_s > 0.0:
+            sub_j = (2.0 * torch.rand(N, device=dev) - 1.0) * self.vis_age_subframe_jitter_s
+            new_age_s = torch.clamp(new_age_s + sub_j, min=0.004, max=0.055)
+        self.vision_age_s = torch.where(arrived, new_age_s, self.vision_age_s + self.dt)
         self.is_new_frame = arrived.float()
 
         return {

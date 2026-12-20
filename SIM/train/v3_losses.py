@@ -248,9 +248,13 @@ def extract_step_gt_labels(
     use_singer_acc: bool = False,
     tau_singer: float = 0.18,
     dt_aim_ff: float = 0.0,
+    dt_aim_ff_yaw: float | None = None,
+    dt_aim_ff_pitch: float | None = None,
     slow_w_max: float = _BALLISTICS_CFG.slow_w_max,
     hyst_gain: float = _BALLISTICS_CFG.hyst_gain,
     v_bullet_nom: float = _BALLISTICS_CFG.v_bullet_nom,
+    center_lock_lo_rads: float = 0.0,
+    center_lock_hi_rads: float = 0.0,
 ) -> dict[str, torch.Tensor]:
     """
     Snapshot exact privileged ground-truth labels at current policy step t (BEFORE env.step).
@@ -315,41 +319,50 @@ def extract_step_gt_labels(
     pos_fut_4 = torch.stack(fut_pos_list, dim=1)  # [N, H, 4, 3]
     norm_fut_4 = torch.stack(fut_norm_list, dim=1)  # [N, H, 4, 3]
 
-    # Exact 4-plate ballistic lead targets (with env's actual k_drag, optional lookahead beta, and optional servo-lag feedforward dt_aim_ff)
+    # Exact 4-plate ballistic lead targets (with env's actual k_drag, optional lookahead beta,
+    # and split-axis servo-lag feedforward dt_aim_ff_yaw / dt_aim_ff_pitch matching v3_networks.py)
     k_d = env.k_drag.unsqueeze(-1)
     tof = torch.full((N, 4), 0.12, device=dev)
-    ff = float(max(0.0, dt_aim_ff))
-    for _ in range(4):
-        t_pred = tof + ff
-        ap_w, an_w, _ = arena.predict_armors_at(t_pred)
+    ff_yaw = float(max(0.0, dt_aim_ff if dt_aim_ff_yaw is None else dt_aim_ff_yaw))
+    ff_pitch = float(max(0.0, dt_aim_ff if dt_aim_ff_pitch is None else dt_aim_ff_pitch))
+    ff = ff_pitch
+
+    def _pred_rel(t_p: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ap_w_i, an_w_i, _ = arena.predict_armors_at(t_p)
         if use_tgt_acc_only:
             if use_singer_acc:
-                acc_k = singer_disp_coeff(torch.clamp(t_pred, min=0.0, max=0.45), tau_singer=tau_singer).unsqueeze(-1)
-                ap_w = ap_w + tgt_acc_w.unsqueeze(1) * acc_k
+                acc_k = singer_disp_coeff(torch.clamp(t_p, min=0.0, max=0.45), tau_singer=tau_singer).unsqueeze(-1)
+                ap_w_i = ap_w_i + tgt_acc_w.unsqueeze(1) * acc_k
             else:
-                ta = torch.clamp(t_pred, min=0.0, max=float(dt_acc_max))
-                ap_w = ap_w + 0.5 * tgt_acc_w.unsqueeze(1) * (ta * ta).unsqueeze(-1)
-        rel_w = ap_w - pivot_w.unsqueeze(1) - ego_vel_w.unsqueeze(1) * t_pred.unsqueeze(-1)
-        hr = torch.clamp(torch.sqrt(rel_w[..., 0] ** 2 + rel_w[..., 1] ** 2), min=0.15)
-        dz = rel_w[..., 2] + 0.5 * b.g * tof * tof
+                ta = torch.clamp(t_p, min=0.0, max=float(dt_acc_max))
+                ap_w_i = ap_w_i + 0.5 * tgt_acc_w.unsqueeze(1) * (ta * ta).unsqueeze(-1)
+        rel_w_i = ap_w_i - pivot_w.unsqueeze(1) - ego_vel_w.unsqueeze(1) * t_p.unsqueeze(-1)
+        return ap_w_i, an_w_i, rel_w_i
+
+    for _ in range(4):
+        if ff_yaw == ff_pitch:
+            _, _, rel_w = _pred_rel(tof + ff_yaw)
+            hr = torch.clamp(torch.sqrt(rel_w[..., 0] ** 2 + rel_w[..., 1] ** 2), min=0.15)
+            dz = rel_w[..., 2] + 0.5 * b.g * tof * tof
+        else:
+            _, _, rel_y = _pred_rel(tof + ff_yaw)
+            _, _, rel_p = _pred_rel(tof + ff_pitch)
+            hr = torch.clamp(torch.sqrt(rel_y[..., 0] ** 2 + rel_y[..., 1] ** 2), min=0.15)
+            dz = rel_p[..., 2] + 0.5 * b.g * tof * tof
         el = torch.atan2(dz, hr)
         hf = torch.clamp(hr - b.muzzle_fwd_m * torch.cos(el), min=0.05)
         vh = torch.clamp(v_bullet_nom * torch.cos(el), min=10.0)
         tof, _ = b._flight_time_and_drop(hf, vh, k_d)
 
-    t_pred = tof + ff
-    ap_w, an_w, _ = arena.predict_armors_at(t_pred)
-    if use_tgt_acc_only:
-        if use_singer_acc:
-            acc_k = singer_disp_coeff(torch.clamp(t_pred, min=0.0, max=0.45), tau_singer=tau_singer).unsqueeze(-1)
-            ap_w = ap_w + tgt_acc_w.unsqueeze(1) * acc_k
-        else:
-            ta = torch.clamp(t_pred, min=0.0, max=float(dt_acc_max))
-            ap_w = ap_w + 0.5 * tgt_acc_w.unsqueeze(1) * (ta * ta).unsqueeze(-1)
-    rel_w = ap_w - pivot_w.unsqueeze(1) - ego_vel_w.unsqueeze(1) * t_pred.unsqueeze(-1)
+    if ff_yaw == ff_pitch:
+        ap_w, an_w, rel_w = _pred_rel(tof + ff_yaw)
+        rel_y = rel_w
+    else:
+        _, _, rel_y = _pred_rel(tof + ff_yaw)
+        ap_w, an_w, rel_w = _pred_rel(tof + ff_pitch)
     hr = torch.clamp(torch.sqrt(rel_w[..., 0] ** 2 + rel_w[..., 1] ** 2), min=0.15)
     dz = rel_w[..., 2] + 0.5 * b.g * tof * tof
-    lead_yaw_4 = torch.atan2(rel_w[..., 1], rel_w[..., 0])
+    lead_yaw_4 = torch.atan2(rel_y[..., 1], rel_y[..., 0])
     lead_pitch_4 = torch.clamp(torch.atan2(dz, hr), b.pitch_min, b.pitch_max)
     gt_dyaw_4 = wrap_angle(lead_yaw_4 - yaw_g.unsqueeze(-1))
     gt_dpitch_4 = lead_pitch_4 - pitch_g.unsqueeze(-1)
@@ -399,6 +412,26 @@ def extract_step_gt_labels(
     ar = torch.arange(N, device=dev)
     gt_best_dyaw = gt_dyaw_4[ar, gt_best_idx]
     gt_best_dpitch = gt_dpitch_4[ar, gt_best_idx]
+    if center_lock_hi_rads > center_lock_lo_rads and center_lock_hi_rads > 0.0:
+        w_cl = torch.clamp(
+            (omega_gt.abs() - float(center_lock_lo_rads))
+            / float(center_lock_hi_rads - center_lock_lo_rads),
+            0.0,
+            1.0,
+        )
+        t_c = tof[ar, gt_best_idx] + ff_yaw
+        pc_pred = p_c_L + v_rel_L * t_c.unsqueeze(-1)
+        if use_tgt_acc_only:
+            if use_singer_acc:
+                acc_kc = singer_disp_coeff(torch.clamp(t_c, min=0.0, max=0.45), tau_singer=tau_singer)
+                pc_xy = pc_pred[..., :2] + a_rel_L[:, :2] * acc_kc.unsqueeze(-1)
+            else:
+                t_ca = torch.clamp(t_c, min=0.0, max=float(dt_acc_max))
+                pc_xy = pc_pred[..., :2] + 0.5 * a_rel_L[:, :2] * (t_ca * t_ca).unsqueeze(-1)
+        else:
+            pc_xy = pc_pred[..., :2]
+        gt_dyaw_center = torch.atan2(pc_xy[..., 1], torch.clamp(pc_xy[..., 0], min=0.15))
+        gt_best_dyaw = (1.0 - w_cl) * gt_best_dyaw + w_cl * gt_dyaw_center
 
     dist = torch.clamp(torch.linalg.norm(p_c_L, dim=-1), min=0.4)
     theta_w = torch.clamp(arena.tgt_armor_w / dist, min=0.02)

@@ -101,6 +101,17 @@ class DM4310GimbalSim:
         self.yaw_vel_ff = torch.zeros(self.N, device=device)
         self.pitch_vel_ff = torch.zeros(self.N, device=device)
 
+        # Optional Real2Sim v2 MCU cascade velocity-loop clamp & velocity-FF gain.
+        # When absent from dr_cfg, legacy unbounded PD + 1.0 FF gain is used bit-exact.
+        self._has_yaw_vel_max = "yaw_vel_max_rads" in dr_cfg
+        self._has_pitch_vel_max = "pitch_vel_max_rads" in dr_cfg
+        self._has_mcu_ff_yaw = "mcu_vel_ff_gain_yaw" in dr_cfg
+        self._has_mcu_ff_pitch = "mcu_vel_ff_gain_pitch" in dr_cfg
+        self.yaw_vel_max = torch.full((self.N,), 1e6, device=device)
+        self.pitch_vel_max = torch.full((self.N,), 1e6, device=device)
+        self.mcu_vel_ff_gain_yaw = torch.ones(self.N, device=device)
+        self.mcu_vel_ff_gain_pitch = torch.ones(self.N, device=device)
+
         # IMU noise & bias parameters
         self.gyro_noise_std = torch.full((self.N,), 0.015, device=device)
         self.gyro_bias = torch.zeros((self.N, 3), device=device)
@@ -210,6 +221,24 @@ class DM4310GimbalSim:
                 self.fc_yaw_neg[env_ids] = self._sample_side_friction(
                     dr["coulomb_friction_yaw_neg_nm"], env_ids, side_scale
                 )
+        # Optional Real2Sim v2 cascade velocity limits & MCU velocity-FF gains.
+        opt_scale = dr_scale if (dr.get("enabled", True) and dr_scale > 0.0) else 0.0
+        if self._has_yaw_vel_max:
+            self.yaw_vel_max[env_ids] = self._sample_side_friction(
+                dr["yaw_vel_max_rads"], env_ids, opt_scale
+            ).clamp(min=0.5)
+        if self._has_pitch_vel_max:
+            self.pitch_vel_max[env_ids] = self._sample_side_friction(
+                dr["pitch_vel_max_rads"], env_ids, opt_scale
+            ).clamp(min=0.5)
+        if self._has_mcu_ff_yaw:
+            self.mcu_vel_ff_gain_yaw[env_ids] = self._sample_side_friction(
+                dr["mcu_vel_ff_gain_yaw"], env_ids, opt_scale
+            ).clamp(min=0.0, max=2.0)
+        if self._has_mcu_ff_pitch:
+            self.mcu_vel_ff_gain_pitch[env_ids] = self._sample_side_friction(
+                dr["mcu_vel_ff_gain_pitch"], env_ids, opt_scale
+            ).clamp(min=0.0, max=2.0)
         self.accel_lpf_has[env_ids] = False
 
     def _dm4310_torque_limit(self, tau_cmd: torch.Tensor, rel_omega: torch.Tensor) -> torch.Tensor:
@@ -306,10 +335,26 @@ class DM4310GimbalSim:
             yaw_err_eff = torch.sign(yaw_err) * torch.clamp(yaw_err.abs() - self.backlash_yaw, min=0.0)
             pitch_err_eff = torch.sign(pitch_err) * torch.clamp(pitch_err.abs() - self.backlash_pitch, min=0.0)
 
-            tau_yaw_cmd = self.kp_yaw * yaw_err_eff + self.kd_yaw * (self.yaw_vel_ff - self.yaw_vel)
+            if self._has_yaw_vel_max or self._has_mcu_ff_yaw:
+                yaw_v_des = (self.kp_yaw / torch.clamp(self.kd_yaw, min=1e-4)) * yaw_err_eff + (
+                    self.mcu_vel_ff_gain_yaw * self.yaw_vel_ff
+                )
+                if self._has_yaw_vel_max:
+                    yaw_v_des = torch.clamp(yaw_v_des, -self.yaw_vel_max, self.yaw_vel_max)
+                tau_yaw_cmd = self.kd_yaw * (yaw_v_des - self.yaw_vel)
+            else:
+                tau_yaw_cmd = self.kp_yaw * yaw_err_eff + self.kd_yaw * (self.yaw_vel_ff - self.yaw_vel)
             # Nominal pitch gravity feedforward cancels known CoM torque (0.6008 * cos(pitch))
             tau_pitch_ff = self.pitch_grav_nom * torch.cos(self.pitch)
-            tau_pitch_cmd = self.kp_pitch * pitch_err_eff + self.kd_pitch * (self.pitch_vel_ff - self.pitch_vel) + tau_pitch_ff
+            if self._has_pitch_vel_max or self._has_mcu_ff_pitch:
+                pitch_v_des = (self.kp_pitch / torch.clamp(self.kd_pitch, min=1e-4)) * pitch_err_eff + (
+                    self.mcu_vel_ff_gain_pitch * self.pitch_vel_ff
+                )
+                if self._has_pitch_vel_max:
+                    pitch_v_des = torch.clamp(pitch_v_des, -self.pitch_vel_max, self.pitch_vel_max)
+                tau_pitch_cmd = self.kd_pitch * (pitch_v_des - self.pitch_vel) + tau_pitch_ff
+            else:
+                tau_pitch_cmd = self.kp_pitch * pitch_err_eff + self.kd_pitch * (self.pitch_vel_ff - self.pitch_vel) + tau_pitch_ff
 
             # --- 2. DM4310 24V Torque-Speed Saturation ---
             rel_yaw_vel = self.yaw_vel - chassis_yaw_vel

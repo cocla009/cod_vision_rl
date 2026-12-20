@@ -1,0 +1,299 @@
+# Real2Sim v2 train/DR config (2026-12-20): sysid_v2_ff_on dynamics
+#   Yaw:  wn=20.41, zeta=0.368 -> kp~44.8, kd~1.61, pure_delay~41.4-48.0ms, v_max~2.86 rad/s
+#   Pitch: wn=43.94, zeta=0.508 -> kp~30.1, kd~0.70, pure_delay~15.4-17.8ms, v_max~5.55 rad/s
+#   Vision: 75-95 Hz, total age 12-26 ms (field P50=16.0ms, P95=21.4ms)
+#   Fire delay: widened dual-state DR covering unmeasured trigger-to-exit uncertainty
+seed: 42
+env:
+  num_envs: 8192
+  control_dt: 0.01
+  physics_substeps: 10
+  episode_length_s: 6.0
+  action_scale_yaw_rad: 0.2
+  action_scale_pitch_rad: 0.15
+  fire_logit_threshold: 0.0
+  min_fire_interval_steps: 5
+domain_randomization:
+  enabled: true
+  inertia_scale:
+  - 0.9
+  - 1.1
+  kp_yaw_range:
+  - 36.0
+  - 54.0
+  kd_yaw_range:
+  - 1.3
+  - 2.0
+  kp_pitch_range:
+  - 25.0
+  - 36.0
+  kd_pitch_range:
+  - 0.55
+  - 0.85
+  yaw_vel_max_rads:
+  - 2.5
+  - 3.6
+  pitch_vel_max_rads:
+  - 4.8
+  - 6.5
+  mcu_vel_ff_gain_yaw:
+  - 0.35
+  - 0.85
+  mcu_vel_ff_gain_pitch:
+  - 0.6
+  - 1.0
+  coulomb_friction_yaw_nm:
+  - 0.04
+  - 0.22
+  coulomb_friction_pitch_nm:
+  - 0.02
+  - 0.12
+  viscous_damping_yaw:
+  - 0.01
+  - 0.06
+  viscous_damping_pitch:
+  - 0.005
+  - 0.03
+  backlash_rad:
+  - 0.0015
+  - 0.0045
+  pitch_gravity_bias_nm:
+  - -0.15
+  - 0.15
+  slip_ring_coupling_coeff:
+  - 0.015
+  - 0.08
+  motor_torque_scale:
+  - 0.85
+  - 1.05
+  vision_fps_range:
+  - 75.0
+  - 95.0
+  vision_delay_ms:
+  - 12.0
+  - 26.0
+  vision_age_subframe_jitter_ms: 4.0
+  action_delay_ms:
+  - 38.0
+  - 52.0
+  action_delay_yaw_ms:
+  - 38.0
+  - 52.0
+  action_delay_pitch_ms:
+  - 14.0
+  - 22.0
+  fire_delay_ms:
+  - 25.0
+  - 45.0
+  vision_dropout_prob:
+  - 0.0
+  - 0.06
+  focal_scale:
+  - 0.98
+  - 1.02
+  principal_offset_px:
+  - -8.0
+  - 8.0
+  extrinsic_rot_err_deg:
+  - -0.35
+  - 0.35
+  extrinsic_pos_err_m:
+  - -0.01
+  - 0.01
+  corner_noise_base_px:
+  - 0.4
+  - 1.5
+  corner_noise_omega_gain: 0.45
+  pnp_flip_angle_deg: 48.0
+  pnp_flip_prob_max: 0.28
+  visible_angle_limit_deg:
+  - 65.0
+  - 74.0
+  gyro_noise_std_rads:
+  - 0.01
+  - 0.03
+  gyro_bias_rads:
+  - -0.02
+  - 0.02
+  accel_noise_std_ms2:
+  - 0.2
+  - 1.5
+  accel_bias_ms2:
+  - -0.15
+  - 0.15
+  encoder_noise_std_rad: 0.001
+  air_drag_scale:
+  - 0.85
+  - 1.15
+  muzzle_spread_deg:
+  - 0.08
+  - 0.2
+  coulomb_friction_yaw_pos_nm:
+  - 0.15
+  - 0.2
+  coulomb_friction_yaw_neg_nm:
+  - 0.11
+  - 0.16
+  fire_delay_cold_ms:
+  - 55.0
+  - 88.0
+  fire_delay_burst_ms:
+  - 25.0
+  - 45.0
+  fire_warm_window_ms:
+  - 100.0
+  - 140.0
+  accel_lpf_hz: 15.0
+rewards:
+  aim_coarse_weight: 0.8
+  aim_coarse_sigma_rad: 0.15
+  aim_mid_weight: 1.2
+  aim_mid_sigma_rad: 0.045
+  aim_fine_weight: 2.0
+  aim_fine_sigma_rad: 0.012
+  aim_linear_penalty: 1.5
+  fire_hit_bonus: 8.0
+  fire_miss_penalty_init: 0.6
+  fire_miss_penalty_final: 3.2
+  fire_miss_anneal_iters: 300
+  hesitation_penalty: 1.2
+  fov_out_penalty: 0.5
+  action_rate_penalty: 0.04
+  action_acc_penalty: 0.02
+  torque_penalty: 0.0015
+  pitch_limit_penalty: 2.0
+  static_stillness_penalty: 0.08
+curriculum:
+  enabled: true
+  replay_previous_ratio: 0.25
+  promote_window_episodes: 2048
+  stage5_ego_weights:
+  - 0.25
+  - 0.25
+  - 0.15
+  - 0.35
+  stage5_tgt_weights:
+  - 0.25
+  - 0.3
+  - 0.1
+  - 0.35
+  stages:
+  - name: Stage1_Static
+    ego_modes:
+    - 0
+    target_modes:
+    - 0
+    dist_range:
+    - 0.5
+    - 8.0
+    target_spin_max: 0.0
+    target_vel_max: 0.0
+    ego_spin_max: 0.0
+    ego_vel_max: 0.0
+    dr_scale: 0.25
+    promote_hit_rate: 0.9
+    promote_hits_per_sec: 15.0
+  - name: Stage2_EgoStatic_TargetDynamic
+    ego_modes:
+    - 0
+    target_modes:
+    - 0
+    - 1
+    - 2
+    dist_range:
+    - 0.5
+    - 8.0
+    target_spin_max: 12.0
+    target_vel_max: 3.0
+    ego_spin_max: 0.0
+    ego_vel_max: 0.0
+    dr_scale: 0.55
+    promote_hit_rate: 0.68
+    promote_hits_per_sec: 12.5
+  - name: Stage3_SingleEgoMotion_And_TargetCombo
+    ego_modes:
+    - 0
+    - 1
+    - 2
+    target_modes:
+    - 0
+    - 1
+    - 2
+    - 3
+    dist_range:
+    - 0.5
+    - 8.0
+    target_spin_max: 12.0
+    target_vel_max: 3.0
+    ego_spin_max: 12.0
+    ego_vel_max: 2.5
+    dr_scale: 0.75
+    promote_hit_rate: 0.62
+    promote_hits_per_sec: 10.5
+  - name: Stage4_CoupledDynamic
+    ego_modes:
+    - 0
+    - 1
+    - 2
+    - 3
+    target_modes:
+    - 0
+    - 1
+    - 2
+    - 3
+    dist_range:
+    - 0.5
+    - 8.0
+    target_spin_max: 12.0
+    target_vel_max: 3.0
+    ego_spin_max: 12.0
+    ego_vel_max: 2.5
+    dr_scale: 0.9
+    promote_hit_rate: 0.58
+    promote_hits_per_sec: 9.5
+  - name: Stage5_Full16_FullDR
+    ego_modes:
+    - 0
+    - 1
+    - 2
+    - 3
+    target_modes:
+    - 0
+    - 1
+    - 2
+    - 3
+    dist_range:
+    - 0.5
+    - 8.0
+    target_spin_max: 12.0
+    target_vel_max: 3.0
+    ego_spin_max: 12.0
+    ego_vel_max: 2.5
+    dr_scale: 1.0
+    promote_hit_rate: 1.01
+    promote_hits_per_sec: 999.0
+ppo:
+  num_iterations: 2000
+  rollout_steps: 48
+  num_epochs: 5
+  num_minibatches: 16
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip_param: 0.2
+  entropy_coef: 0.0002
+  value_loss_coef: 1.0
+  estimator_loss_coef: 2.0
+  max_grad_norm: 1.0
+  learning_rate: 0.0003
+  desired_kl: 0.015
+  gru_hidden_size: 128
+  actor_mlp_dims:
+  - 256
+  - 128
+  - 64
+  critic_mlp_dims:
+  - 512
+  - 256
+  - 128
+  save_interval: 100
+  log_interval: 10
