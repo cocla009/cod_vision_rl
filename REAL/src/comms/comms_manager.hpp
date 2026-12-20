@@ -20,6 +20,17 @@ struct CommsStats {
   uint64_t reconnect_count = 0;
 };
 
+// Latest v2-only telemetry fields reported by the MCU (populated when
+// protocol_version == 2 and at least one valid v2 RX frame has arrived).
+struct McuV2Status {
+  bool valid = false;
+  uint32_t mcu_ts_us = 0;
+  uint16_t status_flags = 0;
+  uint16_t last_fire_ack_id = 0;
+  uint16_t shots_fired_count = 0;
+  uint16_t error_code = 0;
+};
+
 // Owns the transport, background RX/reconnect thread, stream parser and
 // sensor calibration. get_latest_state() and send_command() never wait for
 // hardware reconnect or bulk I/O on the 100 Hz main loop.
@@ -37,6 +48,7 @@ class CommsManager {
   void stop();
 
   real_aim::RobotState get_latest_state() const;
+  McuV2Status get_latest_v2_status() const;
   bool send_command(const real_aim::GimbalCommand& cmd);
   // v2 protocol extension: sends the gimbal command plus per-axis rate
   // feedforward and a single-shot request id. On v1 it degrades to

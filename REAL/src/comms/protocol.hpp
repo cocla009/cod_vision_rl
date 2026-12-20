@@ -131,6 +131,10 @@ constexpr std::size_t kHostToMcuFrameV2Size = kFrameV2Overhead + kHostToMcuPaylo
 // CRC16-CCITT (poly 0x1021, init 0xFFFF, no reflection, xorout 0x0000).
 uint16_t crc16_ccitt(const uint8_t* data, std::size_t len);
 
+// Losslessly projects the v1-compatible 72-byte prefix of a v2 payload
+// (offsets 0..71) into McuToHostPayload.
+McuToHostPayload to_v1_payload(const McuToHostPayloadV2& v2);
+
 std::vector<uint8_t> encode_rx_frame(const McuToHostPayload& payload);
 std::vector<uint8_t> encode_tx_frame(const HostToMcuPayload& payload);
 std::vector<uint8_t> encode_rx_frame_v2(const McuToHostPayloadV2& payload);
@@ -183,5 +187,12 @@ class StreamParser {
   std::deque<McuToHostPayloadV2> payloads_v2_;
   ParserStats stats_{};
 };
+
+// Version-agnostic pop helper: dispatches on parser.protocol_version().
+// In v1 mode pops directly into out_v1 (and zero-fills *out_v2 if provided).
+// In v2 mode pops the full v2 payload, projects it into out_v1 and optionally
+// copies the complete v2 payload into *out_v2.
+bool pop_payload_compat(StreamParser& parser, McuToHostPayload& out_v1,
+                        McuToHostPayloadV2* out_v2 = nullptr);
 
 }  // namespace real_comms

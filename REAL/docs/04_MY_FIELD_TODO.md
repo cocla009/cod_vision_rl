@@ -1,115 +1,91 @@
-# 04. 目前需要我实际做的事情（实车操作与采集清单）
+# 04. 目前需要我实际做的事情（实车排查、联调与标定清单）
 
-> 更新日期：2026-12-19  
-> 说明：目前上位机软件与仿真底座全部已就绪，**下一步推进完全依赖你在实车上采集真实数据并与下位机联调**。按以下顺序逐项执行即可。
+> 更新日期：2026-12-19（基于 `blackbox_field_run_01_1548945019212.bbx` 实车诊断更新）  
+> 说明：**上位机 P0 代码已全部修复并通过 8/8 `ctest`**（`OnnxRuntimeBackend` 已支持 4 输出 `aux_ff`，`main.cpp` 已接通 `send_command_with_ff`、单调递增 `fire_req_id` 与 v2 状态日志）。  
+> 下方列出**必须由你在实车/现场完成的任务**，严格按顺序执行即可。
 
 ---
 
-## Step 0：小电脑同步、编译与上电前安全检查
+## Step 0：小电脑同步代码、切性能模式并编译体检
 
 在小电脑仓库根目录执行：
 
 ```bash
-# 1. 同步最新 REAL/ 代码与 REAL/configs/robot_calib.yaml 后编译 + 单测
+# 1. 拉取最新代码后编译 + 全量单测（须 8/8 PASS）
 cmake --build REAL/build -j"$(nproc)"
 ctest --test-dir REAL/build --output-on-failure
 
-# 2. 上车前配置体检
+# 2. 上车前配置体检（确认 errors=0）
 ./REAL/build/calib_preflight_check --config REAL/configs/robot_calib.yaml
-```
 
-**上电前人工核对**：
-- 云台四周无遮挡、线缆无拉扯，随时可遥控器急停；
-- 确认 `REAL/configs/robot_calib.yaml` 中：
-  - 辨识阶段先设 `tunables.fire_control.enabled: false`（**禁火**）；
-  - 下位机未刷 v2 前保持 `runtime.comms.protocol_version: 1`；
-  - Pitch 软/硬限位已统一对齐实车物理极限 **`[-24.0°, +28.0°]`**（原始陀螺抬头 `-28.0°` ~ 低头 `+24.0°`）。
+# 3. 解除小电脑 CPU 节能降频（黑匣子实测 infer_ms P50=2.52ms/Max=7.19ms，比基准慢 4 倍）
+sudo cpupower frequency-set -g performance
+```
 
 ---
 
-## Step 1：核对云台方向并采集“裸机”系统辨识基线（最优先）
+## Step 1：先排查 2 项实车机械 / 硬件隐患（实锤自黑匣子与视频）
 
-### 1.1 不动电机先核对方向与串口（`--dry-run`）
+1. **排查拨弹盘与供弹通道卡弹**：
+   - 视频 `01:52` 处出现需人工拨动才恢复出弹的现象，请检查拨弹轮、弹道限位与摩擦轮间隙，避免物理卡弹干扰火控验收。
+2. **排查 Yaw 轴在 `yaw_enc = +26.4°` 处硬卡死**：
+   - 黑匣子 `131.0~133.5 s`（平移最左侧）主机持续下发 `+12°` 步长指令，但 `yaw_imu` 纹丝不动卡死在 `-73.2°`（`yaw_enc = +26.4°`）长达 2.5 s。
+   - 请检查底盘/下位机是否误加了 Yaw 软限位、或云台滑环/相机线缆在该角度发生物理拉扯卡滞。
+
+---
+
+## Step 2：下位机协议 v2 + 速度前馈联调（最核心，解决 `130~195 ms` 滞后与吞弹）
+
+把 [05_MCU_SYNC_SPEC.md](05_MCU_SYNC_SPEC.md) 发给电控同学 / 下位机 AI。待下位机固件就绪后，按 3 个阶段联调：
+
+### 阶段 2.1：切 v2 禁火验证链路与回传状态
+修改 `REAL/configs/robot_calib.yaml`：
+- `meta.active_model: "real2sim_ff65_15_aux"`
+- `runtime.comms.protocol_version: 2`
+- `tunables.fire_control.enabled: false`（**先禁火**）
+- 若走 USB CDC，确认 `runtime.comms.transport` 与 `device`；**注意**：`921600` UART 在 v2 1 kHz 下占满 `97.7%` 带宽，务必优先用 USB CDC。
+
+启动 `real_aim_app`，观察终端每秒 `[STATUS]` 日志：
+- 启动行显示：`protocol_version=2`、`[INFO] policy ready (aux_ff=1)`；
+- 运行中 `crc=0`、`eof=0`，且瞄准移动目标时 `v2 ff_tx=1 yaw_ff=<非零> mcu_ff=1 err=0`；
+- **回滚预案**：若出现 CRC 错包或云台振颤，把 `protocol_version` 改回 `1`、`active_model` 改回 `real2sim_ff65_15` 即可瞬时回滚。
+
+### 阶段 2.2：验证速度前馈增益 `0.5 → 1.0` 并复跑 `gimbal_sysid`
+确认下位机已**关闭旧差分 LPF 前馈**，将下位机速度 FF 增益从 `0.5` 渐进放开至 `1.0`，然后复跑全量辨识：
+
 ```bash
-./REAL/build/gimbal_sysid \
-  --config REAL/configs/robot_calib.yaml \
-  --device /dev/ttyACM0 \
-  --dry-run
+./REAL/build/gimbal_sysid   --config REAL/configs/robot_calib.yaml   --device /dev/ttyACM0   --mode all --enable-hf --axis both   --pitch-up-max-deg 28.0 --pitch-down-max-deg 24.0 --pitch-center-deg 0.0   --hf-yaw-amp-deg 1.5 --hf-pitch-amp-deg 1.0   --hf-f0-hz 3.0 --hf-f1-hz 22.0 --hf-duration-s 8.0 --hf-ringdown-s 2.0   --output-dir REAL/logs/sysid --tag v2_ff_1p0
 ```
-- 手动抬头：标准系 `pitch_std` 为**正**（最高趋近 `+28.0°`），原始 MCU 陀螺为**负**（最高趋近 `-28.0°`）；
-- 手动低头：标准系 `pitch_std` 为**负**（最低趋近 `-24.0°`），原始 MCU 陀螺为**正**（最低趋近 `+24.0°`）；
-- 串口频率稳定在 `500~1000 Hz`，无持续丢包或 NaN。
 
-### 1.2 单轴 Pitch 小幅试跑（确认安全）
+传回本地主机拟合：
 ```bash
-./REAL/build/gimbal_sysid \
-  --config REAL/configs/robot_calib.yaml \
-  --device /dev/ttyACM0 \
-  --axis pitch --mode step \
-  --pitch-up-max-deg 28.0 --pitch-down-max-deg 24.0 --pitch-center-deg 0.0 \
-  --tag sanity_pitch
+SYSID_DIR=$(ls -dt REAL/logs/sysid/sysid_v2_ff_1p0_* | head -n 1)
+~/miniconda3/envs/airplan_SIM/bin/python REAL/tools/sysid/fit_gimbal_sysid.py   --input "$SYSID_DIR" --plot
 ```
+> **验收目标**：Yaw 闭环残余滞后从 `130~195 ms` 压回 **`15~35 ms`**，超调 `< 5%`，`10.5 Hz` 谐振峰受控。
 
-### 1.3 全量采集（阶跃 + 正弦 + 3~22 Hz 高频扫频 + 自由衰减）
-```bash
-./REAL/build/gimbal_sysid \
-  --config REAL/configs/robot_calib.yaml \
-  --device /dev/ttyACM0 \
-  --mode all --enable-hf --axis both \
-  --pitch-up-max-deg 28.0 --pitch-down-max-deg 24.0 --pitch-center-deg 0.0 \
-  --hf-yaw-amp-deg 1.5 --hf-pitch-amp-deg 1.0 \
-  --hf-f0-hz 3.0 --hf-f1-hz 22.0 --hf-duration-s 8.0 --hf-ringdown-s 2.0 \
-  --output-dir REAL/logs/sysid --tag real2sim_bare
-```
-
-### 1.4 离线拟合生成 `sysid_report.yaml`（传回本地主机跑）
-```bash
-SYSID_DIR=$(ls -dt REAL/logs/sysid/sysid_real2sim_bare_* | head -n 1)
-~/miniconda3/envs/airplan_SIM/bin/python REAL/tools/sysid/fit_gimbal_sysid.py \
-  --input "$SYSID_DIR" --plot
-```
-> 把生成的 `sysid_report.yaml` 和图表留存，重点看 `pure_delay_ms`、各频点 `lag_ms`、`0.9 Hz` 能量和 `10.9 Hz` 峰值相干性。
+### 阶段 2.3：验证 `fire_req_id` 单发去重与裁判系统
+打开 `tunables.fire_control.enabled: true`，在安全靶场短点射与连发测试：
+- 观察 `[STATUS]` 中 `ack=<递增>`、`shots=<与实际出弹数一致>`，确认不再出现“主机发令但下位机吞弹”或双发；
+- 接入裁判系统后确认 `.bbx` 中 `v_prev_ms` 不再恒定为 `23.50 m/s`。
 
 ---
 
-## Step 2：补测 3 项硬物理实弹数据
+## Step 3：静止靶校准 `aim_trim` 与补测物理弹道
 
-在安全靶场环境下将 `tunables.fire_control.enabled: true`（或手动触发发射），完成以下 3 项并记在 `notes.md`：
-
-1. **`trigger_to_exit_delay_ms`（手机 240 fps 慢动作）**：
-   - 侧面拍摄“击发指示灯亮 / 拨弹起动 → 弹丸出枪口”，数出帧数 `N`：
-     `trigger_to_exit_delay_ms = N × (1000 / 240)`（目标确认是否落在 `28~42 ms`）。
-2. **连续 30–50 发弹速分布**：
-   - 接裁判系统或测速仪，记录均值、标准差、最小/最大值、是否连发掉速、实测射频（Hz）。
-3. **`2 m / 4 m / 6 m` 静止靶实弹落点与散布**：
-   - 每个距离打 10–15 发，记录平均竖直偏差（cm）、平均水平偏差（cm）与散布直径（cm）；
-   - 用尺子复核实装 `muzzle_fwd_true_m`（枪口相对俯仰转轴前伸量）与 `cam_off_true_m`。
+1. **3 m 静止靶归零 `aim_trim`**：
+   - 当前 `robot_calib.yaml` 中 `aim_trim` 为 `yaw_bias_rad: +0.013963 (+0.80°)`、`pitch_bias_rad: +0.01 (+0.573°)`（且 `calibrated: false`），在 3 m 处 `0.80°` 即 `4.2 cm` 横移。
+   - 对 3 m 静止装甲板连打 15–20 发，量取弹着点中心相对装甲板中心的平均水平/竖直偏差，调整 `yaw_bias_rad`（+向左）与 `pitch_bias_rad`（+向上）直到落点居中，并将 `tunables.aim_trim.calibrated` 与 `meta.calibration_status.aim_trim` 改为 `true`。
+2. **补测 3 项硬物理数据（记入 `notes.md`）**：
+   - 手机 `240 fps` 慢动作测 `trigger_to_exit_delay_ms`（冷发 vs 连发）；
+   - 连续 30–50 发实弹弹速均值/标准差与是否掉速；
+   - `2 m / 4 m / 6 m` 静止靶落点偏差与散布直径。
 
 ---
 
-## Step 3：补齐 `robot_calib.yaml` 尚未标定的项（按需）
+## Step 4：打包回传给 AI 重导最终 ONNX
 
-目前 `camera` / `extrinsics_camera` / `extrinsics_imu` / `encoders` / `latency_trim` 已初标，其余项按需补齐并将 `meta.calibration_status.<item>` 改为 `true`：
-- 静态测距核验（2 m 静止装甲板）：`./REAL/build/calib_handeye_verify --config REAL/configs/robot_calib.yaml --image static_2m.jpg --true-dist-m 2.0 --true-y-m 0.0 --true-z-m 0.0 --enemy-color blue`
-- 视觉-IMU 延迟复核：`./REAL/build/calib_latency --input <bbx> --config REAL/configs/robot_calib.yaml --mode all`
-- 最终严格体检：`./REAL/build/calib_preflight_check --config REAL/configs/robot_calib.yaml --strict`
-
----
-
-## Step 4：与下位机联调协议 v2 并复测残余滞后
-
-先把 [05_MCU_SYNC_SPEC.md](05_MCU_SYNC_SPEC.md) 发给电控同学 / 下位机 AI，待固件就绪后按顺序联调：
-1. **阶段 1（保持 v1）**：下位机先上不对称静摩擦前馈 + 速度环重调 → 重跑 `gimbal_sysid --mode all --enable-hf --tag mcu_ctrl_fix`，确认 `0.9 Hz` 振荡消失。
-2. **阶段 2（切 v2 禁火）**：改 `robot_calib.yaml` 中 `protocol_version: 2`、`fire_control.enabled: false` → 跑 `real_aim_app`，确认无 CRC 错误、无丢包、`friction_ready / feeder_ready / ff_active` 正常回报。
-3. **阶段 3（速度 FF 复测）**：下位机速度 FF 增益 `0.5 → 1.0` → **重跑 `gimbal_sysid --mode all --enable-hf --tag v2_ff_1p0`** 并拟合，拿到最终残余滞后。
-4. **回滚预案**：如 v2 出现丢包、CRC 错误或振颤，直接把 `protocol_version` 改回 `1` 即可瞬时回滚。
-
----
-
-## Step 5：打包回传给下一个 AI
-
-采集完后，把以下文件整理进一个目录（如 `REAL/logs/real2sim_YYYYMMDD/`）交给下一个 AI 继续重导 ONNX 与 Real2Sim 调优：
-- 当前实车使用的 `robot_calib.yaml`；
-- `sysid_real2sim_bare_*` 与 `sysid_v2_ff_1p0_*`（含 `sysid_report.yaml`）；
-- 静止靶 / 小陀螺 / 实弹录制的 `blackbox_*.bbx`；
-- `notes.md`（写明 `trigger_to_exit_delay_ms`、30–50 发弹速、2/4/6 m 落点偏差与散布、现场异常现象）。
+拿到 `v2_ff_1p0` 后的真实残余滞后后，把以下文件回传，由 AI 用 `SIM/train/export_v3_onnx_cli.py --export-aux` 按**新的残余滞后**（预计 `dt_aim_ff_yaw ≈ 15~30 ms`，不再用 `65 ms`）零重训重导最终 `_aux.onnx`，彻底消除小陀螺前缘过提前：
+- 当前实车 `REAL/configs/robot_calib.yaml`；
+- `REAL/logs/sysid/sysid_v2_ff_1p0_*/sysid_report.yaml`；
+- 开启 v2 后录制的静止靶 / 小陀螺 / 平移 `blackbox_*.bbx` 与 `notes.md`。

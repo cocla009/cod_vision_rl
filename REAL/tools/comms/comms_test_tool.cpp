@@ -58,6 +58,13 @@ struct Options {
   double tx_pitch = 0.0;
   bool tx_yaw_set = false;
   bool tx_pitch_set = false;
+  double tx_yaw_ff = 0.0;
+  double tx_pitch_ff = 0.0;
+  bool tx_yaw_ff_set = false;
+  bool tx_pitch_ff_set = false;
+  int tx_ff_valid = -1;
+  int protocol = 0;  // 0 = from config; 1 (v1 legacy) | 2 (CRC16 v2)
+  bool protocol_set = false;
   double print_hz = 10.0;
   bool raw_hex = false;
   double duration_s = 0.0;
@@ -72,6 +79,9 @@ struct TxExpectation {
   float yaw_cmd_rad = 1.0f;
   float pitch_cmd_rad = 1.0f;
   uint32_t reserved = 0x01010101u;
+  bool ff_valid = false;
+  float yaw_rate_ff_rads = 0.0f;
+  float pitch_rate_ff_rads = 0.0f;
 };
 
 struct RuntimeState {
@@ -85,6 +95,8 @@ struct RuntimeState {
   uint16_t prev_seq = 0;
   bool have_latest_payload = false;
   McuToHostPayload latest_payload{};
+  bool have_latest_v2 = false;
+  real_comms::McuToHostPayloadV2 latest_v2{};
   std::vector<uint8_t> latest_tx_frame;
   std::vector<uint8_t> rx_recent_sample;
   std::vector<uint8_t> rx_first_sample;
@@ -180,6 +192,9 @@ void print_usage() {
       << "                       [--tx-pattern <ones|zeros|raw-ones|none>] [--tx-hz 50.0]\n"
       << "                       [--tx-active <0|1>] [--tx-fire <0|1>]\n"
       << "                       [--tx-yaw <rad>] [--tx-pitch <rad>]\n"
+      << "                       [--protocol <1|2>]\n"
+      << "                       [--tx-yaw-ff <rads>] [--tx-pitch-ff <rads>]\n"
+      << "                       [--tx-ff-valid <0|1>]\n"
       << "                       [--print-hz 10.0] [--raw-hex] [--duration-s 0.0]\n"
       << "                       [--offline-demo]\n"
       << "                       [--offline-fault <none|silence|no-sof|bad-eof>]\n";
@@ -253,6 +268,40 @@ bool parse_options(int argc, char** argv, Options& opts) {
         return false;
       }
       opts.tx_pitch_set = true;
+    } else if (arg == "--protocol") {
+      std::string val;
+      if (!need_value("--protocol", val)) return false;
+      if (val != "1" && val != "2") {
+        std::cout << "[ERROR] invalid --protocol value: " << val << " (expected 1|2)\n";
+        return false;
+      }
+      opts.protocol = (val == "2") ? 2 : 1;
+      opts.protocol_set = true;
+    } else if (arg == "--tx-yaw-ff") {
+      std::string val;
+      if (!need_value("--tx-yaw-ff", val)) return false;
+      if (!parse_double(val, opts.tx_yaw_ff)) {
+        std::cout << "[ERROR] invalid --tx-yaw-ff value: " << val << "\n";
+        return false;
+      }
+      opts.tx_yaw_ff_set = true;
+    } else if (arg == "--tx-pitch-ff") {
+      std::string val;
+      if (!need_value("--tx-pitch-ff", val)) return false;
+      if (!parse_double(val, opts.tx_pitch_ff)) {
+        std::cout << "[ERROR] invalid --tx-pitch-ff value: " << val << "\n";
+        return false;
+      }
+      opts.tx_pitch_ff_set = true;
+    } else if (arg == "--tx-ff-valid") {
+      std::string val;
+      if (!need_value("--tx-ff-valid", val)) return false;
+      int iv = -1;
+      if (!parse_int(val, iv) || (iv != 0 && iv != 1)) {
+        std::cout << "[ERROR] --tx-ff-valid must be 0 or 1\n";
+        return false;
+      }
+      opts.tx_ff_valid = iv;
     } else if (arg == "--print-hz") {
       std::string val;
       if (!need_value("--print-hz", val)) return false;
@@ -384,9 +433,24 @@ McuToHostPayload make_offline_rx_payload(uint16_t seq) {
   return p;
 }
 
+real_comms::McuToHostPayloadV2 make_offline_rx_payload_v2(uint16_t seq) {
+  const McuToHostPayload p = make_offline_rx_payload(seq);
+  real_comms::McuToHostPayloadV2 v2{};
+  std::memcpy(&v2, &p, sizeof(p));
+  v2.mcu_ts_us = static_cast<uint32_t>(seq) * 1000u;
+  v2.status_flags = real_comms::kMcuStatusFrictionReady |
+                    real_comms::kMcuStatusFeederReady |
+                    real_comms::kMcuStatusFfActive;
+  v2.last_fire_ack_id = seq;
+  v2.shots_fired_count = 3;
+  v2.error_code = 0;
+  return v2;
+}
+
 class OfflineDemoTransport final : public ByteTransport {
  public:
-  explicit OfflineDemoTransport(OfflineFault fault) : fault_(fault) {}
+  OfflineDemoTransport(OfflineFault fault, int protocol_version)
+      : fault_(fault), protocol_version_(protocol_version) {}
 
   bool open() override {
     open_ = true;
@@ -431,10 +495,14 @@ class OfflineDemoTransport final : public ByteTransport {
       message = "no TX frames recorded";
       return false;
     }
+    const std::size_t frame_size =
+        (protocol_version_ == 2) ? real_comms::kHostToMcuFrameV2Size
+                                 : real_comms::kHostToMcuFrameSize;
     if (exp.pattern == TxPattern::RawOnes) {
-      if (tx_bytes_.size() % real_comms::kHostToMcuFrameSize != 0 ||
-          write_calls_ != tx_bytes_.size() / real_comms::kHostToMcuFrameSize) {
-        message = "raw-ones TX size is not a multiple of 18 bytes";
+      if (tx_bytes_.size() % frame_size != 0 ||
+          write_calls_ != tx_bytes_.size() / frame_size) {
+        message = "raw-ones TX size is not a multiple of " +
+                  std::to_string(frame_size) + " bytes";
         return false;
       }
       for (std::size_t i = 0; i < tx_bytes_.size(); ++i) {
@@ -443,7 +511,65 @@ class OfflineDemoTransport final : public ByteTransport {
           return false;
         }
       }
-      message = "raw 18-byte frames all 0x01";
+      message = "raw " + std::to_string(frame_size) + "-byte frames all 0x01";
+      return true;
+    }
+
+    if (protocol_version_ == 2) {
+      if (tx_bytes_.size() % frame_size != 0 ||
+          write_calls_ != tx_bytes_.size() / frame_size) {
+        message = "TX size is not a multiple of " + std::to_string(frame_size) + " bytes";
+        return false;
+      }
+      const std::size_t frames = tx_bytes_.size() / frame_size;
+      uint16_t expected_seq = 1;
+      uint16_t expected_req_id = 1;
+      for (std::size_t i = 0; i < frames; ++i) {
+        real_comms::HostToMcuPayloadV2 decoded{};
+        const uint8_t* frame = tx_bytes_.data() + i * frame_size;
+        if (!real_comms::decode_tx_frame_v2(frame, frame_size, decoded)) {
+          message = "decode_tx_frame_v2 failed at frame " + std::to_string(i);
+          return false;
+        }
+        if (decoded.seq != expected_seq) {
+          message = "TX seq mismatch at frame " + std::to_string(i);
+          return false;
+        }
+        if (decoded.control_active != exp.control_active || decoded.fire != exp.fire ||
+            decoded.yaw_cmd_rad != exp.yaw_cmd_rad ||
+            decoded.pitch_cmd_rad != exp.pitch_cmd_rad || decoded.reserved != 0) {
+          message = "TX v2 payload field mismatch at frame " + std::to_string(i);
+          return false;
+        }
+        const bool expect_ff = exp.ff_valid;
+        const bool expect_edge = (exp.fire != 0) && (i == 0);
+        if (((decoded.flags & real_comms::kHostFlagFfValid) != 0) != expect_ff ||
+            ((decoded.flags & real_comms::kHostFlagFireEdge) != 0) != expect_edge) {
+          message = "TX v2 flags mismatch at frame " + std::to_string(i);
+          return false;
+        }
+        if (decoded.yaw_rate_ff_rads != exp.yaw_rate_ff_rads ||
+            decoded.pitch_rate_ff_rads != exp.pitch_rate_ff_rads) {
+          message = "TX v2 ff rate mismatch at frame " + std::to_string(i);
+          return false;
+        }
+        if (exp.fire != 0) {
+          if (decoded.fire_req_id == 0 || decoded.fire_req_id != expected_req_id) {
+            message = "TX v2 fire_req_id mismatch at frame " + std::to_string(i);
+            return false;
+          }
+          expected_req_id = static_cast<uint16_t>(expected_req_id + 1);
+          if (expected_req_id == 0) expected_req_id = 1;
+        } else if (decoded.fire_req_id != 0) {
+          message = "TX v2 fire_req_id must be 0 when fire=0 at frame " +
+                    std::to_string(i);
+          return false;
+        }
+        expected_seq = static_cast<uint16_t>(expected_seq + 1);
+      }
+      message = std::string(pattern_name(exp.pattern)) + " v2 frames=" +
+                std::to_string(frames) + " decoded OK seq=1.." +
+                std::to_string(frames) + " fields OK";
       return true;
     }
 
@@ -491,10 +617,15 @@ class OfflineDemoTransport final : public ByteTransport {
       pending_.insert(pending_.end(), pattern.begin(), pattern.end());
       return;
     }
-    const McuToHostPayload payload = make_offline_rx_payload(next_rx_seq_);
+    const uint16_t seq = next_rx_seq_;
     const uint16_t next_seq = static_cast<uint16_t>(next_rx_seq_ + 1);
     next_rx_seq_ = (next_seq == 0) ? 1 : next_seq;
-    std::vector<uint8_t> frame = real_comms::encode_rx_frame(payload);
+    std::vector<uint8_t> frame;
+    if (protocol_version_ == 2) {
+      frame = real_comms::encode_rx_frame_v2(make_offline_rx_payload_v2(seq));
+    } else {
+      frame = real_comms::encode_rx_frame(make_offline_rx_payload(seq));
+    }
     if (fault_ == OfflineFault::BadEof) {
       frame.back() = 0xFF;
     }
@@ -502,6 +633,7 @@ class OfflineDemoTransport final : public ByteTransport {
   }
 
   OfflineFault fault_ = OfflineFault::None;
+  int protocol_version_ = 1;
   bool open_ = false;
   uint16_t next_rx_seq_ = 1;
   std::vector<uint8_t> pending_;
@@ -554,7 +686,7 @@ bool payload_finite(const McuToHostPayload& p) {
 }
 
 void print_rx_report(const Options& opts, const RuntimeState& st, uint64_t frames_ok,
-                     uint64_t eof_errors, int64_t elapsed_ns) {
+                     uint64_t eof_errors, uint64_t crc_errors, int64_t elapsed_ns) {
   const McuToHostPayload& p = st.latest_payload;
   const double elapsed_s = static_cast<double>(std::max<int64_t>(elapsed_ns, 0)) / 1e9;
   const double hz = static_cast<double>(frames_ok) / std::max(elapsed_s, 1e-3);
@@ -565,6 +697,7 @@ void print_rx_report(const Options& opts, const RuntimeState& st, uint64_t frame
   std::cout << std::fixed << std::setprecision(1)
             << "[RX OK] frames=" << frames_ok << " (" << hz << " Hz) | TX=" << st.tx_ok
             << " (err=" << st.tx_errors << ") | err(eof=" << eof_errors
+            << " crc=" << crc_errors
             << " gap=" << st.seq_gap_count << " nan=" << st.non_finite_count << ")\n";
   std::cout << "  seq=" << p.seq
             << " enemy_color=" << (p.enemy_color == 1u ? "BLUE" : "RED") << " flags=0x"
@@ -587,6 +720,17 @@ void print_rx_report(const Options& opts, const RuntimeState& st, uint64_t frame
             << p.pitch_enc_raw_rad << " rad\n";
   std::cout << "  v_prev=" << std::fixed << std::setprecision(2) << p.v_prev_ms
             << " m/s heat=" << p.heat_remaining << "\n";
+  if (opts.protocol == 2 && st.have_latest_v2) {
+    const auto& v2 = st.latest_v2;
+    const bool fric = (v2.status_flags & real_comms::kMcuStatusFrictionReady) != 0u;
+    const bool feed = (v2.status_flags & real_comms::kMcuStatusFeederReady) != 0u;
+    const bool ff = (v2.status_flags & real_comms::kMcuStatusFfActive) != 0u;
+    std::cout << "  v2: mcu_ts_us=" << v2.mcu_ts_us << " status(fric="
+              << (fric ? 1 : 0) << " feed=" << (feed ? 1 : 0) << " ff="
+              << (ff ? 1 : 0) << ") ack_id=" << v2.last_fire_ack_id
+              << " shots=" << v2.shots_fired_count << " err=" << v2.error_code
+              << "\n";
+  }
 
   if (st.seq_gap_count > 0) {
     std::cout << "  [WARN] SEQ_GAP count=" << st.seq_gap_count
@@ -603,6 +747,9 @@ void print_rx_report(const Options& opts, const RuntimeState& st, uint64_t frame
   if (eof_errors > 0) {
     std::cout << "  [WARN] rx_eof_errors=" << eof_errors << " (resync/line errors)\n";
   }
+  if (crc_errors > 0) {
+    std::cout << "  [WARN] rx_crc_errors=" << crc_errors << " (CRC16 mismatches)\n";
+  }
 
   if (opts.raw_hex) {
     std::cout << "  tx_hex(" << st.latest_tx_frame.size() << "B)="
@@ -615,8 +762,8 @@ void print_rx_report(const Options& opts, const RuntimeState& st, uint64_t frame
 }
 
 bool emit_diagnosis(const Options& opts, RuntimeState& st, uint64_t frames_ok,
-                    uint64_t eof_errors, int64_t elapsed_ns, int64_t& last_diag_ns,
-                    bool force) {
+                    uint64_t eof_errors, uint64_t crc_errors, int64_t elapsed_ns,
+                    int64_t& last_diag_ns, bool force) {
   if (frames_ok > 0) return false;
   const char* label = nullptr;
   if (st.rx_bytes_total == 0) {
@@ -625,6 +772,8 @@ bool emit_diagnosis(const Options& opts, RuntimeState& st, uint64_t frames_ok,
     label = "NO_SOF";
   } else if (eof_errors > 0) {
     label = "EOF_ERROR";
+  } else if (crc_errors > 0) {
+    label = "CRC_ERROR";
   } else {
     return false;
   }
@@ -646,14 +795,25 @@ bool emit_diagnosis(const Options& opts, RuntimeState& st, uint64_t frames_ok,
                  "/ 8N1 configuration and the 0xA5 SOF frame definition. first_32_bytes="
               << (st.rx_first_sample.empty() ? "(empty)" : to_hex(st.rx_first_sample))
               << "\n";
-  } else {
+  } else if (std::strcmp(label, "EOF_ERROR") == 0) {
     const std::vector<uint8_t>& sample =
         st.rx_recent_sample.empty() ? st.rx_first_sample : st.rx_recent_sample;
     std::cout << "[DIAG][EOF_ERROR] rx_bytes_total=" << st.rx_bytes_total
               << " sof_hits=" << st.sof_hits << " rx_eof_errors=" << eof_errors
-              << " rx_frames_ok=0: aligned at 0xA5 but byte 73 is not 0x5A. Check MCU "
-                 "payload struct is 72 B packed (#pragma pack(1)), EOF must be 0x5A, or "
+              << " rx_crc_errors=" << crc_errors
+              << " rx_frames_ok=0: aligned at 0xA5 but EOF byte is not 0x5A. Check MCU "
+                 "payload struct is packed (#pragma pack(1)), EOF must be 0x5A, or "
                  "line interference. sample_hex="
+              << (sample.empty() ? "(empty)" : to_hex(sample)) << "\n";
+  } else {
+    const std::vector<uint8_t>& sample =
+        st.rx_recent_sample.empty() ? st.rx_first_sample : st.rx_recent_sample;
+    std::cout << "[DIAG][CRC_ERROR] rx_bytes_total=" << st.rx_bytes_total
+              << " sof_hits=" << st.sof_hits << " rx_crc_errors=" << crc_errors
+              << " rx_eof_errors=" << eof_errors
+              << " rx_frames_ok=0: frames aligned at 0xA5 but CRC16-CCITT failed or "
+                 "version/length byte mismatch. Check v2 framing (A5 02 payload_len "
+                 "payload crc_lo crc_hi 5A) and line noise. sample_hex="
               << (sample.empty() ? "(empty)" : to_hex(sample)) << "\n";
   }
   last_diag_ns = elapsed_ns;
@@ -679,6 +839,10 @@ int main(int argc, char** argv) {
     std::cout << "[ERROR] failed to load config " << opts.config_path << ": " << e.what()
               << "\n";
     return 2;
+  }
+
+  if (!opts.protocol_set) {
+    opts.protocol = (cfg.runtime.comms.protocol_version == 2) ? 2 : 1;
   }
 
   const std::string device =
@@ -712,9 +876,19 @@ int main(int argc, char** argv) {
   if (opts.tx_pitch_set) {
     tx_exp.pitch_cmd_rad = static_cast<float>(opts.tx_pitch);
   }
+  if (opts.tx_yaw_ff_set) {
+    tx_exp.yaw_rate_ff_rads = static_cast<float>(opts.tx_yaw_ff);
+  }
+  if (opts.tx_pitch_ff_set) {
+    tx_exp.pitch_rate_ff_rads = static_cast<float>(opts.tx_pitch_ff);
+  }
+  if (opts.tx_ff_valid >= 0) {
+    tx_exp.ff_valid = (opts.tx_ff_valid != 0);
+  }
 
   std::cout << "=== comms_test_tool ===\n";
   std::cout << "config: " << opts.config_path << "\n";
+  std::cout << "protocol: v" << opts.protocol << "\n";
   std::cout << "mode: " << (opts.offline_demo ? "offline-demo" : "serial")
             << " offline_fault=" << fault_name(opts.offline_fault) << "\n";
   std::cout << "device: " << device << " baud: " << baud << "\n";
@@ -740,7 +914,8 @@ int main(int argc, char** argv) {
   std::unique_ptr<ByteTransport> transport;
   OfflineDemoTransport* offline_ptr = nullptr;
   if (opts.offline_demo) {
-    auto offline = std::make_unique<OfflineDemoTransport>(opts.offline_fault);
+    auto offline =
+        std::make_unique<OfflineDemoTransport>(opts.offline_fault, opts.protocol);
     offline_ptr = offline.get();
     transport = std::move(offline);
   } else {
@@ -761,9 +936,12 @@ int main(int argc, char** argv) {
   g_stop_requested = 0;
 
   StreamParser parser;
+  parser.set_protocol_version(opts.protocol);
   RuntimeState st;
   std::array<uint8_t, 1024> rx_buffer{};
   uint16_t tx_seq = 1;
+  uint16_t next_fire_req_id = 1;
+  bool prev_fire = false;
   int64_t last_diag_ns = -1;
   int64_t last_tx_error_diag_ns = -1;
   int64_t last_print_ns = -1;
@@ -774,12 +952,43 @@ int main(int argc, char** argv) {
       opts.print_hz > 0.0 ? static_cast<int64_t>(1e9 / opts.print_hz) : 0;
   int64_t next_tx_ns = start_ns;
   const bool tx_enabled = opts.tx_pattern != TxPattern::None;
-  const std::vector<uint8_t> raw_ones_frame(real_comms::kHostToMcuFrameSize, 0x01);
+  const std::size_t host_frame_size =
+      (opts.protocol == 2) ? real_comms::kHostToMcuFrameV2Size
+                           : real_comms::kHostToMcuFrameSize;
+  const std::vector<uint8_t> raw_ones_frame(host_frame_size, 0x01);
 
   auto send_one_tx = [&](int64_t now_ns) {
     std::vector<uint8_t> frame;
     if (opts.tx_pattern == TxPattern::RawOnes) {
       frame = raw_ones_frame;
+    } else if (opts.protocol == 2) {
+      real_comms::HostToMcuPayloadV2 payload{};
+      payload.seq = tx_seq;
+      payload.control_active = tx_exp.control_active;
+      payload.fire = tx_exp.fire;
+      const bool fire_asserted = tx_exp.fire != 0;
+      const bool fire_edge = fire_asserted && !prev_fire;
+      prev_fire = fire_asserted;
+      uint8_t flags = 0;
+      if (tx_exp.ff_valid) flags |= real_comms::kHostFlagFfValid;
+      if (fire_edge) flags |= real_comms::kHostFlagFireEdge;
+      payload.flags = flags;
+      payload.reserved = 0;
+      if (fire_asserted) {
+        payload.fire_req_id = next_fire_req_id;
+        next_fire_req_id = static_cast<uint16_t>(next_fire_req_id + 1);
+        if (next_fire_req_id == 0) next_fire_req_id = 1;
+      } else {
+        payload.fire_req_id = 0;
+      }
+      payload.yaw_cmd_rad = tx_exp.yaw_cmd_rad;
+      payload.pitch_cmd_rad = tx_exp.pitch_cmd_rad;
+      payload.yaw_rate_ff_rads = tx_exp.yaw_rate_ff_rads;
+      payload.pitch_rate_ff_rads = tx_exp.pitch_rate_ff_rads;
+      payload.host_ts_us = static_cast<uint32_t>(
+          static_cast<uint64_t>(now_ns) / 1000ull);
+      tx_seq = static_cast<uint16_t>(tx_seq + 1);
+      frame = real_comms::encode_tx_frame_v2(payload);
     } else {
       HostToMcuPayload payload{};
       payload.seq = tx_seq;
@@ -835,7 +1044,8 @@ int main(int argc, char** argv) {
 
       bool new_frames = false;
       McuToHostPayload payload{};
-      while (parser.pop_payload(payload)) {
+      real_comms::McuToHostPayloadV2 payload_v2{};
+      while (real_comms::pop_payload_compat(parser, payload, &payload_v2)) {
         new_frames = true;
         if (st.has_prev_seq &&
             payload.seq != static_cast<uint16_t>(st.prev_seq + 1)) {
@@ -848,11 +1058,15 @@ int main(int argc, char** argv) {
         }
         st.latest_payload = payload;
         st.have_latest_payload = true;
+        if (opts.protocol == 2) {
+          st.latest_v2 = payload_v2;
+          st.have_latest_v2 = true;
+        }
 
         if (opts.print_hz <= 0.0) {
           const int64_t report_now = steady_now_ns();
           print_rx_report(opts, st, parser.rx_frames_ok(), parser.rx_eof_errors(),
-                          report_now - start_ns);
+                          parser.rx_crc_errors(), report_now - start_ns);
           last_print_ns = report_now;
         }
       }
@@ -861,7 +1075,7 @@ int main(int argc, char** argv) {
         const int64_t report_now = steady_now_ns();
         if (last_print_ns < 0 || report_now - last_print_ns >= print_period_ns) {
           print_rx_report(opts, st, parser.rx_frames_ok(), parser.rx_eof_errors(),
-                          report_now - start_ns);
+                          parser.rx_crc_errors(), report_now - start_ns);
           last_print_ns = report_now;
         }
       }
@@ -871,15 +1085,16 @@ int main(int argc, char** argv) {
 
     const int64_t diag_now_ns = steady_now_ns();
     emit_diagnosis(opts, st, parser.rx_frames_ok(), parser.rx_eof_errors(),
-                   diag_now_ns - start_ns, last_diag_ns, false);
+                   parser.rx_crc_errors(), diag_now_ns - start_ns, last_diag_ns,
+                   false);
   }
 
   const int64_t end_ns = steady_now_ns();
   const int64_t elapsed_ns = end_ns - start_ns;
 
   if (parser.rx_frames_ok() == 0 && st.diag_prints == 0) {
-    emit_diagnosis(opts, st, parser.rx_frames_ok(), parser.rx_eof_errors(), elapsed_ns,
-                   last_diag_ns, true);
+    emit_diagnosis(opts, st, parser.rx_frames_ok(), parser.rx_eof_errors(),
+                   parser.rx_crc_errors(), elapsed_ns, last_diag_ns, true);
   }
 
   if (offline_ptr != nullptr) {
@@ -896,16 +1111,21 @@ int main(int argc, char** argv) {
 
   const uint64_t frames_ok = parser.rx_frames_ok();
   const uint64_t eof_errors = parser.rx_eof_errors();
+  const uint64_t crc_errors = parser.rx_crc_errors();
   const int exit_code =
-      (frames_ok > 0 && st.tx_errors == 0 && eof_errors == 0) ? 0 : 1;
+      (frames_ok > 0 && st.tx_errors == 0 && eof_errors == 0 && crc_errors == 0)
+          ? 0
+          : 1;
 
   std::cout << "=== comms_test_tool summary ===\n";
+  std::cout << "protocol: v" << opts.protocol << "\n";
   std::cout << "mode: " << (opts.offline_demo ? "offline-demo" : "serial")
             << " offline_fault=" << fault_name(opts.offline_fault) << "\n";
   std::cout << "device: " << device << " baud: " << baud
             << " tx_pattern: " << pattern_name(opts.tx_pattern) << "\n";
   std::cout << "rx_bytes_total=" << st.rx_bytes_total << " sof_hits=" << st.sof_hits
             << " rx_frames_ok=" << frames_ok << " rx_eof_errors=" << eof_errors
+            << " rx_crc_errors=" << crc_errors
             << " seq_gap_count=" << st.seq_gap_count
             << " non_finite_count=" << st.non_finite_count << "\n";
   std::cout << "tx_ok=" << st.tx_ok << " tx_errors=" << st.tx_errors

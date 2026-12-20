@@ -80,6 +80,10 @@ bool PolicyRunner::is_ready() const {
   return ready_;
 }
 
+bool PolicyRunner::has_aux_ff() const {
+  return ready_ && backend_ && backend_->has_aux_ff();
+}
+
 void PolicyRunner::clear_blind_latch() {
   has_blind_latch_ = false;
   last_valid_est_pred_.fill(0.0f);
@@ -104,6 +108,7 @@ void PolicyRunner::reset() {
   loss_reset_done_ = false;
   last_valid_vis_ = real_aim::VisionPacket{};
   has_last_valid_vis_ = false;
+  last_aux_ff_ = AuxFeedforward{};
   clear_blind_latch();
   // Physical fire cooldown is intentionally preserved.
 }
@@ -223,6 +228,9 @@ real_aim::PolicyOutput PolicyRunner::step(const real_aim::VisionPacket& vis,
   out.action_mean.fill(0.0f);
   out.est_pred.fill(0.0f);
   out.infer_ms = 0.0f;
+  // Always clear aux_ff at step start so idle / blind_stage / invalid ticks
+  // never leak stale velocity feedforward to the MCU.
+  last_aux_ff_ = AuxFeedforward{};
 
   if (blind_stage) {
     // Bounded relative-decay blind coast: never run ONNX p_c_free here and
@@ -359,12 +367,16 @@ real_aim::PolicyOutput PolicyRunner::step(const real_aim::VisionPacket& vis,
   std::array<float, kActionDim> action_mean{};
   std::array<float, kEstPredDim> est_pred{};
   std::array<float, kHiddenDim> h_out{};
+  std::array<float, kAuxFfDim> aux_ff{};
+  bool aux_valid = false;
   action_mean.fill(0.0f);
   est_pred.fill(0.0f);
   h_out.fill(0.0f);
+  aux_ff.fill(0.0f);
 
   const auto t0 = std::chrono::steady_clock::now();
-  const bool infer_ok = backend_->infer(last_obs_, h_state_, action_mean, est_pred, h_out);
+  const bool infer_ok = backend_->infer_with_aux(
+      last_obs_, h_state_, action_mean, est_pred, h_out, aux_ff, aux_valid);
   const auto t1 = std::chrono::steady_clock::now();
   out.infer_ms =
       static_cast<float>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()) * 1e-6f;
@@ -396,6 +408,14 @@ real_aim::PolicyOutput PolicyRunner::step(const real_aim::VisionPacket& vis,
     } else {
       h_state_ = h_out;
       out.inference_valid = true;
+      if (aux_valid && all_finite(aux_ff) && aux_ff[3] > 0.5f) {
+        // Clamp to MCU v2 hard safety bounds (05_MCU_SYNC_SPEC.md section 2.2).
+        last_aux_ff_.yaw_rate_ff_rads = std::clamp(aux_ff[0], -3.0f, 3.0f);
+        last_aux_ff_.pitch_rate_ff_rads = std::clamp(aux_ff[1], -2.0f, 2.0f);
+        last_aux_ff_.best_plate_idx = static_cast<int>(std::lround(aux_ff[2]));
+        last_aux_ff_.has_valid_face = true;
+        last_aux_ff_.valid = true;
+      }
       if (has_fresh_target) {
         // Latch the valid inference estimate and inertial aim for the bounded
         // occlusion relay.
@@ -446,6 +466,10 @@ void PolicyRunner::notify_fire_executed() {
 
 const std::array<float, kObsDim>& PolicyRunner::last_obs() const {
   return last_obs_;
+}
+
+const AuxFeedforward& PolicyRunner::last_aux_ff() const {
+  return last_aux_ff_;
 }
 
 uint64_t PolicyRunner::hidden_reset_count() const {

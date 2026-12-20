@@ -89,6 +89,15 @@ class RMAutoAimEnv:
         # Fire control state (strict 20 Hz ceiling + mechanical fire delay + v_prev update queue)
         self.fire_cooldown = torch.zeros(self.N, dtype=torch.long, device=self.device)
         self.fire_delay_s = torch.full((self.N,), 0.040, device=self.device)
+        # Optional Real2Sim dual-state fire delay (cold first shot vs warm continuous burst).
+        # When neither key is present in dr_cfg, legacy single fire_delay_s is used verbatim.
+        self._dual_fire_delay = (
+            "fire_delay_cold_ms" in self.dr_cfg or "fire_delay_burst_ms" in self.dr_cfg
+        )
+        self.fire_delay_cold_s = torch.full((self.N,), 0.076, device=self.device)
+        self.fire_delay_burst_s = torch.full((self.N,), 0.030, device=self.device)
+        self.fire_warm_window_s = torch.full((self.N,), 0.120, device=self.device)
+        self.time_since_last_fire_s = torch.full((self.N,), 10.0, device=self.device)
         self.k_drag = torch.full((self.N,), self.ballistics.k_drag_nom, device=self.device)
         self.spread_std_rad = torch.full((self.N,), math.radians(0.4), device=self.device)
 
@@ -113,6 +122,18 @@ class RMAutoAimEnv:
         self.last_would_hit = torch.zeros(self.N, dtype=torch.bool, device=self.device)
 
         self.reset_all()
+
+    def get_effective_fire_delay_s(self) -> torch.Tensor:
+        """Return per-env instantaneous trigger-to-muzzle fire delay (seconds).
+
+        In dual-state Real2Sim mode, shots fired within ``fire_warm_window_s`` of the
+        previous shot use ``fire_delay_burst_s`` (~30 ms), whereas shots after a pause
+        longer than ``fire_warm_window_s`` (~120 ms) use ``fire_delay_cold_s`` (~76 ms).
+        """
+        if not self._dual_fire_delay:
+            return self.fire_delay_s
+        is_warm = self.time_since_last_fire_s <= self.fire_warm_window_s
+        return torch.where(is_warm, self.fire_delay_burst_s, self.fire_delay_cold_s)
 
     def set_training_iteration(self, iteration: int) -> None:
         """Smoothly anneal miss penalty from init (0.5) to final (3.5) to avoid fire collapse."""
@@ -178,6 +199,18 @@ class RMAutoAimEnv:
             fd_ms = 0.5 * (fd_lo + fd_hi) + (torch.rand(n, device=dev) - 0.5) * (fd_hi - fd_lo) * dr_scale
             self.fire_delay_s[env_ids] = fd_ms * 0.001
 
+            if self._dual_fire_delay:
+                c_lo, c_hi = dr.get("fire_delay_cold_ms", [76.0, 76.0])
+                b_lo, b_hi = dr.get("fire_delay_burst_ms", [30.0, 30.0])
+                w_lo, w_hi = dr.get("fire_warm_window_ms", [100.0, 140.0])
+                c_ms = 0.5 * (c_lo + c_hi) + (torch.rand(n, device=dev) - 0.5) * (c_hi - c_lo) * dr_scale
+                b_ms = 0.5 * (b_lo + b_hi) + (torch.rand(n, device=dev) - 0.5) * (b_hi - b_lo) * dr_scale
+                w_ms = 0.5 * (w_lo + w_hi) + (torch.rand(n, device=dev) - 0.5) * (w_hi - w_lo) * dr_scale
+                self.fire_delay_cold_s[env_ids] = c_ms * 0.001
+                self.fire_delay_burst_s[env_ids] = b_ms * 0.001
+                self.fire_warm_window_s[env_ids] = w_ms * 0.001
+                self.fire_delay_s[env_ids] = self.fire_delay_cold_s[env_ids]
+
             kd_lo, kd_hi = dr["air_drag_scale"]
             kd_s = 1.0 + (torch.rand(n, device=dev) - 0.5) * (kd_hi - kd_lo) * dr_scale
             self.k_drag[env_ids] = self.ballistics.k_drag_nom * kd_s
@@ -190,6 +223,14 @@ class RMAutoAimEnv:
             self.act_delay_substeps[env_ids] = self.substeps
             self.act_delay_steps[env_ids] = 1
             self.fire_delay_s[env_ids] = 0.035
+            if self._dual_fire_delay:
+                c_lo, c_hi = dr.get("fire_delay_cold_ms", [76.0, 76.0])
+                b_lo, b_hi = dr.get("fire_delay_burst_ms", [30.0, 30.0])
+                w_lo, w_hi = dr.get("fire_warm_window_ms", [100.0, 140.0])
+                self.fire_delay_cold_s[env_ids] = 0.5 * (c_lo + c_hi) * 0.001
+                self.fire_delay_burst_s[env_ids] = 0.5 * (b_lo + b_hi) * 0.001
+                self.fire_warm_window_s[env_ids] = 0.5 * (w_lo + w_hi) * 0.001
+                self.fire_delay_s[env_ids] = self.fire_delay_cold_s[env_ids]
             self.k_drag[env_ids] = self.ballistics.k_drag_nom
             self.spread_std_rad[env_ids] = math.radians(0.14)
 
@@ -201,6 +242,7 @@ class RMAutoAimEnv:
         self.act_delay_sub_buf[env_ids, :, 0] = self.gimbal.yaw[env_ids].unsqueeze(-1)
         self.act_delay_sub_buf[env_ids, :, 1] = self.gimbal.pitch[env_ids].unsqueeze(-1)
         self.fire_cooldown[env_ids] = 0
+        self.time_since_last_fire_s[env_ids] = 10.0
         self.v_prev[env_ids] = self.ballistics.v_min + torch.rand(n, device=dev) * (self.ballistics.v_max - self.ballistics.v_min)
         self.pending_v_timer[env_ids] = -1.0
         self.ep_shots[env_ids] = 0.0
@@ -322,6 +364,8 @@ class RMAutoAimEnv:
         ], dim=-1)  # 15 dims
 
         # Noise-free "would a shot fired right now hit?" check (for hesitation penalty & Critic)
+        if self._dual_fire_delay:
+            self.fire_delay_s = self.get_effective_fire_delay_s()
         v_nom = torch.full((self.N,), 24.5, device=self.device)
         would_hit, _, _ = self.ballistics.evaluate_shot_hit(
             self.arena, imu["R_wb"], self.gimbal.yaw_vel, self.gimbal.pitch_vel,
@@ -389,6 +433,8 @@ class RMAutoAimEnv:
         self.act_sub_ptr = (self.act_sub_ptr + self.substeps) % self.act_buf_sub_len
 
         # --- 2. Strict <= 20 Hz Fire Control Evaluation (before advancing arena, matching trigger instant) ---
+        if self._dual_fire_delay:
+            self.fire_delay_s = self.get_effective_fire_delay_s()
         fire_ready = (self.fire_cooldown == 0)
         wants_fire = act[:, 2] > self.fire_thresh
         do_fire = fire_ready & wants_fire
@@ -426,6 +472,11 @@ class RMAutoAimEnv:
 
         # Decrement cooldowns & update referee v_prev when projectile exits barrel
         self.fire_cooldown = torch.clamp(self.fire_cooldown - 1, min=0)
+        self.time_since_last_fire_s = torch.where(
+            do_fire,
+            torch.full_like(self.time_since_last_fire_s, self.dt),
+            self.time_since_last_fire_s + self.dt,
+        )
         has_pending = self.pending_v_timer >= 0.0
         self.pending_v_timer = torch.where(has_pending, self.pending_v_timer - self.dt, self.pending_v_timer)
         exited = has_pending & (self.pending_v_timer <= 0.0)

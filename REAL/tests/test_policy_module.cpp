@@ -113,6 +113,28 @@ class MockPolicyBackend : public PolicyBackend {
   int infer_calls = 0;
   std::array<float, 3> next_action{{0.0f, 0.0f, 0.0f}};
   std::array<float, 15> next_est_pred{};
+  bool has_aux_ff() const override { return provide_aux; }
+
+  bool infer_with_aux(const std::array<float, 78>& obs,
+                      const std::array<float, 685>& h_in,
+                      std::array<float, 3>& action_mean,
+                      std::array<float, 15>& est_pred,
+                      std::array<float, 685>& h_out,
+                      std::array<float, 4>& aux_ff,
+                      bool& aux_valid) override {
+    const bool ok = infer(obs, h_in, action_mean, est_pred, h_out);
+    if (!ok || !provide_aux) {
+      aux_ff.fill(0.0f);
+      aux_valid = false;
+      return ok;
+    }
+    aux_ff = next_aux_ff;
+    aux_valid = true;
+    return true;
+  }
+
+  bool provide_aux = false;
+  std::array<float, 4> next_aux_ff{{0.0f, 0.0f, 0.0f, 0.0f}};
   std::array<float, 78> last_obs{};
   std::array<float, 685> last_h_in{};
 };
@@ -817,6 +839,78 @@ bool test_nonfinite_protection(const CalibConfig& base) {
   return true;
 }
 
+bool test_aux_ff_propagation_and_safety(const CalibConfig& base) {
+  auto mock = std::make_unique<MockPolicyBackend>();
+  MockPolicyBackend* raw = mock.get();
+  raw->provide_aux = true;
+  raw->next_action = {{0.1f, -0.05f, 0.0f}};
+  // Exceeds +/-3.0 yaw and +/-2.0 pitch bounds -> must be clamped.
+  raw->next_aux_ff = {{4.5f, -3.2f, 2.0f, 1.0f}};
+
+  PolicyRunner runner(base, std::move(mock));
+  CHECK(runner.is_ready());
+  CHECK(runner.has_aux_ff());
+
+  int64_t now = 5'000'000'000LL;
+  VisionPacket vis = make_fresh_vision(now, 10);
+  RobotState st = make_state(now);
+  PolicyOutput out = runner.step(vis, st, now);
+  CHECK(out.inference_valid);
+  CHECK(runner.last_aux_ff().valid);
+  CHECK(runner.last_aux_ff().has_valid_face);
+  CHECK(runner.last_aux_ff().best_plate_idx == 2);
+  CHECK(nearf(runner.last_aux_ff().yaw_rate_ff_rads, 3.0f));
+  CHECK(nearf(runner.last_aux_ff().pitch_rate_ff_rads, -2.0f));
+
+  // has_valid_face == 0 -> aux_ff must be invalidated.
+  raw->next_aux_ff = {{1.2f, 0.3f, 0.0f, 0.0f}};
+  now += 10'000'000LL;
+  vis.frame_seq = 11;
+  vis.exposure_ts_ns = now - 10'000'000LL;
+  st = make_state(now);
+  out = runner.step(vis, st, now);
+  CHECK(out.inference_valid);
+  CHECK(!runner.last_aux_ff().valid);
+
+  // NaN in aux_ff -> must be rejected while keeping inference_valid intact.
+  raw->next_aux_ff = {{std::numeric_limits<float>::quiet_NaN(), 0.2f, 1.0f, 1.0f}};
+  now += 10'000'000LL;
+  vis.frame_seq = 12;
+  vis.exposure_ts_ns = now - 10'000'000LL;
+  st = make_state(now);
+  out = runner.step(vis, st, now);
+  CHECK(out.inference_valid);
+  CHECK(!runner.last_aux_ff().valid);
+
+  // Re-establish valid aux_ff, then lose target past hold window -> must clear.
+  raw->next_aux_ff = {{-1.25f, 0.45f, 1.0f, 1.0f}};
+  now += 10'000'000LL;
+  vis.frame_seq = 13;
+  vis.exposure_ts_ns = now - 10'000'000LL;
+  st = make_state(now);
+  out = runner.step(vis, st, now);
+  CHECK(runner.last_aux_ff().valid);
+  CHECK(nearf(runner.last_aux_ff().yaw_rate_ff_rads, -1.25f));
+  CHECK(nearf(runner.last_aux_ff().pitch_rate_ff_rads, 0.45f));
+
+  // Occlusion past hold window: first loss tick starts timer, +60ms enters blind_stage -> clears aux_ff.
+  VisionPacket empty_vis{};
+  empty_vis.frame_seq = 14;
+  empty_vis.target_epoch = vis.target_epoch;
+  empty_vis.exposure_ts_ns = now;
+  empty_vis.has_valid_target = false;
+  now += 10'000'000LL;
+  st = make_state(now);
+  (void)runner.step(empty_vis, st, now);
+  now += 60'000'000LL;
+  empty_vis.frame_seq = 15;
+  empty_vis.exposure_ts_ns = now;
+  st = make_state(now);
+  (void)runner.step(empty_vis, st, now);
+  CHECK(!runner.last_aux_ff().valid);
+  return true;
+}
+
 #ifdef REAL_HAVE_ONNXRUNTIME
 bool test_real_onnx(const CalibConfig& base) {
   CalibConfig cfg = base;
@@ -880,6 +974,44 @@ bool test_real_onnx(const CalibConfig& base) {
             << " P50=" << p50 << " P95=" << p95 << " P99=" << p99
             << " Max=" << max_v << "\n";
   CHECK(avg < 1.5);
+
+  // Also verify 4-output aux_ff ONNX loading and 3-out vs 4-out parity.
+  if (base.meta.models.count("real2sim_ff65_15_aux") > 0) {
+    CalibConfig aux_cfg = base;
+    aux_cfg.meta.active_model = "real2sim_ff65_15_aux";
+    real_policy::OnnxRuntimeBackend aux_backend;
+    std::string aux_err;
+    if (!aux_backend.load(aux_cfg, &aux_err)) {
+      std::cerr << "FAIL real aux ONNX load: " << aux_err << "\n";
+      return false;
+    }
+    CHECK(aux_backend.is_loaded());
+    CHECK(aux_backend.has_aux_ff());
+    CHECK(!backend.has_aux_ff());
+
+    std::array<float, 78> obs0{};
+    obs0.fill(0.0f);
+    obs0[17] = 1.0f;   // plate 0 valid
+    obs0[10] = 0.4f;   // pnp z_norm
+    obs0[54] = 1.0f;   // is_new_frame
+    obs0[62] = -1.0f;  // g_body
+    obs0[68] = 0.981f;
+    obs0[71] = 1.0f;
+    obs0[73] = 1.0f;
+    std::array<float, 685> h0{};
+    h0.fill(0.0f);
+    std::array<float, 3> a3{}, a4{};
+    std::array<float, 15> e3{}, e4{};
+    std::array<float, 685> ho3{}, ho4{};
+    std::array<float, 4> aux_ff{};
+    bool aux_valid = false;
+    CHECK(backend.infer(obs0, h0, a3, e3, ho3));
+    CHECK(aux_backend.infer_with_aux(obs0, h0, a4, e4, ho4, aux_ff, aux_valid));
+    CHECK(aux_valid);
+    for (float v : aux_ff) CHECK(std::isfinite(v));
+    for (std::size_t i = 0; i < a3.size(); ++i) CHECK(nearf(a3[i], a4[i], 1e-5f));
+    for (std::size_t i = 0; i < e3.size(); ++i) CHECK(nearf(e3[i], e4[i], 1e-5f));
+  }
   return true;
 }
 #else
@@ -912,6 +1044,7 @@ int main(int argc, char** argv) {
       {"occlusion_relay", test_occlusion_relay},
       {"cooldown_and_prev_action", test_cooldown_and_prev_action},
       {"nonfinite_protection", test_nonfinite_protection},
+      {"aux_ff_propagation_and_safety", test_aux_ff_propagation_and_safety},
       {"real_onnx", test_real_onnx},
   };
   int passed = 0;

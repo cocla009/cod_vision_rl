@@ -55,26 +55,6 @@ bool normalize_g_body(const std::array<float, 3>& in, Eigen::Vector3f& out) {
   return std::isfinite(out.x()) && std::isfinite(out.y()) && std::isfinite(out.z());
 }
 
-McuToHostPayload v1_payload_from_v2(const McuToHostPayloadV2& p) {
-  McuToHostPayload out{};
-  out.seq = p.seq;
-  out.enemy_color = p.enemy_color;
-  out.flags = p.flags;
-  for (int i = 0; i < 4; ++i) out.quat_wxyz[i] = p.quat_wxyz[i];
-  out.yaw_imu_rad = p.yaw_imu_rad;
-  out.pitch_imu_rad = p.pitch_imu_rad;
-  out.chassis_pitch_tilt_rad = p.chassis_pitch_tilt_rad;
-  for (int i = 0; i < 3; ++i) {
-    out.gyro_raw_rads[i] = p.gyro_raw_rads[i];
-    out.accel_raw_ms2[i] = p.accel_raw_ms2[i];
-  }
-  out.yaw_enc_raw_rad = p.yaw_enc_raw_rad;
-  out.pitch_enc_raw_rad = p.pitch_enc_raw_rad;
-  out.v_prev_ms = p.v_prev_ms;
-  out.heat_remaining = p.heat_remaining;
-  return out;
-}
-
 }  // namespace
 
 struct CommsManager::Impl {
@@ -127,6 +107,7 @@ struct CommsManager::Impl {
 
   mutable std::mutex state_mutex;
   real_aim::RobotState latest_state;
+  McuV2Status latest_v2_status{};
   bool has_accel_lpf = false;
   int64_t last_accel_lpf_ts_ns = 0;
   std::array<double, 3> accel_lpf{{0.0, 0.0, 9.81}};
@@ -335,8 +316,21 @@ struct CommsManager::Impl {
         std::vector<McuToHostPayload> batch;
         if (protocol_version == 2) {
           McuToHostPayloadV2 payload_v2{};
+          bool got_v2 = false;
+          McuV2Status last_v2{};
           while (parser.pop_payload_v2(payload_v2)) {
-            batch.push_back(v1_payload_from_v2(payload_v2));
+            batch.push_back(to_v1_payload(payload_v2));
+            last_v2.valid = true;
+            last_v2.mcu_ts_us = payload_v2.mcu_ts_us;
+            last_v2.status_flags = payload_v2.status_flags;
+            last_v2.last_fire_ack_id = payload_v2.last_fire_ack_id;
+            last_v2.shots_fired_count = payload_v2.shots_fired_count;
+            last_v2.error_code = payload_v2.error_code;
+            got_v2 = true;
+          }
+          if (got_v2) {
+            std::lock_guard<std::mutex> slock(state_mutex);
+            latest_v2_status = last_v2;
           }
         } else {
           McuToHostPayload payload{};
@@ -394,6 +388,10 @@ bool CommsManager::start() {
   impl_->rx_crc_errors.store(0, std::memory_order_relaxed);
   impl_->prev_fire.store(false, std::memory_order_relaxed);
   {
+    std::lock_guard<std::mutex> slock(impl_->state_mutex);
+    impl_->latest_v2_status = McuV2Status{};
+  }
+  {
     std::lock_guard<std::mutex> ilock(impl_->imu_mutex);
     impl_->imu_history_count = 0;
     impl_->imu_history_next = 0;
@@ -435,6 +433,11 @@ void CommsManager::stop() {
 real_aim::RobotState CommsManager::get_latest_state() const {
   std::lock_guard<std::mutex> lock(impl_->state_mutex);
   return impl_->latest_state;
+}
+
+McuV2Status CommsManager::get_latest_v2_status() const {
+  std::lock_guard<std::mutex> lock(impl_->state_mutex);
+  return impl_->latest_v2_status;
 }
 
 bool CommsManager::send_command(const real_aim::GimbalCommand& cmd) {

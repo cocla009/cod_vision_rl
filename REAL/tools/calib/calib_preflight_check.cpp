@@ -258,6 +258,15 @@ int main(int argc, char** argv) {
     report_ok("timing.action_and_fire.trigger_to_exit_delay_ms within DR");
   }
 
+  // 5b. Protocol v2 UART bandwidth check.
+  if (cfg.runtime.comms.protocol_version == 2 &&
+      cfg.runtime.comms.transport == "serial" &&
+      cfg.runtime.comms.baudrate <= 921600) {
+    report_warn("protocol_version=2 over serial at baudrate=" +
+                std::to_string(cfg.runtime.comms.baudrate) +
+                " saturates ~97.7% UART bandwidth at 1 kHz; prefer USB CDC or higher baudrate");
+  }
+
   // 6. 10-item calibration_status checklist.
   struct StatusItem {
     const char* name;

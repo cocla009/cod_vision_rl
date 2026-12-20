@@ -849,6 +849,88 @@ bool test_comms_test_tool(const std::string& tool_dir, const std::string& config
   return true;
 }
 
+bool test_protocol_v2_tools(const std::string& tool_dir, const std::string& config_path) {
+  // comms_test_tool: v2 offline demo (CRC16 framing, v2 RX fields, self-check).
+  {
+    const auto exe = tool_exe(tool_dir, "comms_test_tool");
+    std::string out;
+    const int rc = run_tool(exe,
+                            {"--config", config_path, "--offline-demo", "--protocol",
+                             "2", "--duration-s", "0.5"},
+                            &out);
+    if (rc != 0) std::cerr << "comms_test_tool v2 output:\n" << out << "\n";
+    CHECK(rc == 0);
+    CHECK(out.find("protocol: v2") != std::string::npos);
+    CHECK(out.find("[RX OK]") != std::string::npos);
+    CHECK(out.find("crc=0") != std::string::npos);
+    CHECK(out.find("mcu_ts_us=") != std::string::npos);
+    CHECK(out.find("status(fric=1 feed=1 ff=1)") != std::string::npos);
+    CHECK(out.find("ack_id=") != std::string::npos);
+    CHECK(out.find("shots=3") != std::string::npos);
+    CHECK(out.find(" err=0") != std::string::npos);
+    CHECK(out.find("[SELF-CHECK]") != std::string::npos);
+    CHECK(out.find("v2 frames=") != std::string::npos);
+    CHECK(out.find("PASS") != std::string::npos);
+    CHECK(out.find("rx_crc_errors=0") != std::string::npos);
+  }
+  // comms_test_tool: v2 FF flags + raw-ones v2 34-byte frame size.
+  {
+    const auto exe = tool_exe(tool_dir, "comms_test_tool");
+    std::string out_ff;
+    const int rc_ff = run_tool(
+        exe, {"--config", config_path, "--offline-demo", "--protocol", "2",
+              "--tx-pattern", "ones", "--tx-yaw-ff", "0.5", "--tx-pitch-ff", "-0.25",
+              "--tx-ff-valid", "1", "--duration-s", "0.15"},
+        &out_ff);
+    if (rc_ff != 0) std::cerr << "comms_test_tool v2 ff output:\n" << out_ff << "\n";
+    CHECK(rc_ff == 0);
+    CHECK(out_ff.find("[SELF-CHECK]") != std::string::npos);
+    CHECK(out_ff.find("PASS") != std::string::npos);
+
+    std::string out_raw;
+    const int rc_raw = run_tool(
+        exe, {"--config", config_path, "--offline-demo", "--protocol", "2",
+              "--tx-pattern", "raw-ones", "--raw-hex", "--duration-s", "0.15"},
+        &out_raw);
+    if (rc_raw != 0) std::cerr << "comms_test_tool v2 raw output:\n" << out_raw << "\n";
+    CHECK(rc_raw == 0);
+    CHECK(out_raw.find("tx_hex(34B)=") != std::string::npos);
+    CHECK(out_raw.find("raw 34-byte frames all 0x01") != std::string::npos);
+    CHECK(out_raw.find("PASS") != std::string::npos);
+  }
+  // calib_imu_encoders: v2 offline static acquisition.
+  {
+    const auto exe = tool_exe(tool_dir, "calib_imu_encoders");
+    std::string out;
+    const int rc = run_tool(exe,
+                            {"--config", config_path, "--offline-demo", "--protocol",
+                             "2", "--mode", "static", "--duration-s", "0.5"},
+                            &out);
+    if (rc != 0) std::cerr << "calib_imu_encoders v2 output:\n" << out << "\n";
+    CHECK(rc == 0);
+    CHECK(out.find("protocol: v2") != std::string::npos);
+    CHECK(out.find("gyro_bias_rads:") != std::string::npos);
+    CHECK(out.find("accel_bias_ms2:") != std::string::npos);
+    std::array<double, 3> gyro{};
+    CHECK(extract_list3(out, "gyro_bias_rads:", gyro));
+    CHECK(near(gyro[0], 0.0123, 1e-4));
+    CHECK(near(gyro[1], -0.0045, 1e-4));
+    CHECK(near(gyro[2], 0.0067, 1e-4));
+  }
+  // gimbal_sysid: --help documents --protocol and --enable-ff.
+  {
+    const auto exe = tool_exe(tool_dir, "gimbal_sysid");
+    std::string out;
+    const int rc = run_tool(exe, {"--help"}, &out);
+    CHECK(rc == 0);
+    CHECK(out.find("--protocol") != std::string::npos);
+    CHECK(out.find("--enable-ff") != std::string::npos);
+  }
+  std::cout << "[PASS] tools protocol v2 offline regression (comms_test_tool v2 + "
+               "calib_imu_encoders v2 + gimbal_sysid help)\n";
+  return true;
+}
+
 Eigen::Matrix3d handeye_rot_zyx(double roll_deg, double pitch_deg, double yaw_deg) {
   const double d2r = 3.14159265358979323846 / 180.0;
   return (Eigen::AngleAxisd(yaw_deg * d2r, Eigen::Vector3d::UnitZ()) *
@@ -1454,6 +1536,7 @@ int main(int argc, char** argv) {
       {"calib_handeye", test_calib_handeye},
       {"sim_closedloop_bridge", test_sim_closedloop_bridge},
       {"rerun_viewer", test_rerun_viewer},
+      {"protocol_v2_tools", test_protocol_v2_tools},
   };
   int passed = 0;
   int total = 0;

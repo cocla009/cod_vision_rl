@@ -78,6 +78,14 @@ uint16_t crc16_ccitt(const uint8_t* data, std::size_t len) {
   return crc;
 }
 
+McuToHostPayload to_v1_payload(const McuToHostPayloadV2& v2) {
+  // The first 72 bytes of McuToHostPayloadV2 are byte-for-byte identical to
+  // McuToHostPayload (enforced by static_assert on offsetof(mcu_ts_us)).
+  McuToHostPayload out{};
+  std::memcpy(&out, &v2, sizeof(McuToHostPayload));
+  return out;
+}
+
 std::vector<uint8_t> encode_rx_frame(const McuToHostPayload& payload) {
   return encode_frame(&payload, sizeof(payload));
 }
@@ -286,6 +294,20 @@ void StreamParser::process_buffer_v2() {
     buffer_.erase(buffer_.begin(),
                   buffer_.begin() + static_cast<std::ptrdiff_t>(frame_size));
   }
+}
+
+bool pop_payload_compat(StreamParser& parser, McuToHostPayload& out_v1,
+                        McuToHostPayloadV2* out_v2) {
+  if (parser.protocol_version() == 2) {
+    McuToHostPayloadV2 v2{};
+    if (!parser.pop_payload_v2(v2)) return false;
+    out_v1 = to_v1_payload(v2);
+    if (out_v2 != nullptr) *out_v2 = v2;
+    return true;
+  }
+  if (!parser.pop_payload(out_v1)) return false;
+  if (out_v2 != nullptr) *out_v2 = McuToHostPayloadV2{};
+  return true;
 }
 
 }  // namespace real_comms

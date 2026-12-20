@@ -815,6 +815,88 @@ bool test_protocol_v2_codec_and_crc(const CalibConfig&) {
   return true;
 }
 
+bool test_protocol_compat_helpers(const CalibConfig&) {
+  using real_comms::McuToHostPayloadV2;
+
+  McuToHostPayload ref = make_payload();
+  ref.seq = 0x2345;
+  ref.enemy_color = 1;
+  ref.flags = 0x05;
+  set_quat(ref, {0.8f, -0.1f, 0.2f, 0.3f});
+  ref.yaw_imu_rad = 0.45f;
+  ref.pitch_imu_rad = -0.12f;
+  ref.chassis_pitch_tilt_rad = 0.03f;
+  set_gyro(ref, 0.5f, -1.5f, 2.5f);
+  set_accel(ref, 0.1f, -0.2f, 9.81f);
+  ref.yaw_enc_raw_rad = 0.7f;
+  ref.pitch_enc_raw_rad = -0.35f;
+  ref.v_prev_ms = 23.75f;
+  ref.heat_remaining = 88.0f;
+
+  McuToHostPayloadV2 v2{};
+  std::memcpy(&v2, &ref, sizeof(ref));
+  v2.mcu_ts_us = 0xDEAD0001u;
+  v2.status_flags = real_comms::kMcuStatusFrictionReady |
+                    real_comms::kMcuStatusFeederReady |
+                    real_comms::kMcuStatusFfActive;
+  v2.last_fire_ack_id = 0x00A5;
+  v2.shots_fired_count = 17;
+  v2.error_code = 2;
+
+  // Projection is lossless over the 0..71 prefix.
+  const McuToHostPayload projected = real_comms::to_v1_payload(v2);
+  CHECK(payload_fields_equal(projected, ref));
+
+  // v1 mode: pops into out_v1 and zero-fills optional out_v2.
+  {
+    StreamParser parser;
+    CHECK(parser.protocol_version() == 1);
+    parser.feed(real_comms::encode_rx_frame(ref));
+    McuToHostPayload out{};
+    McuToHostPayloadV2 out_v2{};
+    out_v2.error_code = 0xFFFF;
+    CHECK(real_comms::pop_payload_compat(parser, out, &out_v2));
+    CHECK(payload_fields_equal(out, ref));
+    CHECK(out_v2.seq == 0 && out_v2.mcu_ts_us == 0 && out_v2.error_code == 0);
+    CHECK(!real_comms::pop_payload_compat(parser, out, &out_v2));
+  }
+
+  // v2 mode: fills both out_v1 (projected) and optional out_v2 (full payload).
+  {
+    StreamParser parser;
+    parser.set_protocol_version(2);
+    parser.feed(real_comms::encode_rx_frame_v2(v2));
+    McuToHostPayload out{};
+    McuToHostPayloadV2 out_v2{};
+    CHECK(real_comms::pop_payload_compat(parser, out, &out_v2));
+    CHECK(payload_fields_equal(out, ref));
+    CHECK(out_v2.mcu_ts_us == v2.mcu_ts_us);
+    CHECK(out_v2.status_flags == v2.status_flags);
+    CHECK(out_v2.last_fire_ack_id == v2.last_fire_ack_id);
+    CHECK(out_v2.shots_fired_count == v2.shots_fired_count);
+    CHECK(out_v2.error_code == v2.error_code);
+    CHECK(!real_comms::pop_payload_compat(parser, out, &out_v2));
+
+    McuToHostPayloadV2 v2_b = v2;
+    v2_b.seq = 0x2346;
+    v2_b.yaw_imu_rad = 0.9f;
+    parser.feed(real_comms::encode_rx_frame_v2(v2_b));
+    McuToHostPayload out_b{};
+    CHECK(real_comms::pop_payload_compat(parser, out_b));
+    CHECK(out_b.seq == 0x2346);
+    CHECK(nearf(out_b.yaw_imu_rad, 0.9f));
+  }
+
+  // v2 frame on a v1 parser is not exposed through the compat helper.
+  {
+    StreamParser parser;
+    parser.feed(real_comms::encode_rx_frame_v2(v2));
+    McuToHostPayload out{};
+    CHECK(!real_comms::pop_payload_compat(parser, out));
+  }
+  return true;
+}
+
 bool test_comms_manager_v2_tx_and_rx(const CalibConfig& base) {
   using real_comms::HostToMcuPayloadV2;
   using real_comms::McuToHostPayloadV2;
@@ -897,6 +979,13 @@ bool test_comms_manager_v2_tx_and_rx(const CalibConfig& base) {
   rx.accel_raw_ms2[2] = 9.81f;
   rx.v_prev_ms = 24.5f;
   rx.heat_remaining = 80.0f;
+  rx.mcu_ts_us = 1234567u;
+  rx.status_flags = real_comms::kMcuStatusFrictionReady |
+                    real_comms::kMcuStatusFeederReady |
+                    real_comms::kMcuStatusFfActive;
+  rx.last_fire_ack_id = 0x1234;
+  rx.shots_fired_count = 42;
+  rx.error_code = 0;
   raw->push_rx(real_comms::encode_rx_frame_v2(rx));
   CHECK(wait_until([&] {
     const RobotState st = mgr.get_latest_state();
@@ -907,6 +996,13 @@ bool test_comms_manager_v2_tx_and_rx(const CalibConfig& base) {
   CHECK(nearf(st.yaw_imu_rad, 0.25f, 1e-4f));
   CHECK(nearf(st.pitch_imu_rad, 0.1f, 1e-4f));
   CHECK(nearf(st.heat_remaining, 80.0f));
+  const real_comms::McuV2Status v2st = mgr.get_latest_v2_status();
+  CHECK(v2st.valid);
+  CHECK(v2st.mcu_ts_us == 1234567u);
+  CHECK((v2st.status_flags & real_comms::kMcuStatusFfActive) != 0);
+  CHECK(v2st.last_fire_ack_id == 0x1234);
+  CHECK(v2st.shots_fired_count == 42);
+  CHECK(v2st.error_code == 0);
   const CommsStats stats = mgr.get_stats();
   CHECK(stats.rx_frames_ok >= 1);
   CHECK(stats.rx_crc_errors == 0);
@@ -1045,6 +1141,7 @@ int main(int argc, char** argv) {
       {"calibrator_enemy_color_mapping", test_calibrator_enemy_color_mapping},
       {"comms_manager_loopback", test_comms_manager_loopback},
       {"protocol_v2_codec_and_crc", test_protocol_v2_codec_and_crc},
+      {"protocol_compat_helpers", test_protocol_compat_helpers},
       {"comms_manager_v2_tx_and_rx", test_comms_manager_v2_tx_and_rx},
       {"comms_manager_imu_history", test_comms_manager_imu_history},
   };

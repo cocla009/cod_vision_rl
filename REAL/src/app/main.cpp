@@ -216,6 +216,7 @@ cv::Mat draw_detected_overlay(const cv::Mat& raw_small,
 struct VirtualMcuConfig {
   uint8_t enemy_color = 0;  // 0 = RED, 1 = BLUE
   float pitch_rad = 0.0f;   // +pitch up = rotation about +Y by -pitch_rad
+  int protocol_version = 1;
 };
 
 // Synthetic MCU stream used by --dry-run and --virtual-mcu: no serial port is
@@ -245,7 +246,11 @@ class DryRunTransport final : public real_comms::ByteTransport {
     if (offset_ >= frame_.size()) {
       // Pace synthetic frames at roughly 1 kHz.
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
-      frame_ = real_comms::encode_rx_frame(make_payload());
+      if (cfg_.protocol_version == 2) {
+        frame_ = real_comms::encode_rx_frame_v2(make_payload_v2());
+      } else {
+        frame_ = real_comms::encode_rx_frame(make_payload());
+      }
       offset_ = 0;
     }
     const std::size_t n = std::min(max_len, frame_.size() - offset_);
@@ -285,6 +290,34 @@ class DryRunTransport final : public real_comms::ByteTransport {
     p.pitch_enc_raw_rad = 0.0f;
     p.v_prev_ms = 24.5f;
     p.heat_remaining = 100.0f;
+    return p;
+  }
+
+  real_comms::McuToHostPayloadV2 make_payload_v2() {
+    const real_comms::McuToHostPayload v1 = make_payload();
+    real_comms::McuToHostPayloadV2 p{};
+    p.seq = v1.seq;
+    p.enemy_color = v1.enemy_color;
+    p.flags = v1.flags;
+    for (int i = 0; i < 4; ++i) p.quat_wxyz[i] = v1.quat_wxyz[i];
+    p.yaw_imu_rad = v1.yaw_imu_rad;
+    p.pitch_imu_rad = v1.pitch_imu_rad;
+    p.chassis_pitch_tilt_rad = v1.chassis_pitch_tilt_rad;
+    for (int i = 0; i < 3; ++i) {
+      p.gyro_raw_rads[i] = v1.gyro_raw_rads[i];
+      p.accel_raw_ms2[i] = v1.accel_raw_ms2[i];
+    }
+    p.yaw_enc_raw_rad = v1.yaw_enc_raw_rad;
+    p.pitch_enc_raw_rad = v1.pitch_enc_raw_rad;
+    p.v_prev_ms = v1.v_prev_ms;
+    p.heat_remaining = v1.heat_remaining;
+    p.mcu_ts_us = static_cast<uint32_t>(
+        static_cast<uint64_t>(monotonic_now_ns()) / 1000ull);
+    p.status_flags = real_comms::kMcuStatusFrictionReady |
+                     real_comms::kMcuStatusFeederReady;
+    p.last_fire_ack_id = 0;
+    p.shots_fired_count = 0;
+    p.error_code = 0;
     return p;
   }
 
@@ -526,6 +559,7 @@ int main(int argc, char** argv) {
   }
 
   std::unique_ptr<real_comms::CommsManager> comms;
+  vmcu_cfg.protocol_version = cfg.runtime.comms.protocol_version;
   if (use_virtual_mcu) {
     comms = std::make_unique<real_comms::CommsManager>(
         cfg, std::make_unique<DryRunTransport>(vmcu_cfg));
@@ -551,7 +585,8 @@ int main(int argc, char** argv) {
   std::cout << "enemy_color: " << (opts.enemy_color == 0 ? "red" : "blue") << "\n";
   std::cout << "virtual_pitch_deg: " << opts.virtual_pitch_deg << "\n";
   std::cout << "serial: device=" << cfg.runtime.comms.device
-            << " baud=" << cfg.runtime.comms.baudrate << "\n";
+            << " baud=" << cfg.runtime.comms.baudrate
+            << " protocol_version=" << cfg.runtime.comms.protocol_version << "\n";
   std::cout << "model: " << cfg.meta.active_model << "\n";
   std::cout.flush();
 
@@ -563,7 +598,8 @@ int main(int argc, char** argv) {
     std::cerr << "Policy initialization failed: " << policy_error << "\n";
     return 1;
   }
-  std::cout << "[INFO] policy ready" << std::endl;
+  std::cout << "[INFO] policy ready (aux_ff=" << (policy.has_aux_ff() ? 1 : 0)
+            << ")" << std::endl;
   real_control::SafetyGuard guard(cfg);
   real_telemetry::BlackBoxLogger blackbox(cfg);
 
@@ -753,6 +789,7 @@ int main(int argc, char** argv) {
   uint64_t fire_requests = 0;
   uint64_t fire_tx_ok = 0;
   uint64_t fire_tx_fail = 0;
+  uint16_t next_fire_req_id = 0;
   uint64_t deadline_overruns = 0;
   uint64_t loop_overrun_ticks = 0;
   uint64_t mode_switches = 0;
@@ -907,13 +944,31 @@ int main(int argc, char** argv) {
       cmd = make_release_command();
     }
 
+    uint16_t tx_fire_req_id = 0;
     if (cmd.fire) {
       ++fire_requests;
+      // Strictly monotonic non-zero single-shot ID for MCU v2 deduplication.
+      next_fire_req_id = (next_fire_req_id == 0xFFFFu)
+                             ? static_cast<uint16_t>(1u)
+                             : static_cast<uint16_t>(next_fire_req_id + 1u);
+      tx_fire_req_id = next_fire_req_id;
       // Conservative cooldown: keep the physical cooldown even if the TX fails;
       // never auto-retry an unconfirmed request.
       policy.notify_fire_executed();
     }
-    const bool tx_ok = comms->send_command(cmd);
+    float yaw_rate_ff_rads = 0.0f;
+    float pitch_rate_ff_rads = 0.0f;
+    bool ff_valid = false;
+    if (run_mode == RunMode::AUTO_AIM && cmd.control_active && out.inference_valid) {
+      const real_policy::AuxFeedforward& aux_ff = policy.last_aux_ff();
+      if (aux_ff.valid) {
+        yaw_rate_ff_rads = aux_ff.yaw_rate_ff_rads;
+        pitch_rate_ff_rads = aux_ff.pitch_rate_ff_rads;
+        ff_valid = true;
+      }
+    }
+    const bool tx_ok = comms->send_command_with_ff(
+        cmd, yaw_rate_ff_rads, pitch_rate_ff_rads, ff_valid, tx_fire_req_id);
     if (cmd.fire) {
       if (tx_ok) {
         ++fire_tx_ok;
@@ -981,7 +1036,8 @@ int main(int argc, char** argv) {
           << "[STATUS] t=" << elapsed_s << "s ticks=" << ticks
           << " | mcu valid=" << (state.valid ? 1 : 0)
           << " aim=" << (state.aim_enabled ? 1 : 0) << " rx=" << cs_now.rx_frames_ok
-          << " eof=" << cs_now.rx_eof_errors << " reconn=" << cs_now.reconnect_count
+          << " eof=" << cs_now.rx_eof_errors << " crc=" << cs_now.rx_crc_errors
+          << " reconn=" << cs_now.reconnect_count
           << " | tx=" << cs_now.tx_frames_sent << " tx_err=" << cs_now.tx_errors
           << " | imu yaw_deg=" << state.yaw_imu_rad * 180.0 / 3.14159265358979323846
           << " pitch_deg=" << state.pitch_imu_rad * 180.0 / 3.14159265358979323846
@@ -1002,6 +1058,15 @@ int main(int argc, char** argv) {
           << " | cmd active=" << (cmd.control_active ? 1 : 0)
           << " fire=" << (cmd.fire ? 1 : 0) << " yaw=" << cmd.yaw_cmd_rad
           << " pitch=" << cmd.pitch_cmd_rad;
+      if (cfg.runtime.comms.protocol_version == 2) {
+        const real_comms::McuV2Status v2 = comms->get_latest_v2_status();
+        oss << " | v2 ff_tx=" << (ff_valid ? 1 : 0)
+            << " yaw_ff=" << yaw_rate_ff_rads
+            << " mcu_ff=" << ((v2.status_flags & real_comms::kMcuStatusFfActive) ? 1 : 0)
+            << " ack=" << v2.last_fire_ack_id
+            << " shots=" << v2.shots_fired_count
+            << " err=" << v2.error_code;
+      }
       std::cout << oss.str() << std::endl;
       if (!warned_no_mcu && elapsed_s >= 3.0 && cs_now.rx_frames_ok == 0) {
         std::cout << "[WARN] no valid MCU frames after 3.0s (device="
@@ -1073,6 +1138,7 @@ int main(int argc, char** argv) {
             << "\n";
   std::cout << "comms: rx_frames_ok=" << cs.rx_frames_ok
             << " rx_eof_errors=" << cs.rx_eof_errors
+            << " rx_crc_errors=" << cs.rx_crc_errors
             << " tx_frames_sent=" << cs.tx_frames_sent << " tx_errors=" << cs.tx_errors
             << " reconnect_count=" << cs.reconnect_count << "\n";
   std::cout << "vision: frames=" << last_vision_frame_seq

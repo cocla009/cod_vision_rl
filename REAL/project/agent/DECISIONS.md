@@ -1,6 +1,6 @@
 # REAL 实机部署架构决策记录（ADR）
 
-更新于：2026-12-19
+更新于：2026-12-20
 
 ### REAL-ADR-001：星型 100 Hz 架构与纯结构体接口
 - **状态**：`Accepted`（2026-12-16）
@@ -42,6 +42,10 @@
 ### REAL-ADR-007：Pitch 物理限位对齐实车包络（2026-12-19 修订）
 - **状态**：`Accepted & Implemented`（2026-12-18 初版；2026-12-19 按最新实测修订并落盘验证）
 - **决策**：根据最新实车确认（原始陀螺抬头最高 `-28.0°` ~ 低头最低 `+24.0°`），标准系 Option A 软/硬限位统一直接对齐为 **`[-24.0°, +28.0°]`**（取代旧的软 `[-24.0°, +28.0°]` / 硬 `[-26.5°, +30.5°]`），同步收紧 `robot_calib.yaml`、`gimbal_sysid.cpp` 与单元测试。
+
+### REAL-ADR-009：配套工具协议 v1/v2 双模与系统辨识速度前馈注入
+- **状态**：`Accepted & Implemented`（2026-12-20）
+- **决策**：在 `protocol.hpp/.cpp` 提供公共 `to_v1_payload`（无损投影 v2 前缀 `0..71`）与 `pop_payload_compat`（按 `parser.protocol_version()` 统一弹出 v1/v2 帧），所有直接操作 `StreamParser` / `encode_tx_frame*` 的配套工具（`gimbal_sysid`、`comms_test_tool`、`calib_handeye`、`calib_imu_encoders`）默认读配置 `runtime.comms.protocol_version` 并支持 `--protocol 1|2` 覆盖，保持 v1 向后兼容。`gimbal_sysid --enable-ff` 仅在 v2 生效，对正弦/扫频段下发解析速度前馈并硬限幅 Yaw `±3.0 rad/s` / Pitch `±2.0 rad/s`（仅乘 `tx_*_sign`，不加角度偏置、不 wrap），阶跃/静止/自由衰减段 FF 恒 0，`fire` 永为 0。
 
 ### REAL-ADR-008：实车调优边界（零重训重导 vs 分阶段 DAgger）
 - **状态**：`Accepted`（2026-12-18）

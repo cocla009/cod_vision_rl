@@ -12,6 +12,18 @@
 
 namespace real_policy {
 
+// Optional analytical velocity feedforward extracted from 4-output ONNX models
+// (aux_ff = [yaw_rate_ff, pitch_rate_ff, best_idx, has_valid_face]).
+// Kept outside real_aim::PolicyOutput to preserve the fixed 464-byte
+// BlackBoxFrame binary layout.
+struct AuxFeedforward {
+  float yaw_rate_ff_rads = 0.0f;
+  float pitch_rate_ff_rads = 0.0f;
+  int best_plate_idx = -1;
+  bool has_valid_face = false;
+  bool valid = false;
+};
+
 // Owns the backend, hidden GRU state, fire cooldown and vision frame tracking
 // for the 100 Hz policy loop.
 class PolicyRunner {
@@ -25,6 +37,7 @@ class PolicyRunner {
 
   bool initialize(std::string* error_msg = nullptr);
   bool is_ready() const;
+  bool has_aux_ff() const;
 
   // Zero hidden state, prev_action and vision tracking state; does NOT clear
   // the physical fire cooldown.
@@ -39,6 +52,7 @@ class PolicyRunner {
   void notify_fire_executed();
 
   const std::array<float, kObsDim>& last_obs() const;
+  const AuxFeedforward& last_aux_ff() const;
   uint64_t hidden_reset_count() const;
 
  private:
@@ -76,6 +90,7 @@ class PolicyRunner {
 
   void clear_blind_latch();
 
+  AuxFeedforward last_aux_ff_{};
   uint64_t hidden_reset_count_ = 0;
 };
 

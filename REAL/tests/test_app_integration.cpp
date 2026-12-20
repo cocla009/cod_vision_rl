@@ -763,6 +763,68 @@ bool test_dry_run_summary(const std::string& cfg_path,
   return true;
 }
 
+bool test_v2_aux_dry_run(const std::string& cfg_path,
+                         const std::filesystem::path& app_bin) {
+  CHECK(std::filesystem::exists(app_bin));
+  const std::filesystem::path tmp = make_temp_dir();
+  TestPathCleanup cleanup;
+  cleanup.dir = tmp;
+
+  // Build a temp config with protocol_version: 2 and active_model: real2sim_ff65_15_aux.
+  const CalibConfig base_cfg = real_aim::load_calib_config(cfg_path);
+  const std::filesystem::path real_model_dir =
+      std::filesystem::path(base_cfg.resolve_path("model"));
+  std::error_code ec;
+  std::filesystem::create_directory_symlink(real_model_dir, tmp / "model", ec);
+  CHECK(!ec);
+  std::ifstream in(cfg_path);
+  CHECK(in.is_open());
+  std::string yaml_text((std::istreambuf_iterator<char>(in)),
+                        std::istreambuf_iterator<char>());
+  auto replace_once = [](std::string& s, const std::string& from, const std::string& to) {
+    const std::size_t pos = s.find(from);
+    if (pos == std::string::npos) return false;
+    s.replace(pos, from.size(), to);
+    return true;
+  };
+  CHECK(replace_once(yaml_text, "active_model: \"real2sim_ff65_15\"",
+                     "active_model: \"real2sim_ff65_15_aux\""));
+  CHECK(replace_once(yaml_text, "protocol_version: 1", "protocol_version: 2"));
+  const std::filesystem::path v2_cfg = tmp / "robot_calib_v2_aux.yaml";
+  {
+    std::ofstream out(v2_cfg);
+    out << yaml_text;
+  }
+  const std::string cmd =
+      shell_quote(app_bin.string()) + " --config " + shell_quote(v2_cfg.string()) +
+      " --dry-run --steps 30 --session-tag v2_aux_dry_run 2>&1";
+  std::string output;
+  if (!run_app_capture(cmd, output)) {
+    std::cerr << "real_aim_app v2 aux --dry-run failed\n" << output << "\n";
+    return false;
+  }
+  CHECK(output.find("protocol_version=2") != std::string::npos);
+  CHECK(output.find("aux_ff=1") != std::string::npos);
+  uint64_t rx_ok = 0;
+  uint64_t rx_crc = 0;
+  uint64_t tx_sent = 0;
+  uint64_t tx_err = 0;
+  CHECK(parse_token_uint(output, "rx_frames_ok=", rx_ok));
+  CHECK(parse_token_uint(output, "rx_crc_errors=", rx_crc));
+  CHECK(parse_token_uint(output, "tx_frames_sent=", tx_sent));
+  CHECK(parse_token_uint(output, "tx_errors=", tx_err));
+  CHECK(rx_ok > 0);
+  CHECK(rx_crc == 0);
+  CHECK(tx_sent >= 30);
+  CHECK(tx_err == 0);
+  const std::string bbx_path =
+      extract_line_value(output, "blackbox logger started: ");
+  if (!bbx_path.empty() && bbx_path != "(disabled)") {
+    cleanup.file = bbx_path;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -813,8 +875,16 @@ int main(int argc, char** argv) {
     std::cerr << "[FAIL] app_integration/dry_run_summary\n";
   }
 
+  const bool v2_aux_ok = test_v2_aux_dry_run(cfg_path, app_bin);
+  if (v2_aux_ok) {
+    std::cout << "[PASS] app_integration/v2_aux_dry_run\n";
+  } else {
+    std::cerr << "[FAIL] app_integration/v2_aux_dry_run\n";
+  }
+
   const int passed = (full_chain_ok ? 1 : 0) + (mode_switch_ok ? 1 : 0) +
-                     (video_replay_ok ? 1 : 0) + (dry_run_ok ? 1 : 0);
-  std::cout << "app_integration: " << passed << "/4 passed\n";
-  return (full_chain_ok && mode_switch_ok && video_replay_ok && dry_run_ok) ? 0 : 1;
+                     (video_replay_ok ? 1 : 0) + (dry_run_ok ? 1 : 0) +
+                     (v2_aux_ok ? 1 : 0);
+  std::cout << "app_integration: " << passed << "/5 passed\n";
+  return (full_chain_ok && mode_switch_ok && video_replay_ok && dry_run_ok && v2_aux_ok) ? 0 : 1;
 }

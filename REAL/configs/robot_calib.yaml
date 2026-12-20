@@ -21,11 +21,35 @@
 # ------------------------------------------------------------------------------
 meta:
   schema_version: 2
-  updated: "2026-12-16"
+  updated: "2026-12-19"
   robot_name: "果冻布丁总装配"           # 按实车修改
-  active_model: "ff12_tuned"            # 可选: "ff12_tuned" | "raw_ff25"
+  active_model: "real2sim_ff65_15"      # 可选: "real2sim_ff65_15" | "real2sim_ff65_15_aux" | "ff12_tuned" | "raw_ff25"
   models:
-    ff12_tuned:                         # 推荐：零重训闭环校准版
+    real2sim_ff65_15:                   # 默认 v1 兼容版：Real2Sim 181723 动力学 + 双态发弹延迟(76/30ms)微调版
+      onnx_path: "model/v4_real2sim_20261219_ft_fire/v3_real2sim_ff65_15.onnx"
+      pt_path: "model/v4_real2sim_20261219_ft_fire/v3_final.pt"
+      baked_scalars:                    # [reexport] 与该 ONNX 图内常量严格绑定
+        cam_off_pivot_m: [0.1650, -0.0524, -0.0097]
+        r_imu_pitch_m: [-0.0455, 0.0, 0.0031]
+        dt_aim_ff_ms: 65.0
+        dt_aim_ff_yaw_ms: 65.0
+        dt_aim_ff_pitch_ms: 15.0
+        fire_tau: { tau_near: 0.65, d0_m: 3.2, slope: 0.06, tau_min: 0.50, spin_boost: 0.01 }
+        ballistics: { muzzle_fwd_m: 0.236, v_nom_ms: 24.5, air_drag_k: 0.019, g_ms2: 9.81, pitch_hard_deg: [-24.0, 28.0] }
+        residual_limits_rad: { yaw: 0.05, pitch: 0.035 }
+    real2sim_ff65_15_aux:               # v2 速度前馈版（带 aux_ff [1,4] 输出，切 protocol_version: 2 时启用；实测 v2 滞后后应按新残余滞后重导）
+      onnx_path: "model/v4_real2sim_20261219_ft_fire/v3_real2sim_ff65_15_aux.onnx"
+      pt_path: "model/v4_real2sim_20261219_ft_fire/v3_final.pt"
+      baked_scalars:                    # [reexport] 与该 ONNX 图内常量严格绑定
+        cam_off_pivot_m: [0.1650, -0.0524, -0.0097]
+        r_imu_pitch_m: [-0.0455, 0.0, 0.0031]
+        dt_aim_ff_ms: 65.0
+        dt_aim_ff_yaw_ms: 65.0
+        dt_aim_ff_pitch_ms: 15.0
+        fire_tau: { tau_near: 0.65, d0_m: 3.2, slope: 0.06, tau_min: 0.50, spin_boost: 0.01 }
+        ballistics: { muzzle_fwd_m: 0.236, v_nom_ms: 24.5, air_drag_k: 0.019, g_ms2: 9.81, pitch_hard_deg: [-24.0, 28.0] }
+        residual_limits_rad: { yaw: 0.05, pitch: 0.035 }
+    ff12_tuned:                         # 备用：上一版零重训闭环校准版
       onnx_path: "model/v4_model_a_v41_fix/v3_final_ff12_tuned.onnx"
       pt_path: "model/v4_model_a_v41_fix/v3_final.pt"
       baked_scalars:                    # [reexport] 与该 ONNX 图内常量严格绑定

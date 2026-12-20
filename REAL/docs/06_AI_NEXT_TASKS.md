@@ -1,18 +1,48 @@
 # 06. 交给下一个 AI 执行的任务清单
 
-> 更新日期：2026-12-19  
+> 更新日期：2026-12-20  
 > **给下一位 AI 的入口提示**：开始任何修改前，请先读 [REAL/AGENTS.md](../AGENTS.md) 与 [REAL/project/agent/HANDOFF.md](../project/agent/HANDOFF.md)；若任务涉及 `SIM/` 目录，请同时遵守 `SIM/AGENTS.md` 并在两侧分别记录结果。
 
 ---
 
 ## 当前前置状态
 
-- **TASK-001 ~ TASK-029 及 Pitch 物理限位对齐（`[-24.0°, +28.0°]`）已全部完成**：上位机 C++17 核心链路、安全链、Rerun 无阻塞、协议 v2 兼容层、分轴重导 CLI、短时遮挡接力、显式状态机、`gimbal_sysid` 限位对齐及 `SIM/` Real2Sim 底座均已通过测试（`ctest` 8/8 PASS、`calib_preflight_check` 0 errors、`SIM/tests/test_real2sim_foundation.py` 4/4 PASS）。
-- **下一步触发条件**：将本机最新代码同步/推送到小电脑并重新编译，等待用户从实车带回 `sysid_report.yaml`、实弹测量笔记（`trigger_to_exit_delay_ms` / 弹速 / 2·4·6 m 落点）以及下位机 v2 联调结果。
+- **主程序与策略侧协议 v2 已全链路打通**：TASK-001 ~ TASK-029、Pitch 物理限位对齐（`[-24.0°, +28.0°]`）、`OnnxRuntimeBackend` 4 输出 `aux_ff` 支持、`PolicyRunner` 限幅透传、`CommsManager` `McuV2Status` 锁存以及 `main.cpp` 的 `send_command_with_ff` + 单调非零 `fire_req_id` 已全部完成并通过测试（`ctest` 8/8 PASS、`calib_preflight_check` 0 errors、`SIM/tests/test_real2sim_foundation.py` 4/4 PASS）。
+- **当前唯一立即可执行的软件任务**：**`AI-TASK-0`**（将 `REAL/tools/` 下 4 个仍硬编码 v1 的配套标定/辨识/联调工具升级为 v1/v2 双模支持）；完成后再等待实车回传 `sysid_v2_ff_1p0` 报告与实弹数据，推进 `AI-TASK-1 ~ 5`。
 
 ---
 
 ## 待执行任务队列（按优先级顺序）
+
+### AI-TASK-0（已完成 2026-12-20）：`REAL/tools/` 四大配套工具适配协议 v1 / v2
+- **触发条件**：**立即可执行（无实车阻塞）**。当前下位机正全面切向协议 v2，而 `REAL/tools/` 下 4 个直接操作 `StreamParser` / `encode_tx_frame` 的工具仍硬编码 v1，无法解析 v2 帧。
+- **工程红线**：保持 v1 向后兼容；严禁使用 `std::chrono::system_clock`（统一 `steady_clock`）；严禁破坏 `real_common` 零依赖边界；`gimbal_sysid` 中 `fire` 永为 `0`。
+- **执行动作**：
+  1. **公共层抽象（`REAL/src/comms/protocol.hpp/.cpp` & `comms_manager.cpp`）**：
+     - 新增公共辅助函数：
+       - `McuToHostPayload to_v1_payload(const McuToHostPayloadV2& v2);`（无损投影偏移 `0..71` 前缀，并替换 `comms_manager.cpp` 中私有 `v1_payload_from_v2`）；
+       - `bool pop_payload_compat(StreamParser& parser, McuToHostPayload& out_v1, McuToHostPayloadV2* out_v2 = nullptr);`（按 `parser.protocol_version()` 统一弹出 v1 或 v2 帧，v2 模式下可选返回完整 `out_v2`）。
+  2. **工具 A：`REAL/tools/sysid/gimbal_sysid.cpp`（最关键）**：
+     - CLI 新增 `--protocol <1|2>`（默认读 `cfg.runtime.comms.protocol_version`）与 `--enable-ff`（仅 v2 有效，默认 `false`，用于对比测试关/开速度 FF 的闭环残余滞后）。
+     - **RX 线程（`rx_thread_main`）**：调用 `parser.set_protocol_version(protocol_version)`，改用 `pop_payload_compat(parser, payload, &payload_v2)`；`SharedRxState` 与 `meta.yaml` / 终端摘要补充记录 `rx_crc_errors`、`protocol_version` 及最新 v2 `status_flags / error_code`。
+     - **TX 发送器（`TxSender`）**：
+       - `fire` 硬锁为 `0`；扩展 `send(...)` 接收 `yaw_rate_ff_rads / pitch_rate_ff_rads / ff_valid`；
+       - v1 保持 `encode_tx_frame`；v2 构造 `HostToMcuPayloadV2` 并调用 `encode_tx_frame_v2`：`flags = ff_valid ? kHostFlagFfValid : 0`、`fire_req_id = 0`、`host_ts_us = monotonic_now_ns()/1000`；速度前馈仅乘符号 `tx_yaw_sign / tx_pitch_sign`（不加角度偏置、不 wrap）并硬限幅至 **Yaw `±3.0 rad/s` / Pitch `±2.0 rad/s`**。
+       - `--enable-ff` 开启且 `control_active == true` 时：正弦段（$A\sin(2\pi f t)$）下发解析导数 $A\cdot 2\pi f\cos(2\pi f t)$，高频扫频段（$A\sin(\phi(t))$）下发 $A\cdot 2\pi f_{\text{inst}}(t)\cos(\phi(t))$，置 `ff_valid = true`；阶跃 / 静止 / 自由衰减段保持 `v_ff = 0.0`、`ff_valid = false`。
+       - `tx_cmd.csv` 末尾追加 `yaw_rate_ff_rads,pitch_rate_ff_rads,ff_valid` 列，确保 `REAL/tools/sysid/fit_gimbal_sysid.py` 按列名解析完全向后兼容。
+  3. **工具 B：`REAL/tools/comms/comms_test_tool.cpp`**：
+     - CLI 新增 `--protocol <1|2>`、`--tx-yaw-ff <rads>`、`--tx-pitch-ff <rads>`、`--tx-ff-valid <0|1>`；
+     - `RawOnes` 帧长随版本切换（v1 `18 B` / v2 `34 B`）；v2 发送 `HostToMcuPayloadV2`（每次 `fire == 1` 自动递增非零 `fire_req_id`，正确置 `kHostFlagFfValid / kHostFlagFireEdge`）；
+     - RX 使用 `parser.set_protocol_version` + `pop_payload_compat`，诊断增加 `crc=<rx_crc_errors>` 与 `[DIAG][CRC_ERROR]`，v2 打印 `mcu_ts_us / status(fric,feed,ff) / ack_id / shots / err`；`--offline-demo` 按版本生成对应 v1/v2 模拟帧。
+  4. **工具 C：`REAL/tools/calib/calib_handeye.cpp`**：
+     - CLI 新增 `--protocol <1|2>`（默认读配置）；`StreamParser` 设版本并改用 `pop_payload_compat(parser, payload)`。
+  5. **工具 D：`REAL/tools/calib/calib_imu_encoders.cpp`**：
+     - CLI 新增 `--protocol <1|2>`（默认读配置）；静态采集与引导核验两处 `StreamParser` 均设版本并改用 `pop_payload_compat(parser, payload)`；`--offline-demo` 同步按版本编码 v1/v2 模拟帧。
+- **验收标准**：
+  1. 在 `REAL/tests/test_comms_module.cpp` 增加 `to_v1_payload` 与 `pop_payload_compat`（v1/v2）单测；
+  2. 在 `REAL/tests/test_tools_module.cpp` 增加 v2 离线回归用例：`comms_test_tool --offline-demo --protocol 2 --duration-s 0.5`（含 `crc=0` 与 v2 字段检查）、`calib_imu_encoders --offline-demo --protocol 2 --mode static --duration-s 0.5`、`gimbal_sysid --help`（含 `--protocol` / `--enable-ff`）；
+  3. `cmake --build REAL/build -j"$(nproc)"` 零错误，**`ctest --test-dir REAL/build --output-on-failure` 8/8 PASS**；
+  4. 将实测结果追加到 `REAL/project/agent/TEST_RESULTS.md`。
 
 ### AI-TASK-1：按实测残余滞后重导分轴 ONNX 并同步配置
 - **触发条件**：用户提供 `sysid_report.yaml`（裸机基线或开启 v2 速度 FF 后的最终残余滞后）。

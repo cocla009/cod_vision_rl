@@ -56,6 +56,7 @@ struct Options {
   int target_count = 15;
   double max_gyro_rads = 0.05;
   double max_rot_rms_deg = 1.0;
+  int protocol = 0;  // 0 = from config; 1 (v1 legacy) | 2 (CRC16 v2)
   bool help = false;
 };
 
@@ -110,6 +111,13 @@ bool parse_args(int argc, char** argv, Options& opts) {
       } else if (arg == "--max-rot-rms-deg") {
         if (!need_value(value)) return false;
         opts.max_rot_rms_deg = std::stod(value);
+      } else if (arg == "--protocol") {
+        if (!need_value(value)) return false;
+        if (value != "1" && value != "2") {
+          std::cerr << "Invalid --protocol: " << value << " (expected 1|2)\n";
+          return false;
+        }
+        opts.protocol = (value == "2") ? 2 : 1;
       } else if (arg == "--help" || arg == "-h") {
         opts.help = true;
         return true;
@@ -132,7 +140,8 @@ void print_usage(const char* prog) {
          " --rows <inner_rows> --square-mm <mm> --config <robot_calib.yaml>\n"
       << "       capture options: [--source <hik|v4l2|video>] [--camera-id 0]"
          " [--video <path>] [--device /dev/ttyACM0] [--baud 921600]\n"
-      << "                        [--target-count 15] [--max-gyro-rads 0.05]\n"
+      << "                        [--protocol <1|2>] [--target-count 15]"
+         " [--max-gyro-rads 0.05]\n"
       << "       calibrate options: [--max-rot-rms-deg 1.0]\n";
 }
 
@@ -731,6 +740,7 @@ int run_capture(const Options& opts, const CalibConfig& cfg) {
             << std::flush;
 
   StreamParser parser;
+  parser.set_protocol_version(opts.protocol);
   McuToHostPayload latest{};
   bool has_packet = false;
   int64_t last_packet_ns = 0;
@@ -741,7 +751,7 @@ int run_capture(const Options& opts, const CalibConfig& cfg) {
       if (n <= 0) break;
       parser.feed(buffer.data(), static_cast<std::size_t>(n));
       McuToHostPayload payload{};
-      while (parser.pop_payload(payload)) {
+      while (real_comms::pop_payload_compat(parser, payload)) {
         latest = payload;
         has_packet = true;
         last_packet_ns = steady_now_ns();
@@ -966,6 +976,9 @@ int main(int argc, char** argv) {
   } catch (const std::exception& e) {
     std::cerr << "Failed to load config " << opts.config_path << ": " << e.what() << "\n";
     return 1;
+  }
+  if (opts.protocol == 0) {
+    opts.protocol = (cfg.runtime.comms.protocol_version == 2) ? 2 : 1;
   }
 
   if (opts.mode == "capture") {

@@ -59,8 +59,8 @@ def compute_mc_hit_prob(env, k_samples: int = 8, jitter_fire_delay_s: float = 0.
         if jitter_fire_delay_s > 0.0:
             fd_j = torch.clamp(
                 env.fire_delay_s + torch.randn(env.N, device=env.device) * jitter_fire_delay_s,
-                min=0.020,
-                max=0.050,
+                min=0.015,
+                max=0.150,
             )
         else:
             fd_j = env.fire_delay_s
@@ -137,25 +137,28 @@ def compute_replay_hit_prob(
         return p_hit, valid_horiz
     valid_horiz[:t_valid] = 1.0
 
-    max_flight_s = max(0.10, float(horizon_steps) * dt - 0.055)
+    max_fd = float(fire_delay_s.max().item()) if fire_delay_s.numel() else 0.040
+    max_flight_s = max(0.10, float(horizon_steps) * dt - max(0.055, max_fd + 0.015))
     cos_65 = math.cos(math.radians(65.0))
     r_bullet = 0.0085
     half_w = (0.5 * armor_w + r_bullet).view(1, N, 1)
     half_h = (0.5 * armor_h + r_bullet).view(1, N, 1)
     kd_b = k_drag.view(1, N, 1)
-    fd_nom = fire_delay_s.view(1, N)
+    fd_is_seq = fire_delay_s.dim() == 2
+    fd_nom_all = fire_delay_s if fd_is_seq else fire_delay_s.view(1, N)
     g_vec = torch.tensor([0.0, 0.0, -g], device=dev).view(1, 1, 3)
 
     for t0 in range(0, t_valid, t_chunk):
         t1 = min(t_valid, t0 + t_chunk)
         C = t1 - t0
         t_base = torch.arange(t0, t1, device=dev, dtype=torch.float32).unsqueeze(1).expand(C, N)
+        fd_nom = fd_nom_all[t0:t1] if fd_is_seq else fd_nom_all
         hits_acc = torch.zeros((C, N), device=dev, dtype=torch.float32)
 
         for _ in range(k_samples):
             v_shot = v_min + torch.rand((C, N), device=dev) * (v_max - v_min)
             if jitter_fire_delay_s > 0.0:
-                fd_j = torch.clamp(fd_nom + torch.randn((C, N), device=dev) * jitter_fire_delay_s, min=0.020, max=0.050)
+                fd_j = torch.clamp(fd_nom + torch.randn((C, N), device=dev) * jitter_fire_delay_s, min=0.015, max=0.150)
             else:
                 fd_j = fd_nom.expand(C, N)
 

@@ -77,6 +77,10 @@ constexpr double kRawPitchSoftMaxDeg = 24.0;
 constexpr double kMaxYawStepDeg = 30.0;
 constexpr double kMaxPitchStepDeg = 20.0;
 
+// Hard caps for host velocity feedforward (v2 only); never relaxed.
+constexpr double kYawRateFfHardLimitRads = 3.0;
+constexpr double kPitchRateFfHardLimitRads = 2.0;
+
 constexpr float kProbePitchStepDeg = 2.0f;
 constexpr float kProbeYawStepDeg = 3.0f;
 constexpr int kProbeTicks = 60;  // 0.6 s
@@ -195,6 +199,9 @@ struct Options {
   bool device_set = false;
   std::string mode = "all";  // all | step | sine | baseline | hf
   bool enable_hf = false;    // append HF chirp/ringdown stages to --mode all
+  int protocol = 0;          // 0 = from config; 1 (v1 legacy) | 2 (CRC16 v2)
+  bool protocol_set = false;
+  bool enable_ff = false;    // v2-only velocity feedforward injection
   std::string axis = "both"; // both | yaw | pitch
   // HF chirp parameters (hard clamps applied during validation).
   double hf_yaw_amp_deg = kHfYawAmpDefaultDeg;
@@ -226,6 +233,9 @@ void print_usage(const char* prog) {
       << "                                2 s ringdown for ~10.9 Hz modal ID\n"
       << "  --enable-hf                   append HF chirp/ringdown stages to --mode all\n"
       << "                                (off by default; default all stays ~75-90 s)\n"
+      << "  --protocol <1|2>              MCU protocol version (default from config runtime.comms.protocol_version)\n"
+      << "  --enable-ff                   v2 only: inject analytic velocity FF on sine/chirp stages\n"
+      << "                                (off by default; steps/static/ringdown stay FF=0)\n"
       << "  --axis <both|yaw|pitch>       axis to excite (default both)\n"
       << "  --hf-yaw-amp-deg <deg>        HF chirp yaw amplitude (default 1.5, hard cap 3.0)\n"
       << "  --hf-pitch-amp-deg <deg>      HF chirp pitch amplitude (default 1.0, hard cap 2.0)\n"
@@ -276,6 +286,17 @@ bool parse_args(int argc, char** argv, Options& opts) {
       opts.mode = val;
     } else if (arg == "--enable-hf") {
       opts.enable_hf = true;
+    } else if (arg == "--protocol") {
+      std::string val;
+      if (!need_value(val)) return false;
+      if (val != "1" && val != "2") {
+        std::cerr << "[ERROR] invalid --protocol: " << val << " (expected 1|2)\n";
+        return false;
+      }
+      opts.protocol = (val == "2") ? 2 : 1;
+      opts.protocol_set = true;
+    } else if (arg == "--enable-ff") {
+      opts.enable_ff = true;
     } else if (arg == "--hf-yaw-amp-deg") {
       std::string val;
       if (!need_value(val) || !parse_double(val, opts.hf_yaw_amp_deg)) {
@@ -601,12 +622,20 @@ struct SharedRxState {
   bool link_broken = false;
   uint64_t frames_ok = 0;
   uint64_t eof_errors = 0;
+  uint64_t crc_errors = 0;
   uint64_t seq_gaps = 0;
   uint64_t non_finite_events = 0;
   int64_t last_frame_ts_ns = 0;
   int64_t last_valid_ts_ns = 0;
   bool has_prev_seq = false;
   uint16_t prev_seq = 0;
+  int protocol_version = 1;
+  bool has_v2_status = false;
+  uint32_t v2_mcu_ts_us = 0;
+  uint16_t v2_status_flags = 0;
+  uint16_t v2_last_fire_ack_id = 0;
+  uint16_t v2_shots_fired_count = 0;
+  uint16_t v2_error_code = 0;
 };
 
 struct RxSnapshot {
@@ -621,10 +650,18 @@ struct RxSnapshot {
   bool link_broken = false;
   uint64_t frames_ok = 0;
   uint64_t eof_errors = 0;
+  uint64_t crc_errors = 0;
   uint64_t seq_gaps = 0;
   uint64_t non_finite_events = 0;
   int64_t last_frame_ts_ns = 0;
   int64_t last_valid_ts_ns = 0;
+  int protocol_version = 1;
+  bool has_v2_status = false;
+  uint32_t v2_mcu_ts_us = 0;
+  uint16_t v2_status_flags = 0;
+  uint16_t v2_last_fire_ack_id = 0;
+  uint16_t v2_shots_fired_count = 0;
+  uint16_t v2_error_code = 0;
 };
 
 RxSnapshot snapshot_rx(SharedRxState& shared) {
@@ -641,10 +678,18 @@ RxSnapshot snapshot_rx(SharedRxState& shared) {
   s.link_broken = shared.link_broken;
   s.frames_ok = shared.frames_ok;
   s.eof_errors = shared.eof_errors;
+  s.crc_errors = shared.crc_errors;
   s.seq_gaps = shared.seq_gaps;
   s.non_finite_events = shared.non_finite_events;
   s.last_frame_ts_ns = shared.last_frame_ts_ns;
   s.last_valid_ts_ns = shared.last_valid_ts_ns;
+  s.protocol_version = shared.protocol_version;
+  s.has_v2_status = shared.has_v2_status;
+  s.v2_mcu_ts_us = shared.v2_mcu_ts_us;
+  s.v2_status_flags = shared.v2_status_flags;
+  s.v2_last_fire_ack_id = shared.v2_last_fire_ack_id;
+  s.v2_shots_fired_count = shared.v2_shots_fired_count;
+  s.v2_error_code = shared.v2_error_code;
   return s;
 }
 
@@ -687,8 +732,9 @@ bool state_key_finite(const real_aim::RobotState& s) {
 void rx_thread_main(real_comms::SerialTransport& transport,
                     const real_aim::CalibConfig& cfg, SharedRxState& shared,
                     RxCsvLogger& logger, std::atomic<bool>& rx_log_enabled,
-                    std::atomic<bool>& rx_running) {
+                    std::atomic<bool>& rx_running, int protocol_version) {
   real_comms::StreamParser parser;
+  parser.set_protocol_version(protocol_version);
   real_comms::SensorCalibrator calibrator(cfg);
   std::array<uint8_t, 1024> buffer{};
 
@@ -697,7 +743,8 @@ void rx_thread_main(real_comms::SerialTransport& transport,
     if (n > 0) {
       parser.feed(buffer.data(), static_cast<std::size_t>(n));
       real_comms::McuToHostPayload payload{};
-      while (parser.pop_payload(payload)) {
+      real_comms::McuToHostPayloadV2 payload_v2{};
+      while (real_comms::pop_payload_compat(parser, payload, &payload_v2)) {
         const int64_t ts = monotonic_now_ns();
         const bool pfin = payload_is_finite(payload);
         const real_aim::RobotState st = calibrator.calibrate(payload, ts);
@@ -726,6 +773,16 @@ void rx_thread_main(real_comms::SerialTransport& transport,
           shared.last_frame_ts_ns = ts;
           if (st.valid && pfin && sfin) shared.last_valid_ts_ns = ts;
           shared.eof_errors = parser.rx_eof_errors();
+          shared.crc_errors = parser.rx_crc_errors();
+          shared.protocol_version = protocol_version;
+          if (protocol_version == 2) {
+            shared.has_v2_status = true;
+            shared.v2_mcu_ts_us = payload_v2.mcu_ts_us;
+            shared.v2_status_flags = payload_v2.status_flags;
+            shared.v2_last_fire_ack_id = payload_v2.last_fire_ack_id;
+            shared.v2_shots_fired_count = payload_v2.shots_fired_count;
+            shared.v2_error_code = payload_v2.error_code;
+          }
         }
 
         if (rx_log_enabled.load(std::memory_order_relaxed)) {
@@ -750,10 +807,12 @@ void rx_thread_main(real_comms::SerialTransport& transport,
     } else if (n == 0) {
       std::lock_guard<std::mutex> lock(shared.mutex);
       shared.eof_errors = parser.rx_eof_errors();
+      shared.crc_errors = parser.rx_crc_errors();
     } else {
       std::lock_guard<std::mutex> lock(shared.mutex);
       shared.link_broken = true;
       shared.eof_errors = parser.rx_eof_errors();
+      shared.crc_errors = parser.rx_crc_errors();
       break;
     }
   }
@@ -764,21 +823,48 @@ void rx_thread_main(real_comms::SerialTransport& transport,
 // -----------------------------------------------------------------------------
 class TxSender {
  public:
-  TxSender(real_comms::SerialTransport& transport, const real_aim::CalibConfig& cfg)
-      : transport_(transport), cfg_(cfg) {}
+  TxSender(real_comms::SerialTransport& transport, const real_aim::CalibConfig& cfg,
+           int protocol_version)
+      : transport_(transport), cfg_(cfg), protocol_version_(protocol_version) {}
 
   // fire is unconditionally forced to 0.
   bool send(bool control_active, double yaw_cmd_rad, double pitch_cmd_rad,
-            uint16_t* out_seq) {
-    real_comms::HostToMcuPayload payload{};
-    payload.seq = tx_seq_++;
-    payload.control_active = control_active ? 1u : 0u;
-    payload.fire = 0u;
+            uint16_t* out_seq, double yaw_rate_ff_rads = 0.0,
+            double pitch_rate_ff_rads = 0.0, bool ff_valid = false) {
     const auto& c = cfg_.runtime.comms;
     const double yaw_tx =
         wrap_pi(c.tx_yaw_sign * yaw_cmd_rad + c.tx_yaw_offset_rad);
     const double pitch_tx =
         c.tx_pitch_sign * pitch_cmd_rad + c.tx_pitch_offset_rad;
+    if (protocol_version_ == 2) {
+      real_comms::HostToMcuPayloadV2 payload{};
+      payload.seq = tx_seq_++;
+      payload.control_active = control_active ? 1u : 0u;
+      payload.fire = 0u;
+      payload.flags = (control_active && ff_valid) ? real_comms::kHostFlagFfValid : 0u;
+      payload.reserved = 0u;
+      payload.fire_req_id = 0u;
+      payload.yaw_cmd_rad = static_cast<float>(yaw_tx);
+      payload.pitch_cmd_rad = static_cast<float>(pitch_tx);
+      // Rate FF gets sign transform only (no offset, no wrap), then hard clamp.
+      const double yaw_ff_tx = clampd(c.tx_yaw_sign * yaw_rate_ff_rads,
+                                      -kYawRateFfHardLimitRads,
+                                      kYawRateFfHardLimitRads);
+      const double pitch_ff_tx = clampd(c.tx_pitch_sign * pitch_rate_ff_rads,
+                                        -kPitchRateFfHardLimitRads,
+                                        kPitchRateFfHardLimitRads);
+      payload.yaw_rate_ff_rads = static_cast<float>(yaw_ff_tx);
+      payload.pitch_rate_ff_rads = static_cast<float>(pitch_ff_tx);
+      payload.host_ts_us = static_cast<uint32_t>(
+          static_cast<uint64_t>(monotonic_now_ns()) / 1000ull);
+      if (out_seq != nullptr) *out_seq = payload.seq;
+      const std::vector<uint8_t> frame = real_comms::encode_tx_frame_v2(payload);
+      return transport_.write_all(frame.data(), frame.size());
+    }
+    real_comms::HostToMcuPayload payload{};
+    payload.seq = tx_seq_++;
+    payload.control_active = control_active ? 1u : 0u;
+    payload.fire = 0u;
     payload.yaw_cmd_rad = static_cast<float>(yaw_tx);
     payload.pitch_cmd_rad = static_cast<float>(pitch_tx);
     payload.reserved = 0u;
@@ -799,6 +885,7 @@ class TxSender {
  private:
   real_comms::SerialTransport& transport_;
   const real_aim::CalibConfig& cfg_;
+  int protocol_version_ = 1;
   uint16_t tx_seq_ = 0;
 };
 
@@ -1134,9 +1221,14 @@ std::vector<StageSpec> build_plan(const Options& opts, const ProbeConfig& probes
 
 void generate_waveform(const StageSpec& s, const SafetyLimits& lim,
                        double& cur_dy, double& cur_dp, std::vector<double>& dy,
-                       std::vector<double>& dp, bool& pitch_clipped) {
+                       std::vector<double>& dp, bool& pitch_clipped,
+                       std::vector<double>& dy_ff, std::vector<double>& dp_ff) {
   dy.assign(static_cast<std::size_t>(s.ticks), 0.0);
   dp.assign(static_cast<std::size_t>(s.ticks), 0.0);
+  // Analytic velocity feedforward (rad/s) is populated only for Sine and Chirp
+  // stages; steps/static/ringdown/helpers stay at 0 (ff_valid=false).
+  dy_ff.assign(static_cast<std::size_t>(s.ticks), 0.0);
+  dp_ff.assign(static_cast<std::size_t>(s.ticks), 0.0);
   const int n = s.ticks;
 
   switch (s.kind) {
@@ -1192,10 +1284,14 @@ void generate_waveform(const StageSpec& s, const SafetyLimits& lim,
         const double dphase = 2.0 * kPi * seg.freq_hz * kTxDtS;
         for (int j = 0; j < seg.ticks && idx < n; ++j, ++idx) {
           const double val = amp_rad * std::sin(phase);
+          // d/dt [A sin(2*pi*f*t)] = A * 2*pi*f * cos(2*pi*f*t)
+          const double dval = amp_rad * 2.0 * kPi * seg.freq_hz * std::cos(phase);
           if (s.axis == "yaw") {
             dy[static_cast<std::size_t>(idx)] = val;
+            dy_ff[static_cast<std::size_t>(idx)] = dval;
           } else {
             dp[static_cast<std::size_t>(idx)] = val;
+            dp_ff[static_cast<std::size_t>(idx)] = dval;
           }
           phase += dphase;
           if (phase > 1.0e6) phase = std::fmod(phase, 2.0 * kPi);
@@ -1224,20 +1320,37 @@ void generate_waveform(const StageSpec& s, const SafetyLimits& lim,
           phase = 2.0 * kPi * f0 * t;
         }
         double win = 1.0;
+        double dwin_dt = 0.0;
         if (fade_s > 0.0) {
           if (t < fade_s) {
             win = 0.5 * (1.0 - std::cos(kPi * t / fade_s));
+            dwin_dt = 0.5 * (kPi / fade_s) * std::sin(kPi * t / fade_s);
           } else if (t > duration_s - fade_s) {
             win = 0.5 *
                   (1.0 - std::cos(kPi * (duration_s - t) / fade_s));
+            dwin_dt = -0.5 * (kPi / fade_s) *
+                      std::sin(kPi * (duration_s - t) / fade_s);
           }
         }
-        if (i == n - 1) win = 0.0;
+        if (i == n - 1) {
+          win = 0.0;
+          dwin_dt = 0.0;
+        }
         const double val = amp_rad * win * std::sin(phase);
+        // Instantaneous frequency f_inst(t) = f0 * exp(t * log_ratio / duration).
+        const double f_inst =
+            (log_ratio > 0.0) ? f0 * std::exp(t * log_ratio / duration_s) : f0;
+        // Product rule on A*win(t)*sin(phi(t)):
+        //   d/dt = A * (dwin/dt * sin(phi) + win * 2*pi*f_inst(t) * cos(phi)).
+        const double dval =
+            amp_rad * (dwin_dt * std::sin(phase) +
+                       win * 2.0 * kPi * f_inst * std::cos(phase));
         if (s.axis == "yaw") {
           dy[static_cast<std::size_t>(i)] = val;
+          dy_ff[static_cast<std::size_t>(i)] = dval;
         } else {
           dp[static_cast<std::size_t>(i)] = val;
+          dp_ff[static_cast<std::size_t>(i)] = dval;
         }
       }
       break;
@@ -1360,8 +1473,14 @@ int run_dry_run_impl(real_comms::SerialTransport& transport,
             << " | flags aim=" << (snap.aim_enabled ? 1 : 0)
             << " imu=" << (snap.imu_valid ? 1 : 0)
             << " quat=" << (snap.quat_valid ? 1 : 0)
-            << " | eof_err=" << snap.eof_errors << " seq_gaps=" << snap.seq_gaps
+            << " | proto=" << snap.protocol_version
+            << " eof_err=" << snap.eof_errors << " crc_err=" << snap.crc_errors
+            << " seq_gaps=" << snap.seq_gaps
             << " nonfinite=" << snap.non_finite_events;
+        if (snap.protocol_version == 2) {
+          oss << " | v2 status=" << snap.v2_status_flags
+              << " err=" << snap.v2_error_code;
+        }
         if (!(std_hard_ok && raw_hard_ok) && !warned_hard) {
           std::cout << "[WARN] pitch outside hard trip range in dry-run!\n";
           warned_hard = true;
@@ -1513,6 +1632,17 @@ int main(int argc, char** argv) {
     return 2;
   }
 
+  const int protocol_version =
+      opts.protocol_set
+          ? opts.protocol
+          : ((cfg.runtime.comms.protocol_version == 2) ? 2 : 1);
+  const bool enable_ff = opts.enable_ff && (protocol_version == 2);
+  if (opts.enable_ff && protocol_version != 2) {
+    std::cout << "[WARN] --enable-ff is only effective with protocol v2; "
+                 "disabled for protocol v"
+              << protocol_version << "\n";
+  }
+
   const std::string device =
       opts.device_set ? opts.device : cfg.runtime.comms.device;
   const int baud = cfg.runtime.comms.baudrate;
@@ -1557,14 +1687,16 @@ int main(int argc, char** argv) {
   g_stop_requested = 0;
 
   SharedRxState shared;
+  shared.protocol_version = protocol_version;
   RxCsvLogger rx_logger;
   std::atomic<bool> rx_log_enabled{false};
   std::atomic<bool> rx_running{true};
   std::thread rx_thread([&]() {
-    rx_thread_main(transport, cfg, shared, rx_logger, rx_log_enabled, rx_running);
+    rx_thread_main(transport, cfg, shared, rx_logger, rx_log_enabled, rx_running,
+                   protocol_version);
   });
 
-  TxSender tx(transport, cfg);
+  TxSender tx(transport, cfg, protocol_version);
 
   auto stop_rx_thread = [&]() {
     rx_running.store(false, std::memory_order_release);
@@ -1624,7 +1756,8 @@ int main(int argc, char** argv) {
     return 1;
   }
   tx_ofs << "t_tx_ns,seq_tx,stage_id,stage_name,axis,control_active,"
-            "yaw_cmd_rad,pitch_cmd_rad,delta_yaw_cmd_rad,delta_pitch_cmd_rad\n";
+            "yaw_cmd_rad,pitch_cmd_rad,delta_yaw_cmd_rad,delta_pitch_cmd_rad,"
+            "yaw_rate_ff_rads,pitch_rate_ff_rads,ff_valid\n";
   if (!tx_ofs.good() ||
       !rx_logger.open(run_dir / "rx_feedback.csv")) {
     std::cerr << "[ERROR] failed to open output CSV files in " << run_dir.string()
@@ -1641,6 +1774,8 @@ int main(int argc, char** argv) {
   std::cout << "config: " << opts.config_path << " device: " << device
             << " baud: " << baud << "\n";
   std::cout << "mode: " << opts.mode << " axis: " << opts.axis
+            << " protocol: " << protocol_version
+            << " enable_ff: " << (enable_ff ? 1 : 0)
             << " output_dir: " << run_dir.string() << "\n";
   std::cout << std::fixed << std::setprecision(2)
             << "pitch center=" << opts.pitch_center_deg << " deg soft=["
@@ -1672,8 +1807,11 @@ int main(int argc, char** argv) {
     const StageSpec& stage = plan[si];
     std::vector<double> dy;
     std::vector<double> dp;
+    std::vector<double> dy_ff;
+    std::vector<double> dp_ff;
     bool pitch_clipped = false;
-    generate_waveform(stage, lim, cur_dy, cur_dp, dy, dp, pitch_clipped);
+    generate_waveform(stage, lim, cur_dy, cur_dp, dy, dp, pitch_clipped, dy_ff,
+                      dp_ff);
     if (pitch_clipped) {
       std::cout << "[WARN] stage " << stage.name
                 << ": pitch command clipped to soft limits [" << lim.soft_min_deg
@@ -1791,8 +1929,16 @@ int main(int argc, char** argv) {
         rx_log_enabled.store(true, std::memory_order_relaxed);
         first_tx_logged = true;
       }
+      const bool ff_stage =
+          (stage.kind == StageKind::Sine || stage.kind == StageKind::Chirp);
+      const bool ff_valid = enable_ff && ff_stage;
+      const double yaw_rate_ff =
+          ff_valid ? dy_ff[static_cast<std::size_t>(i)] : 0.0;
+      const double pitch_rate_ff =
+          ff_valid ? dp_ff[static_cast<std::size_t>(i)] : 0.0;
       uint16_t seq_tx = 0;
-      if (!tx.send(true, yaw_cmd, pitch_cmd, &seq_tx)) {
+      if (!tx.send(true, yaw_cmd, pitch_cmd, &seq_tx, yaw_rate_ff, pitch_rate_ff,
+                   ff_valid)) {
         aborted = true;
         abort_reason = "tx_write_failed";
         exit_code = 1;
@@ -1801,10 +1947,11 @@ int main(int argc, char** argv) {
 
       char line[512];
       std::snprintf(
-          line, sizeof(line), "%lld,%u,%d,%s,%s,1,%.9g,%.9g,%.9g,%.9g\n",
+          line, sizeof(line), "%lld,%u,%d,%s,%s,1,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%d\n",
           static_cast<long long>(t_tx_ns), static_cast<unsigned>(seq_tx), stage.id,
           stage.name.c_str(), stage.axis.c_str(), yaw_cmd, pitch_cmd,
-          dy[static_cast<std::size_t>(i)], pitch_cmd - pitch_center_rad);
+          dy[static_cast<std::size_t>(i)], pitch_cmd - pitch_center_rad,
+          yaw_rate_ff, pitch_rate_ff, ff_valid ? 1 : 0);
       tx_ofs << line;
       ++tx_logged;
       if (++auto_log_flush_counter >= 100) {
@@ -1924,6 +2071,8 @@ int main(int argc, char** argv) {
     meta_ofs << "  \"device\": \"" << json_escape(device) << "\",\n";
     meta_ofs << "  \"baudrate\": " << baud << ",\n";
     meta_ofs << "  \"tx_hz\": " << kTxHz << ",\n";
+    meta_ofs << "  \"protocol_version\": " << protocol_version << ",\n";
+    meta_ofs << "  \"enable_ff\": " << (enable_ff ? "true" : "false") << ",\n";
     meta_ofs << "  \"mode\": \"" << json_escape(opts.mode) << "\",\n";
     meta_ofs << "  \"axis\": \"" << json_escape(opts.axis) << "\",\n";
     meta_ofs << "  \"tag\": \"" << json_escape(opts.tag) << "\",\n";
@@ -1950,6 +2099,16 @@ int main(int argc, char** argv) {
     meta_ofs << "  \"rx_frames_logged\": " << rx_stats.records << ",\n";
     meta_ofs << "  \"rx_frames_total\": " << final_snap.frames_ok << ",\n";
     meta_ofs << "  \"rx_eof_errors\": " << final_snap.eof_errors << ",\n";
+    meta_ofs << "  \"rx_crc_errors\": " << final_snap.crc_errors << ",\n";
+    meta_ofs << "  \"v2_status_valid\": "
+             << (final_snap.has_v2_status ? "true" : "false") << ",\n";
+    meta_ofs << "  \"v2_status_flags\": " << final_snap.v2_status_flags << ",\n";
+    meta_ofs << "  \"v2_error_code\": " << final_snap.v2_error_code << ",\n";
+    meta_ofs << "  \"v2_mcu_ts_us\": " << final_snap.v2_mcu_ts_us << ",\n";
+    meta_ofs << "  \"v2_last_fire_ack_id\": " << final_snap.v2_last_fire_ack_id
+             << ",\n";
+    meta_ofs << "  \"v2_shots_fired_count\": " << final_snap.v2_shots_fired_count
+             << ",\n";
     meta_ofs << "  \"rx_seq_gaps\": " << final_snap.seq_gaps << ",\n";
     meta_ofs << "  \"non_finite_events\": " << final_snap.non_finite_events << ",\n";
     meta_ofs << "  \"aborted\": " << (aborted ? "true" : "false") << ",\n";
@@ -1990,10 +2149,18 @@ int main(int argc, char** argv) {
             << " stages: " << executed.size() << " tx_frames: " << tx_logged
             << " rx_frames_logged: " << rx_stats.records
             << " rx_hz: " << rx_hz_measured << "\n";
+  std::cout << "protocol: " << protocol_version
+            << " enable_ff: " << (enable_ff ? 1 : 0) << "\n";
   std::cout << "rx_total: " << final_snap.frames_ok
             << " eof_errors: " << final_snap.eof_errors
+            << " crc_errors: " << final_snap.crc_errors
             << " seq_gaps: " << final_snap.seq_gaps
-            << " nonfinite: " << final_snap.non_finite_events
-            << " write_error: " << (rx_stats.write_error ? 1 : 0) << "\n";
+            << " nonfinite: " << final_snap.non_finite_events;
+  if (protocol_version == 2) {
+    std::cout << " v2_status_valid: " << (final_snap.has_v2_status ? 1 : 0)
+              << " v2_status_flags: " << final_snap.v2_status_flags
+              << " v2_error_code: " << final_snap.v2_error_code;
+  }
+  std::cout << " write_error: " << (rx_stats.write_error ? 1 : 0) << "\n";
   return exit_code;
 }

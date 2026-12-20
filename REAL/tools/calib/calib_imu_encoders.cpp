@@ -30,6 +30,7 @@ struct Options {
   std::string mode = "static";
   double duration_s = 5.0;
   double step_timeout_s = 20.0;
+  int protocol = 0;  // 0 = from config; 1 (v1 legacy) | 2 (CRC16 v2)
   bool offline_demo = false;
   bool help = false;
 };
@@ -57,6 +58,13 @@ bool parse_args(int argc, char** argv, Options& opts) {
       } else if (arg == "--step-timeout-s") {
         if (!need_value(value)) return false;
         opts.step_timeout_s = std::stod(value);
+      } else if (arg == "--protocol") {
+        if (!need_value(value)) return false;
+        if (value != "1" && value != "2") {
+          std::cerr << "Invalid --protocol: " << value << " (expected 1|2)\n";
+          return false;
+        }
+        opts.protocol = (value == "2") ? 2 : 1;
       } else if (arg == "--offline-demo") {
         opts.offline_demo = true;
       } else if (arg == "--help" || arg == "-h") {
@@ -77,7 +85,8 @@ bool parse_args(int argc, char** argv, Options& opts) {
 void print_usage(const char* prog) {
   std::cout << "Usage: " << prog
             << " --config <path> --mode <static|check-signs|zero-offset>"
-               " [--duration-s 5.0] [--step-timeout-s 20.0] [--offline-demo]\n";
+               " [--duration-s 5.0] [--step-timeout-s 20.0] [--protocol 1|2]"
+               " [--offline-demo]\n";
 }
 
 int64_t monotonic_now_ns() {
@@ -95,12 +104,14 @@ constexpr double kDemoGravity = 9.81;
 
 class DemoTransport final : public real_comms::ByteTransport {
  public:
-  DemoTransport(const real_aim::CalibConfig& cfg, bool check_signs_mode)
+  DemoTransport(const real_aim::CalibConfig& cfg, bool check_signs_mode,
+                int protocol_version)
       : R_pitch_from_imu_(cfg.extrinsics.imu_to_pitch_link.R_pitch_from_imu),
         accel_scale_(cfg.extrinsics.imu_to_pitch_link.accel_scale[0],
                      cfg.extrinsics.imu_to_pitch_link.accel_scale[1],
                      cfg.extrinsics.imu_to_pitch_link.accel_scale[2]),
         check_signs_mode_(check_signs_mode),
+        protocol_version_(protocol_version),
         yaw_sign_(cfg.extrinsics.encoders.yaw_sign_to_std_ccw),
         pitch_sign_(cfg.extrinsics.encoders.pitch_sign_to_std_elev_up),
         yaw_zero_offset_(cfg.extrinsics.encoders.yaw_zero_offset_rad),
@@ -122,7 +133,7 @@ class DemoTransport final : public real_comms::ByteTransport {
     if (!open_) return -1;
     if (buffer == nullptr || max_len == 0) return 0;
     if (offset_ >= frame_.size()) {
-      frame_ = real_comms::encode_rx_frame(make_payload());
+      frame_ = encode_frame_for_protocol();
       offset_ = 0;
     }
     const std::size_t n = std::min(max_len, frame_.size() - offset_);
@@ -138,6 +149,23 @@ class DemoTransport final : public real_comms::ByteTransport {
   }
 
  private:
+  std::vector<uint8_t> encode_frame_for_protocol() {
+    const real_comms::McuToHostPayload p = make_payload();
+    if (protocol_version_ == 2) {
+      real_comms::McuToHostPayloadV2 v2{};
+      std::memcpy(&v2, &p, sizeof(p));
+      v2.mcu_ts_us = static_cast<uint32_t>(p.seq) * 1000u;
+      v2.status_flags = real_comms::kMcuStatusFrictionReady |
+                        real_comms::kMcuStatusFeederReady |
+                        real_comms::kMcuStatusFfActive;
+      v2.last_fire_ack_id = 0;
+      v2.shots_fired_count = 0;
+      v2.error_code = 0;
+      return real_comms::encode_rx_frame_v2(v2);
+    }
+    return real_comms::encode_rx_frame(p);
+  }
+
   real_comms::McuToHostPayload make_payload() {
     const uint16_t frame_index = seq_++;
     real_comms::McuToHostPayload p{};
@@ -215,6 +243,7 @@ class DemoTransport final : public real_comms::ByteTransport {
   Eigen::Matrix3d R_pitch_from_imu_ = Eigen::Matrix3d::Identity();
   Eigen::Vector3d accel_scale_ = Eigen::Vector3d::Ones();
   bool check_signs_mode_ = false;
+  int protocol_version_ = 1;
   double yaw_sign_ = -1.0;
   double pitch_sign_ = -1.0;
   double yaw_zero_offset_ = 0.0;
@@ -269,6 +298,7 @@ bool acquire_packets(const Options& opts, const real_aim::CalibConfig& cfg,
                      real_comms::ByteTransport& transport, bool check_signs_mode,
                      RawAccumulator& acc) {
   real_comms::StreamParser parser;
+  parser.set_protocol_version(opts.protocol);
   std::array<uint8_t, 1024> buffer{};
   const int timeout_ms =
       std::max(1, static_cast<int>(std::llround(cfg.runtime.comms.rx_timeout_ms)));
@@ -299,7 +329,7 @@ bool acquire_packets(const Options& opts, const real_aim::CalibConfig& cfg,
     if (n > 0) {
       parser.feed(buffer.data(), static_cast<std::size_t>(n));
       real_comms::McuToHostPayload payload{};
-      while (parser.pop_payload(payload)) {
+      while (real_comms::pop_payload_compat(parser, payload)) {
         acc.add(payload);
       }
     } else if (n < 0) {
@@ -346,6 +376,7 @@ int run_check_signs_wizard(const Options& opts, const real_aim::CalibConfig& cfg
   uint64_t phase_packets = 0;
 
   real_comms::StreamParser parser;
+  parser.set_protocol_version(opts.protocol);
   std::array<uint8_t, 1024> buffer{};
   const int timeout_ms =
       std::max(1, static_cast<int>(std::llround(cfg.runtime.comms.rx_timeout_ms)));
@@ -429,7 +460,8 @@ int run_check_signs_wizard(const Options& opts, const real_aim::CalibConfig& cfg
     if (n == 0) continue;
     parser.feed(buffer.data(), static_cast<std::size_t>(n));
     real_comms::McuToHostPayload payload{};
-    while (phase != Phase::Done && parser.pop_payload(payload)) {
+    while (phase != Phase::Done &&
+           real_comms::pop_payload_compat(parser, payload)) {
       const real_aim::RobotState state = calibrator.calibrate(payload, monotonic_now_ns());
       if (!state.valid || !finite_state(state)) continue;
 
@@ -633,12 +665,16 @@ int main(int argc, char** argv) {
     std::cerr << "Failed to load config " << opts.config_path << ": " << e.what() << "\n";
     return 1;
   }
+  if (opts.protocol == 0) {
+    opts.protocol = (cfg.runtime.comms.protocol_version == 2) ? 2 : 1;
+  }
   print_config_header(cfg);
+  std::cout << "protocol: v" << opts.protocol << "\n";
 
   const bool check_signs_mode = (opts.mode == "check-signs");
   std::unique_ptr<real_comms::ByteTransport> transport;
   if (opts.offline_demo) {
-    transport = std::make_unique<DemoTransport>(cfg, check_signs_mode);
+    transport = std::make_unique<DemoTransport>(cfg, check_signs_mode, opts.protocol);
   } else {
     transport = std::make_unique<real_comms::SerialTransport>(cfg);
   }

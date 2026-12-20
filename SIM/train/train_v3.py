@@ -183,7 +183,7 @@ def collect_trajectories(
         ep_obs = []
         ep_gt: dict[str, list[torch.Tensor]] = {}
         if use_replay_phit:
-            tr_d_muz, tr_piv, tr_ev, tr_ap, tr_an = [], [], [], [], []
+            tr_d_muz, tr_piv, tr_ev, tr_ap, tr_an, tr_fd = [], [], [], [], [], []
             zero_dt_n = torch.zeros(N, device=dev)
 
         for _t in range(seq_len):
@@ -255,6 +255,7 @@ def collect_trajectories(
                 ap0_w, an0_w, _ = env.arena.predict_armors_at(zero_dt_n)
                 tr_ap.append(ap0_w.clone())
                 tr_an.append(an0_w.clone())
+                tr_fd.append(env.get_effective_fire_delay_s().clone())
             ep_obs.append(obs.detach().clone())
             gt["fire_mask"] = torch.ones(N, device=dev) if policy is None else (~use_oracle).float()
             gt["mode_sw_mask"] = ((_t >= switch_step) & (_t < switch_step + 50)).float()
@@ -333,7 +334,7 @@ def collect_trajectories(
                 armor_w=env.arena.tgt_armor_w,
                 armor_h=env.arena.tgt_armor_h,
                 k_drag=env.k_drag,
-                fire_delay_s=env.fire_delay_s,
+                fire_delay_s=torch.stack(tr_fd, dim=0),
                 dt=env.dt,
                 k_samples=k_mc_fire,
                 jitter_fire_delay_s=0.004,
@@ -342,7 +343,7 @@ def collect_trajectories(
                 v_max=env.ballistics.v_max,
                 muzzle_fwd_m=env.ballistics.muzzle_fwd_m,
                 g=env.ballistics.g,
-                horizon_steps=min(45, max(10, seq_len // 3)),
+                horizon_steps=min(55, max(10, seq_len // 3)),
             )
             stacked_gt["p_hit_mc"] = p_hit_rep.detach().cpu()
             stacked_gt["fire_mask"] = stacked_gt["fire_mask"] * valid_h.detach().cpu()
@@ -391,6 +392,7 @@ def train_epochs(
     gpu_resident: bool = False,
     precompute_causal: bool = False,
     ema_decay: float = 0.0,
+    train_modules: str = "all",
 ) -> dict[str, float]:
     n_total = dataset["obs"].shape[1]
     T = dataset["obs"].shape[0]
@@ -460,10 +462,13 @@ def train_epochs(
     val_idx = perm[:n_val]
     tr_idx = perm[n_val:]
 
-    opt = torch.optim.AdamW(policy.parameters(), lr=lr, weight_decay=weight_decay)
+    trainable_params = [p for p in policy.parameters() if p.requires_grad]
+    if not trainable_params:
+        raise RuntimeError(f"No trainable parameters for train_modules={train_modules}")
+    opt = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1), eta_min=lr * 0.05)
     use_ema = float(ema_decay) > 0.0
-    ema_params = {k: p.detach().clone() for k, p in policy.named_parameters()} if use_ema else None
+    ema_params = {k: p.detach().clone() for k, p in policy.named_parameters() if p.requires_grad} if use_ema else None
     ema_step = [0]
 
     loss_fn = compute_model_a_loss if is_model_a else compute_model_b_loss
@@ -504,14 +509,15 @@ def train_epochs(
                     out = policy.forward_sequence(sub_obs, h, precomp=sub_pc) if is_model_a else policy.forward_sequence(sub_obs, h)
                 loss, m = loss_fn(policy, out, sub_gt, valid_m)
                 loss.backward()
-                nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
+                nn.utils.clip_grad_norm_(trainable_params, 1.0)
                 opt.step()
                 if ema_params is not None:
                     ema_step[0] += 1
                     with torch.no_grad():
                         d_ema = min(float(ema_decay), (1.0 + ema_step[0]) / (10.0 + ema_step[0]))
                         for pk, pv in policy.named_parameters():
-                            ema_params[pk].mul_(d_ema).add_(pv.detach(), alpha=1.0 - d_ema)
+                            if pk in ema_params:
+                                ema_params[pk].mul_(d_ema).add_(pv.detach(), alpha=1.0 - d_ema)
             else:
                 with torch.no_grad():
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=bf16_enabled):
@@ -547,27 +553,36 @@ def train_epochs(
 
         tr_m = {k: float(np.mean([x[k] for x in tr_m_list])) for k in tr_m_list[0]}
         val_m = {k: float(np.mean([x[k] for x in val_m_list])) for k in val_m_list[0]}
-        if val_m["total"] < best_val:
-            best_val = val_m["total"]
+        def _val_score(vm: dict[str, float]) -> float:
+            if train_modules == "fire_head":
+                return vm["fire"]
+            if train_modules == "fire_residual":
+                return 0.6 * vm["aim"] + 0.8 * vm["fire"]
+            return vm["total"]
+
+        if _val_score(val_m) < best_val:
+            best_val = _val_score(val_m)
             best_sd = {k: v.detach().cpu().clone() for k, v in policy.state_dict().items()}
 
         if ema_params is not None:
             saved_live = {}
             with torch.no_grad():
                 for pk, pv in policy.named_parameters():
-                    saved_live[pk] = pv.data.clone()
-                    pv.data.copy_(ema_params[pk])
+                    if pk in ema_params:
+                        saved_live[pk] = pv.data.clone()
+                        pv.data.copy_(ema_params[pk])
             ema_val_list = []
             for s in range(0, val_idx.numel(), batch_seqs):
                 ema_val_list.append(run_batch(val_idx[s : s + batch_seqs], is_train=False))
             ema_val_m = {k: float(np.mean([x[k] for x in ema_val_list])) for k in ema_val_list[0]}
-            if ema_val_m["total"] < best_val:
-                best_val = ema_val_m["total"]
+            if _val_score(ema_val_m) < best_val:
+                best_val = _val_score(ema_val_m)
                 best_sd = {k: v.detach().cpu().clone() for k, v in policy.state_dict().items()}
                 val_m = ema_val_m
             with torch.no_grad():
                 for pk, pv in policy.named_parameters():
-                    pv.data.copy_(saved_live[pk])
+                    if pk in saved_live:
+                        pv.data.copy_(saved_live[pk])
 
         last_val_m = val_m
 
@@ -901,6 +916,11 @@ def main() -> None:
     p.add_argument("--far_guard_frac", type=float, default=0.0, help="Optional approved 5.0-far_guard_hi fraction")
     p.add_argument("--far_guard_hi", type=float, default=7.5, help="Upper distance bound for far-guard sampling")
     p.add_argument("--resume", default="", help="Optional V3 .pt checkpoint to resume closed-loop DAgger fine-tuning")
+    p.add_argument("--train_modules", choices=["all", "fire_head", "fire_residual"], default="all", help="Staged fine-tuning scope (freeze backbone when != all)")
+    p.add_argument("--dt_aim_ff_yaw", type=float, default=-1.0, help="Optional override for dt_aim_ff_yaw (s) on resume")
+    p.add_argument("--dt_aim_ff_pitch", type=float, default=-1.0, help="Optional override for dt_aim_ff_pitch (s) on resume")
+    p.add_argument("--pitch_min_deg", type=float, default=None, help="Optional override for pitch_min_rad on resume")
+    p.add_argument("--pitch_max_deg", type=float, default=None, help="Optional override for pitch_max_rad on resume")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", default="cuda")
     args = p.parse_args()
@@ -928,11 +948,25 @@ def main() -> None:
 
     if args.resume:
         policy, _ckpt = load_v3_checkpoint(args.resume, device)
-        if isinstance(policy, V3NeuralPhysicsPolicy) and (args.fire_tau_slope > 0.0 or args.fire_tau_spin_boost != 0.0):
-            policy.set_adaptive_fire_tau(
-                args.fire_tau, args.fire_tau_d0, args.fire_tau_slope, args.fire_tau_min, args.fire_tau_spin_boost
-            )
-        print(f"[V3 Resume] Loaded {args.resume} | fire_tau={float(policy.fire_tau.item()):.2f}", flush=True)
+        if isinstance(policy, V3NeuralPhysicsPolicy):
+            if args.fire_tau_slope > 0.0 or args.fire_tau_spin_boost != 0.0:
+                policy.set_adaptive_fire_tau(
+                    args.fire_tau, args.fire_tau_d0, args.fire_tau_slope, args.fire_tau_min, args.fire_tau_spin_boost
+                )
+            if args.dt_aim_ff_yaw >= 0.0:
+                policy.dt_aim_ff_yaw = float(args.dt_aim_ff_yaw)
+            if args.dt_aim_ff_pitch >= 0.0:
+                policy.dt_aim_ff_pitch = float(args.dt_aim_ff_pitch)
+            if args.pitch_min_deg is not None:
+                policy.pitch_min_rad = math.radians(float(args.pitch_min_deg))
+            if args.pitch_max_deg is not None:
+                policy.pitch_max_rad = math.radians(float(args.pitch_max_deg))
+        print(
+            f"[V3 Resume] Loaded {args.resume} | fire_tau={float(policy.fire_tau.item()):.2f} | "
+            f"ff_yaw={getattr(policy, 'dt_aim_ff_yaw', 0.0)*1000:.1f}ms ff_pitch={getattr(policy, 'dt_aim_ff_pitch', 0.0)*1000:.1f}ms | "
+            f"pitch=[{math.degrees(getattr(policy, 'pitch_min_rad', -0.1745)):.1f}, {math.degrees(getattr(policy, 'pitch_max_rad', 0.7854)):.1f}]deg",
+            flush=True,
+        )
     elif args.model_type == "model_a":
         policy = V3NeuralPhysicsPolicy(
             obs_dim=78,
@@ -1002,6 +1036,16 @@ def main() -> None:
         f"params={n_params:,} | dev={device}",
         flush=True,
     )
+
+    if args.train_modules != "all":
+        allow_prefixes = ("fire_head.",) if args.train_modules == "fire_head" else ("fire_head.", "residual_head.")
+        n_train = 0
+        for pk, pv in policy.named_parameters():
+            req = pk.startswith(allow_prefixes)
+            pv.requires_grad_(req)
+            if req:
+                n_train += pv.numel()
+        print(f"[Staged FT] train_modules={args.train_modules} | trainable_params={n_train:,}/{n_params:,}", flush=True)
 
     env = build_uniform_stage5_env(
         robot_cfg,
@@ -1078,6 +1122,7 @@ def main() -> None:
             gpu_resident=bool(args.gpu_resident),
             precompute_causal=bool(args.precompute_causal),
             ema_decay=float(args.ema_decay),
+            train_modules=args.train_modules,
         )
 
         # Quick Stage5 0.5-5.0m stratified eval across Pareto fire thresholds

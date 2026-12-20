@@ -22,12 +22,14 @@ constexpr int64_t kHiddenInputShape[3] = {1, 1, kHiddenDim};
 constexpr int64_t kActionShape[2] = {1, kActionDim};
 constexpr int64_t kEstShape[2] = {1, kEstPredDim};
 constexpr int64_t kHiddenOutputShape[3] = {1, 1, kHiddenDim};
+constexpr int64_t kAuxFfShape[2] = {1, kAuxFfDim};
 
 constexpr const char* kObsName = "obs";
 constexpr const char* kHiddenInputName = "h_in";
 constexpr const char* kActionName = "action_mean";
 constexpr const char* kEstName = "est_pred";
 constexpr const char* kHiddenOutputName = "h_out";
+constexpr const char* kAuxFfName = "aux_ff";
 
 std::string shape_to_string(const std::vector<int64_t>& shape) {
   std::string s = "[";
@@ -55,6 +57,7 @@ struct OnnxRuntimeBackend::Impl {
   Ort::MemoryInfo memory_info{Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault)};
   std::unique_ptr<Ort::Session> session;
   bool loaded = false;
+  bool has_aux_ff = false;
 
   // Preallocated buffers bound to Ort::Value each call; no heap allocation in
   // the hot inference path.
@@ -63,20 +66,36 @@ struct OnnxRuntimeBackend::Impl {
   std::array<float, kActionDim> action_buf{};
   std::array<float, kEstPredDim> est_buf{};
   std::array<float, kHiddenDim> h_out_buf{};
+  std::array<float, kAuxFfDim> aux_ff_buf{};
 
   bool run_once() {
     Ort::Value input_tensors[2] = {
         Ort::Value::CreateTensor<float>(memory_info, obs_buf.data(), obs_buf.size(), kObsShape, 2),
         Ort::Value::CreateTensor<float>(memory_info, h_in_buf.data(), h_in_buf.size(), kHiddenInputShape, 3),
     };
-    Ort::Value output_tensors[3] = {
-        Ort::Value::CreateTensor<float>(memory_info, action_buf.data(), action_buf.size(), kActionShape, 2),
-        Ort::Value::CreateTensor<float>(memory_info, est_buf.data(), est_buf.size(), kEstShape, 2),
-        Ort::Value::CreateTensor<float>(memory_info, h_out_buf.data(), h_out_buf.size(), kHiddenOutputShape, 3),
-    };
     static const char* const kInputNames[2] = {kObsName, kHiddenInputName};
-    static const char* const kOutputNames[3] = {kActionName, kEstName, kHiddenOutputName};
-    session->Run(Ort::RunOptions{nullptr}, kInputNames, input_tensors, 2, kOutputNames, output_tensors, 3);
+    if (has_aux_ff) {
+      Ort::Value output_tensors[4] = {
+          Ort::Value::CreateTensor<float>(memory_info, action_buf.data(), action_buf.size(), kActionShape, 2),
+          Ort::Value::CreateTensor<float>(memory_info, est_buf.data(), est_buf.size(), kEstShape, 2),
+          Ort::Value::CreateTensor<float>(memory_info, h_out_buf.data(), h_out_buf.size(), kHiddenOutputShape, 3),
+          Ort::Value::CreateTensor<float>(memory_info, aux_ff_buf.data(), aux_ff_buf.size(), kAuxFfShape, 2),
+      };
+      static const char* const kOutputNames4[4] = {
+          kActionName, kEstName, kHiddenOutputName, kAuxFfName};
+      session->Run(Ort::RunOptions{nullptr}, kInputNames, input_tensors, 2,
+                   kOutputNames4, output_tensors, 4);
+    } else {
+      Ort::Value output_tensors[3] = {
+          Ort::Value::CreateTensor<float>(memory_info, action_buf.data(), action_buf.size(), kActionShape, 2),
+          Ort::Value::CreateTensor<float>(memory_info, est_buf.data(), est_buf.size(), kEstShape, 2),
+          Ort::Value::CreateTensor<float>(memory_info, h_out_buf.data(), h_out_buf.size(), kHiddenOutputShape, 3),
+      };
+      static const char* const kOutputNames3[3] = {kActionName, kEstName, kHiddenOutputName};
+      session->Run(Ort::RunOptions{nullptr}, kInputNames, input_tensors, 2,
+                   kOutputNames3, output_tensors, 3);
+      aux_ff_buf.fill(0.0f);
+    }
     return true;
   }
 };
@@ -87,6 +106,7 @@ OnnxRuntimeBackend::~OnnxRuntimeBackend() = default;
 
 bool OnnxRuntimeBackend::load(const real_aim::CalibConfig& config, std::string* error_msg) {
   impl_->loaded = false;
+  impl_->has_aux_ff = false;
   impl_->session.reset();
   try {
     const auto* model = config.active_model();
@@ -110,7 +130,7 @@ bool OnnxRuntimeBackend::load(const real_aim::CalibConfig& config, std::string* 
 
     const std::size_t n_inputs = session->GetInputCount();
     const std::size_t n_outputs = session->GetOutputCount();
-    if (n_inputs != 2 || n_outputs != 3) {
+    if (n_inputs != 2 || (n_outputs != 3 && n_outputs != 4)) {
       if (error_msg) {
         *error_msg = "model I/O count mismatch: inputs=" + std::to_string(n_inputs) +
                      " outputs=" + std::to_string(n_outputs);
@@ -156,6 +176,7 @@ bool OnnxRuntimeBackend::load(const real_aim::CalibConfig& config, std::string* 
     bool seen_action = false;
     bool seen_est = false;
     bool seen_h_out = false;
+    bool seen_aux_ff = false;
     for (std::size_t i = 0; i < n_outputs; ++i) {
       auto name_alloc = session->GetOutputNameAllocated(i, allocator);
       const std::string name = name_alloc.get();
@@ -184,6 +205,12 @@ bool OnnxRuntimeBackend::load(const real_aim::CalibConfig& config, std::string* 
           return false;
         }
         seen_h_out = true;
+      } else if (name == kAuxFfName) {
+        if (!shape_matches(shape, kAuxFfShape)) {
+          if (error_msg) *error_msg = "output aux_ff shape mismatch: " + shape_to_string(shape);
+          return false;
+        }
+        seen_aux_ff = true;
       } else {
         if (error_msg) *error_msg = "unexpected model output: " + name;
         return false;
@@ -193,8 +220,13 @@ bool OnnxRuntimeBackend::load(const real_aim::CalibConfig& config, std::string* 
       if (error_msg) *error_msg = "model missing required outputs action_mean/est_pred/h_out";
       return false;
     }
+    if (n_outputs == 4 && !seen_aux_ff) {
+      if (error_msg) *error_msg = "4-output model missing aux_ff output";
+      return false;
+    }
 
     impl_->session = std::move(session);
+    impl_->has_aux_ff = seen_aux_ff;
 
     // 10 warmup iterations with zero inputs.
     impl_->obs_buf.fill(0.0f);
@@ -208,10 +240,12 @@ bool OnnxRuntimeBackend::load(const real_aim::CalibConfig& config, std::string* 
     impl_->action_buf.fill(0.0f);
     impl_->est_buf.fill(0.0f);
     impl_->h_out_buf.fill(0.0f);
+    impl_->aux_ff_buf.fill(0.0f);
     return true;
   } catch (const std::exception& e) {
     impl_->session.reset();
     impl_->loaded = false;
+    impl_->has_aux_ff = false;
     if (error_msg) *error_msg = std::string("ONNXRuntime load failed: ") + e.what();
     return false;
   }
@@ -221,11 +255,29 @@ bool OnnxRuntimeBackend::is_loaded() const {
   return impl_->loaded && impl_->session != nullptr;
 }
 
+bool OnnxRuntimeBackend::has_aux_ff() const {
+  return is_loaded() && impl_->has_aux_ff;
+}
+
 bool OnnxRuntimeBackend::infer(const std::array<float, kObsDim>& obs,
                                const std::array<float, kHiddenDim>& h_in,
                                std::array<float, kActionDim>& action_mean,
                                std::array<float, kEstPredDim>& est_pred,
                                std::array<float, kHiddenDim>& h_out) {
+  std::array<float, kAuxFfDim> ignored_aux{};
+  bool ignored_valid = false;
+  return infer_with_aux(obs, h_in, action_mean, est_pred, h_out, ignored_aux, ignored_valid);
+}
+
+bool OnnxRuntimeBackend::infer_with_aux(const std::array<float, kObsDim>& obs,
+                                        const std::array<float, kHiddenDim>& h_in,
+                                        std::array<float, kActionDim>& action_mean,
+                                        std::array<float, kEstPredDim>& est_pred,
+                                        std::array<float, kHiddenDim>& h_out,
+                                        std::array<float, kAuxFfDim>& aux_ff,
+                                        bool& aux_valid) {
+  aux_ff.fill(0.0f);
+  aux_valid = false;
   if (!is_loaded()) {
     return false;
   }
@@ -236,6 +288,10 @@ bool OnnxRuntimeBackend::infer(const std::array<float, kObsDim>& obs,
     action_mean = impl_->action_buf;
     est_pred = impl_->est_buf;
     h_out = impl_->h_out_buf;
+    if (impl_->has_aux_ff) {
+      aux_ff = impl_->aux_ff_buf;
+      aux_valid = true;
+    }
     return true;
   } catch (...) {
     return false;
@@ -265,11 +321,27 @@ bool OnnxRuntimeBackend::is_loaded() const {
   return false;
 }
 
+bool OnnxRuntimeBackend::has_aux_ff() const {
+  return false;
+}
+
 bool OnnxRuntimeBackend::infer(const std::array<float, kObsDim>&,
                                const std::array<float, kHiddenDim>&,
                                std::array<float, kActionDim>&,
                                std::array<float, kEstPredDim>&,
                                std::array<float, kHiddenDim>&) {
+  return false;
+}
+
+bool OnnxRuntimeBackend::infer_with_aux(const std::array<float, kObsDim>&,
+                                        const std::array<float, kHiddenDim>&,
+                                        std::array<float, kActionDim>&,
+                                        std::array<float, kEstPredDim>&,
+                                        std::array<float, kHiddenDim>&,
+                                        std::array<float, kAuxFfDim>& aux_ff,
+                                        bool& aux_valid) {
+  aux_ff.fill(0.0f);
+  aux_valid = false;
   return false;
 }
 

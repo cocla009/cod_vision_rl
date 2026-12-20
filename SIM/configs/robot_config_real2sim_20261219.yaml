@@ -1,0 +1,135 @@
+# Real2Sim robot config (2026-12-19): Pitch hard/soft limits [-24.0, +28.0] deg
+robot:
+  name: 果冻布丁总装配
+  urdf_source: /home/cocla009/文档/xwechat_files/wxid_25lmop5edk2v22_d005/msg/file/2026-12/urdf
+  total_mass_kg: 16.4041
+  wheel_bottom_z_in_base_zup_m: -0.0776
+  base_origin_height_above_ground_m: 0.0776
+joints:
+  yaw:
+    urdf_joint_name: yaw_joint
+    type: continuous
+    urdf_sign_to_std_ccw: -1
+    origin_height_above_ground_m: 0.0947
+    total_mass_kg: 5.4371
+    inertia_zz_kgm2: 0.10747
+    com_in_yaw_frame_m:
+    - 0.018
+    - 0.005
+    - -0.115
+  pitch:
+    urdf_joint_name: pich_joint
+    type: revolute
+    urdf_sign_to_std_elev_up: -1
+    offset_from_yaw_pivot_m:
+    - 0.0322
+    - 0.035
+    - 0.1928
+    origin_height_above_ground_m: 0.2876
+    total_mass_kg: 1.3575
+    inertia_yy_kgm2: 0.015606
+    com_in_pitch_frame_m:
+    - 0.0451
+    - 0.0262
+    - 0.0074
+    static_gravity_torque_at_zero_nm: 0.6008
+    limits_std_elev_deg:
+      mode: option_a_global_safe
+      hard_min_deg: -24.0
+      soft_min_deg: -24.0
+      hard_max_deg: 28.0
+      soft_max_deg: 28.0
+      yaw_dependent_mainctrl_sector_deg:
+      - 12.0
+      - 42.0
+      non_mainctrl_sector_min_deg: -18.5
+frames_in_pitch_link:
+  imu:
+    urdf_link: link_1
+    position_m:
+    - -0.0455
+    - 0.0351
+    - 0.0031
+  muzzle:
+    urdf_link: speed_link
+    barrel_center_yz_m:
+    - 0.035
+    - 0.0
+    exit_position_m:
+    - 0.236
+    - 0.035
+    - 0.0
+    firing_axis:
+    - 1.0
+    - 0.0
+    - 0.0
+  camera:
+    urdf_link: camera_link
+    lens_front_position_m:
+    - 0.1898
+    - -0.017
+    - -0.0097
+    optical_center_approx_m:
+    - 0.165
+    - -0.0174
+    - -0.0097
+    offset_from_barrel_center_m:
+    - -0.071
+    - -0.0524
+    - -0.0097
+    optical_axis:
+    - 1.0
+    - 0.0
+    - 0.0
+camera_intrinsics:
+  model: HIKROBOT MV-CS016-10UC
+  width_px: 1440
+  height_px: 1080
+  pixel_pitch_um: 3.45
+  lens_focal_mm: 6.0
+  fx_nominal_px: 1739.13
+  fy_nominal_px: 1739.13
+  cx_nominal_px: 720.0
+  cy_nominal_px: 540.0
+  hfov_deg: 45.0
+  vfov_deg: 34.5
+  max_fps: 249.1
+  global_shutter: true
+actuator_dm4310:
+  supply_voltage_v: 24.0
+  gear_ratio: 10.0
+  rated_torque_nm: 3.0
+  peak_torque_nm: 7.0
+  rated_speed_rads: 12.5664
+  no_load_speed_rads: 20.944
+  mcu_pid_hz: 1000.0
+chassis_ego:
+  type: omni
+  max_linear_vel_ms: 2.5
+  max_linear_acc_ms2: 2.0
+  max_spin_rads: 12.0
+  spin_ramp_time_s: 0.5
+  max_spin_acc_rads2: 24.0
+  variable_spin_sinusoidal: true
+  power_cap_coupling: false
+ballistics:
+  caliber_mm: 17.0
+  bullet_speed_min_ms: 24.0
+  bullet_speed_max_ms: 25.0
+  max_fire_rate_hz: 20.0
+  min_fire_interval_s: 0.05
+  air_drag_k_nominal: 0.019
+arena:
+  flat_z_m: 0.0
+  highland_z_range_m:
+  - 0.2
+  - 0.4
+  target_distance_range_m:
+  - 0.5
+  - 8.0
+  target_spin_range_rads:
+  - 0.0
+  - 12.0
+  target_linear_vel_range_ms:
+  - 0.0
+  - 3.0
