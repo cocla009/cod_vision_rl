@@ -813,6 +813,13 @@ int main(int argc, char** argv) {
   float pitch_ff_lpf_rads = 0.0f;
   bool ff_lpf_initialized = false;
   uint64_t ff_last_target_epoch = 0;
+  float omega_abs_lpf = 0.0f;
+  bool omega_lpf_initialized = false;
+  bool center_lock_active = false;
+  int center_lock_enter_ticks = 0;
+  int center_lock_exit_ticks = 0;
+  float center_lock_weight = 0.0f;
+  uint64_t spin_last_target_epoch = 0;
 
   auto enter_idle = [&](const std::string& reason) {
     const bool was_auto_aim = (run_mode == RunMode::AUTO_AIM);
@@ -827,6 +834,13 @@ int main(int argc, char** argv) {
     pitch_ff_lpf_rads = 0.0f;
     ff_lpf_initialized = false;
     ff_last_target_epoch = 0;
+    omega_abs_lpf = 0.0f;
+    omega_lpf_initialized = false;
+    center_lock_active = false;
+    center_lock_enter_ticks = 0;
+    center_lock_exit_ticks = 0;
+    center_lock_weight = 0.0f;
+    spin_last_target_epoch = 0;
     if (was_auto_aim) {
       run_mode = RunMode::IDLE;
       ++mode_switches;
@@ -952,6 +966,130 @@ int main(int argc, char** argv) {
       cmd = make_release_command();
     }
 
+    // Spin-aware control shaping:
+    //   1) Slow LPF + Schmitt trigger (5.5 / 4.2 rad/s) + dwell (150 / 250 ms)
+    //      + 0.25 s smooth ramp to lock onto target spin center when plate
+    //      switching frequency exceeds Yaw gimbal slew bandwidth.
+    //   2) Suppress firing on clearly leaving armor plates during spin
+    //      (|omega| >= 1.5 rad/s), preserving entering + center windows.
+    if (run_mode == RunMode::AUTO_AIM && cmd.control_active && out.inference_valid) {
+      constexpr float kOmegaLpfAlpha = 0.04f;  // tau ~= 0.25 s at 100 Hz
+      constexpr float kCenterLockEnterRads = 5.5f;
+      constexpr float kCenterLockExitRads = 4.2f;
+      constexpr int kCenterLockEnterTicks = 15;  // 150 ms
+      constexpr int kCenterLockExitTicks = 25;   // 250 ms
+      constexpr float kCenterLockRampStep = 0.04f;  // 0.25 s smooth blend
+
+      const float omega_signed = std::isfinite(out.est_pred[6])
+                                     ? (out.est_pred[6] * 12.0f)
+                                     : 0.0f;
+      const float omega_abs_raw = std::abs(omega_signed);
+      if (!omega_lpf_initialized || vis.target_epoch != spin_last_target_epoch) {
+        omega_abs_lpf = omega_abs_raw;
+        omega_lpf_initialized = true;
+        center_lock_active = false;
+        center_lock_enter_ticks = 0;
+        center_lock_exit_ticks = 0;
+        center_lock_weight = 0.0f;
+        spin_last_target_epoch = vis.target_epoch;
+      } else {
+        omega_abs_lpf += kOmegaLpfAlpha * (omega_abs_raw - omega_abs_lpf);
+      }
+
+      if (!center_lock_active) {
+        if (omega_abs_lpf >= kCenterLockEnterRads) {
+          if (++center_lock_enter_ticks >= kCenterLockEnterTicks) {
+            center_lock_active = true;
+            center_lock_exit_ticks = 0;
+          }
+        } else {
+          center_lock_enter_ticks = 0;
+        }
+      } else {
+        if (omega_abs_lpf <= kCenterLockExitRads) {
+          if (++center_lock_exit_ticks >= kCenterLockExitTicks) {
+            center_lock_active = false;
+            center_lock_enter_ticks = 0;
+          }
+        } else {
+          center_lock_exit_ticks = 0;
+        }
+      }
+
+      center_lock_weight = std::clamp(
+          center_lock_weight +
+              (center_lock_active ? kCenterLockRampStep : -kCenterLockRampStep),
+          0.0f, 1.0f);
+
+      auto wrap_pi_f = [](float a) -> float {
+        constexpr float kPi = 3.14159265358979323846f;
+        constexpr float kTwoPi = 2.0f * kPi;
+        a = std::fmod(a + kPi, kTwoPi);
+        if (a < 0.0f) a += kTwoPi;
+        return a - kPi;
+      };
+
+      // Leaving-plate phase > 0 means the front armor plate has rotated past
+      // center in the spin direction (for CW omega<0: nrm_y>0; CCW omega>0: nrm_y<0).
+      float phase_leaving = 0.0f;
+      if (vis.has_valid_target && vis.plates[0].is_valid() && omega_abs_lpf >= 1.5f) {
+        const float nrm_y = vis.plates[0].pnp_rot6d[1];
+        if (std::isfinite(nrm_y)) {
+          const float omega_sign = (omega_signed >= 0.0f) ? 1.0f : -1.0f;
+          phase_leaving = nrm_y * (-omega_sign);
+          if (phase_leaving > 0.15f) {
+            cmd.fire = false;
+          }
+        }
+      }
+
+      if (center_lock_weight > 0.0f) {
+        const float pc_x = out.est_pred[0] * 8.0f;
+        const float pc_y = out.est_pred[1] * 8.0f;
+        const float vc_x = out.est_pred[3] * 4.0f;
+        const float vc_y = out.est_pred[4] * 4.0f;
+        if (std::isfinite(pc_x) && std::isfinite(pc_y) &&
+            std::isfinite(vc_x) && std::isfinite(vc_y) && pc_x > 0.3f) {
+          const float dist_xy = std::hypot(pc_x, pc_y);
+          const float v_bullet =
+              (std::isfinite(state.v_prev_ms) && state.v_prev_ms > 10.0f)
+                  ? state.v_prev_ms
+                  : 23.5f;
+          const float t_lead =
+              std::clamp((dist_xy - 0.236f) / v_bullet, 0.02f, 0.40f) + 0.038f;
+          const float px_lead = pc_x + vc_x * t_lead;
+          const float py_lead = pc_y + vc_y * t_lead;
+          if (px_lead > 0.2f) {
+            const float max_step =
+                static_cast<float>(cfg.safety.action.max_cmd_step_deg.yaw) *
+                (3.14159265358979323846f / 180.0f);
+            const float dyaw_center =
+                std::clamp(std::atan2(py_lead, px_lead), -max_step, max_step);
+            const float yaw_cmd_center = wrap_pi_f(
+                state.yaw_imu_rad + dyaw_center +
+                static_cast<float>(cfg.tunables.aim_trim.yaw_bias_rad));
+            const float blend_delta = wrap_pi_f(yaw_cmd_center - cmd.yaw_cmd_rad);
+            cmd.yaw_cmd_rad =
+                wrap_pi_f(cmd.yaw_cmd_rad + center_lock_weight * blend_delta);
+            if (center_lock_weight > 0.5f) {
+              const float center_err_abs =
+                  std::abs(wrap_pi_f(state.yaw_imu_rad - yaw_cmd_center));
+              if (center_err_abs > 0.045f || phase_leaving > 0.10f) {
+                cmd.fire = false;
+              }
+            }
+          }
+        }
+      }
+    } else {
+      omega_lpf_initialized = false;
+      omega_abs_lpf = 0.0f;
+      center_lock_active = false;
+      center_lock_enter_ticks = 0;
+      center_lock_exit_ticks = 0;
+      center_lock_weight = 0.0f;
+    }
+
     uint16_t tx_fire_req_id = 0;
     if (cmd.fire) {
       ++fire_requests;
@@ -975,12 +1113,9 @@ int main(int argc, char** argv) {
         // small oscillations around the spin center (est_pred[6] = omega / 12).
         constexpr float kSpinFadeStartRads = 1.2f;
         constexpr float kSpinFadeEndRads = 3.0f;
-        constexpr float kFfLpfAlpha = 0.35f;
-        const float omega_abs = std::isfinite(out.est_pred[6])
-                                    ? (std::abs(out.est_pred[6]) * 12.0f)
-                                    : 0.0f;
+        constexpr float kFfLpfAlpha = 0.55f;
         const float spin_scale =
-            std::clamp((kSpinFadeEndRads - omega_abs) /
+            std::clamp((kSpinFadeEndRads - omega_abs_lpf) /
                            (kSpinFadeEndRads - kSpinFadeStartRads),
                        0.0f, 1.0f);
         const float target_yaw_ff = aux_ff.yaw_rate_ff_rads * spin_scale;
