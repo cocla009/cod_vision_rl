@@ -848,6 +848,10 @@ def save_v3_checkpoint(
                 "pitch_max_rad": getattr(policy, "pitch_max_rad", _BALLISTICS_CFG.pitch_max_rad),
                 "center_lock_lo_rads": getattr(policy, "center_lock_lo_rads", 0.0),
                 "center_lock_hi_rads": getattr(policy, "center_lock_hi_rads", 0.0),
+                "use_fire_delay_track": getattr(policy, "use_fire_delay_track", False),
+                "dt_fire_warm_s": getattr(policy, "dt_fire_warm_s", 0.032),
+                "dt_fire_cold_s": getattr(policy, "dt_fire_cold_s", 0.070),
+                "fire_warm_window_s": getattr(policy, "fire_warm_window_s", 0.120),
             }
         )
     torch.save({"v3_cfg": cfg, "state_dict": policy.state_dict(), "meta": meta}, str(ckpt_path))
@@ -933,7 +937,10 @@ def main() -> None:
     p.add_argument("--lr", type=float, default=1.0e-3)
     p.add_argument("--weight_decay", type=float, default=1.0e-4)
     p.add_argument("--aim_noise", type=float, default=0.04)
+    p.add_argument("--aim_noise_final", type=float, default=-1.0, help="Optional final aim_noise for linear annealing (<0 disables)")
     p.add_argument("--oracle_mix", type=float, default=0.20)
+    p.add_argument("--oracle_mix_final", type=float, default=-1.0, help="Optional final oracle_mix for linear annealing (<0 disables)")
+    p.add_argument("--keep_old_frac", type=float, default=0.30, help="Replay buffer fraction kept from previous rounds (0.0 for pure on-policy)")
     p.add_argument("--far_guard_frac", type=float, default=0.0, help="Optional approved 5.0-far_guard_hi fraction")
     p.add_argument("--far_guard_hi", type=float, default=7.5, help="Upper distance bound for far-guard sampling")
     p.add_argument("--resume", default="", help="Optional V3 .pt checkpoint to resume closed-loop DAgger fine-tuning")
@@ -945,6 +952,10 @@ def main() -> None:
     p.add_argument("--hyst_gain", type=float, default=-1.0, help="Optional override for plate-selection hyst_gain")
     p.add_argument("--center_lock_lo", type=float, default=0.0, help="High-spin center-lock ramp start |omega| (rad/s)")
     p.add_argument("--center_lock_hi", type=float, default=0.0, help="High-spin center-lock ramp end |omega| (rad/s)")
+    p.add_argument("--use_fire_delay_track", type=int, default=0, help="1=enable Real2Sim v2.2 in-graph cold/warm fire-delay tracker + decoupled fire timing")
+    p.add_argument("--dt_fire_warm_s", type=float, default=0.032, help="Warm burst fire delay (s) for decoupled fire timing")
+    p.add_argument("--dt_fire_cold_s", type=float, default=0.070, help="Cold first-shot fire delay (s) for decoupled fire timing")
+    p.add_argument("--fire_warm_window_s", type=float, default=0.120, help="Warm-to-cold fire window (s)")
     p.add_argument("--res_max_yaw_rad", type=float, default=-1.0, help="Optional override for ResidualHead yaw bound (rad; <0 keeps default 0.05/ckpt)")
     p.add_argument("--tau_target_nonspin_hps", type=float, default=15.0, help="Per-round best_tau selector NonSpHPS target (12.5 for Real2Sim v2)")
     p.add_argument("--tau_target_min_spin_hps", type=float, default=5.0, help="Per-round best_tau selector MinSpHPS target")
@@ -999,6 +1010,13 @@ def main() -> None:
             if args.center_lock_hi > args.center_lock_lo and args.center_lock_hi > 0.0:
                 policy.center_lock_lo_rads = float(args.center_lock_lo)
                 policy.center_lock_hi_rads = float(args.center_lock_hi)
+            if args.use_fire_delay_track:
+                policy.use_fire_delay_track = True
+                policy.dt_fire_warm_s = float(args.dt_fire_warm_s)
+                policy.dt_fire_cold_s = float(args.dt_fire_cold_s)
+                policy.fire_warm_window_s = float(args.fire_warm_window_s)
+                policy.fire_cache_dim = 1
+                policy.flat_hidden = policy.gru_flat_hidden + policy.vis_cache_dim + policy.fire_cache_dim
             if args.res_max_yaw_rad > 0.0:
                 policy.res_max_yaw_rad = float(args.res_max_yaw_rad)
             if args.use_ball_lead_loss:
@@ -1013,6 +1031,7 @@ def main() -> None:
             f"[V3 Resume] Loaded {args.resume} | fire_tau={float(policy.fire_tau.item()):.2f} | "
             f"ff_yaw={getattr(policy, 'dt_aim_ff_yaw', 0.0)*1000:.1f}ms ff_pitch={getattr(policy, 'dt_aim_ff_pitch', 0.0)*1000:.1f}ms | "
             f"v_nom={getattr(policy, 'v_bullet_nom', 24.5):.2f}m/s cl=[{getattr(policy, 'center_lock_lo_rads', 0.0):.1f},{getattr(policy, 'center_lock_hi_rads', 0.0):.1f}] "
+            f"fire_trk={int(getattr(policy, 'use_fire_delay_track', False))}({getattr(policy, 'dt_fire_warm_s', 0.032)*1000:.0f}/{getattr(policy, 'dt_fire_cold_s', 0.070)*1000:.0f}ms) "
             f"res_y={math.degrees(getattr(policy, 'res_max_yaw_rad', 0.05)):.2f}deg | "
             f"ball_e2e={int(getattr(policy, 'use_ball_lead_loss', False))} fire41={int(getattr(policy, 'use_fire_v41', False))} | "
             f"pitch=[{math.degrees(getattr(policy, 'pitch_min_rad', -0.1745)):.1f}, {math.degrees(getattr(policy, 'pitch_max_rad', 0.7854)):.1f}]deg",
@@ -1054,6 +1073,10 @@ def main() -> None:
             use_fire_v41=bool(args.use_fire_v41),
             head_dropout=float(args.head_dropout),
             dt_aim_ff=float(args.dt_aim_ff),
+            use_fire_delay_track=bool(args.use_fire_delay_track),
+            dt_fire_warm_s=float(args.dt_fire_warm_s),
+            dt_fire_cold_s=float(args.dt_fire_cold_s),
+            fire_warm_window_s=float(args.fire_warm_window_s),
         ).to(device)
     else:
         policy = V3PureNeural4PlatePolicy(
@@ -1116,9 +1139,25 @@ def main() -> None:
     history = []
 
     start_round = 1 if args.resume else 0
+    total_span = max(args.dagger_rounds - start_round, 1)
     for r in range(start_round, args.dagger_rounds + 1):
         t0 = time.time()
-        print(f"\n=== Round {r}/{args.dagger_rounds} ({'Oracle Cold-Start' if r == 0 else 'Closed-Loop DAgger'}) ===", flush=True)
+        frac_r = float(r - start_round) / float(total_span)
+        aim_noise_r = (
+            args.aim_noise + frac_r * (args.aim_noise_final - args.aim_noise)
+            if args.aim_noise_final >= 0.0
+            else args.aim_noise
+        )
+        oracle_mix_r = (
+            args.oracle_mix + frac_r * (args.oracle_mix_final - args.oracle_mix)
+            if args.oracle_mix_final >= 0.0
+            else args.oracle_mix
+        )
+        print(
+            f"\n=== Round {r}/{args.dagger_rounds} ({'Oracle Cold-Start' if r == 0 else 'Closed-Loop DAgger'}) "
+            f"| noise={aim_noise_r:.4f} oracle={oracle_mix_r:.3f} ===",
+            flush=True,
+        )
         new_ds = collect_trajectories(
             env,
             seq_len=args.seq_len,
@@ -1127,8 +1166,8 @@ def main() -> None:
             beta_lookahead=args.beta_lookahead,
             dt_slew=args.dt_slew,
             k_mc_fire=args.k_mc_fire,
-            oracle_mix=1.0 if r == 0 else args.oracle_mix,
-            aim_noise_std=args.aim_noise,
+            oracle_mix=1.0 if r == 0 else oracle_mix_r,
+            aim_noise_std=aim_noise_r,
             sharp_turn_frac=args.sharp_turn_frac,
             mode_switch_frac=args.mode_switch_frac,
             use_plate_hyst=bool(args.use_plate_hyst),
@@ -1157,7 +1196,7 @@ def main() -> None:
         elif replay_ds is None:
             replay_ds = new_ds
         else:
-            replay_ds = merge_replay(replay_ds, new_ds, keep_old_frac=0.30)
+            replay_ds = merge_replay(replay_ds, new_ds, keep_old_frac=float(args.keep_old_frac))
 
         ep_n = args.epochs_r0 if r == 0 else args.epochs_dagger
         if args.lr_round_decay > 0.0:

@@ -159,8 +159,46 @@ class InteractivePlayground:
         self.prev_act = np.zeros(3, dtype=np.float32)
         self.cooldown = 0
         self.space_trigger_timer = 0.0
-        self.v_prev = 24.5
-        self.fire_delay = 0.035
+        self.v_prev = float(0.5 * (self.ballistics.v_min + self.ballistics.v_max))
+        dr = self.train_cfg.get("domain_randomization", {})
+        if "fire_delay_cold_ms" in dr or "fire_delay_burst_ms" in dr:
+            self._dual_fire_delay = True
+            c_rng = dr.get("fire_delay_cold_ms", [70.0, 70.0])
+            b_rng = dr.get("fire_delay_burst_ms", [32.0, 32.0])
+            w_rng = dr.get("fire_warm_window_ms", [120.0, 120.0])
+            self.fire_delay_cold = 0.5 * (float(c_rng[0]) + float(c_rng[1])) * 1e-3
+            self.fire_delay_burst = 0.5 * (float(b_rng[0]) + float(b_rng[1])) * 1e-3
+            self.fire_warm_window = 0.5 * (float(w_rng[0]) + float(w_rng[1])) * 1e-3
+            self.fire_delay = self.fire_delay_burst
+        else:
+            self._dual_fire_delay = False
+            fd_rng = dr.get("fire_delay_ms", [35.0, 35.0])
+            self.fire_delay = 0.5 * (float(fd_rng[0]) + float(fd_rng[1])) * 1e-3
+            self.fire_delay_cold = self.fire_delay
+            self.fire_delay_burst = self.fire_delay
+            self.fire_warm_window = 0.12
+        self.time_since_last_fire_s = 10.0
+
+        # Real2Sim split-axis 1 ms action delay ring buffer (matches auto_aim_env.py)
+        self.act_buf_sub_len = 96
+        self.act_delay_sub_buf = np.zeros((self.act_buf_sub_len, 2), dtype=np.float32)
+        self.act_sub_ptr = 0
+        if "action_delay_yaw_ms" in dr or "action_delay_pitch_ms" in dr:
+            y_rng = dr.get("action_delay_yaw_ms", [0.0, 0.0])
+            p_rng = dr.get("action_delay_pitch_ms", [0.0, 0.0])
+            self.act_delay_yaw_sub = int(round(0.5 * (float(y_rng[0]) + float(y_rng[1]))))
+            self.act_delay_pitch_sub = int(round(0.5 * (float(p_rng[0]) + float(p_rng[1]))))
+        elif "action_delay_ms" in dr:
+            a_rng = dr.get("action_delay_ms", [0.0, 0.0])
+            d_sub = int(round(0.5 * (float(a_rng[0]) + float(a_rng[1]))))
+            self.act_delay_yaw_sub = d_sub
+            self.act_delay_pitch_sub = d_sub
+        else:
+            self.act_delay_yaw_sub = 0
+            self.act_delay_pitch_sub = 0
+        self.act_delay_yaw_sub = max(0, min(self.act_delay_yaw_sub, 80))
+        self.act_delay_pitch_sub = max(0, min(self.act_delay_pitch_sub, 80))
+
         self.k_drag = torch.tensor([self.ballistics.k_drag_nom])
         self.fire_flash_timer = 0.0
         self.hit_marker_timer = 0.0
@@ -378,9 +416,19 @@ class InteractivePlayground:
             wants_fire = (act[2] > 0.0)
 
         shot_queued = False
+        self.time_since_last_fire_s = min(self.time_since_last_fire_s + dt, 10.0)
         if self.cooldown == 0 and wants_fire:
-            v_shot = float(np.random.uniform(24.0, 25.0))
-            self.pending_shots.append([self.fire_delay, v_shot])
+            v_shot = float(np.random.uniform(self.ballistics.v_min, self.ballistics.v_max))
+            if self._dual_fire_delay:
+                fd_eff = (
+                    self.fire_delay_burst
+                    if self.time_since_last_fire_s <= self.fire_warm_window
+                    else self.fire_delay_cold
+                )
+            else:
+                fd_eff = self.fire_delay
+            self.pending_shots.append([fd_eff, v_shot])
+            self.time_since_last_fire_s = 0.0
             self.cooldown = 5  # 50ms -> hard <= 20 Hz!
             self.fire_flash_timer = 0.04
             shot_queued = True
@@ -412,13 +460,23 @@ class InteractivePlayground:
                 still_pending.append(item)
         self.pending_shots = still_pending
 
-        # 4. Step 1000 Hz DM4310 gimbal dynamics
-        self.gimbal.step_substeps(
-            yaw_des, pitch_des,
-            self.arena.ego_yaw, self.arena.ego_yaw_vel,
-            self.arena.ego_pitch_tilt, self.arena.ego_pitch_tilt_vel,
-            dt_sub=0.001, num_substeps=10,
-        )
+        # 4. Step 1000 Hz DM4310 gimbal dynamics with split-axis 1 ms action delay buffer
+        cur_y_cmd = float(yaw_des[0])
+        cur_p_cmd = float(pitch_des[0])
+        for _ in range(10):
+            self.act_delay_sub_buf[self.act_sub_ptr, 0] = cur_y_cmd
+            self.act_delay_sub_buf[self.act_sub_ptr, 1] = cur_p_cmd
+            idx_y = (self.act_sub_ptr - self.act_delay_yaw_sub) % self.act_buf_sub_len
+            idx_p = (self.act_sub_ptr - self.act_delay_pitch_sub) % self.act_buf_sub_len
+            y_delayed = torch.tensor([self.act_delay_sub_buf[idx_y, 0]], dtype=torch.float32, device=self.dev)
+            p_delayed = torch.tensor([self.act_delay_sub_buf[idx_p, 1]], dtype=torch.float32, device=self.dev)
+            self.act_sub_ptr = (self.act_sub_ptr + 1) % self.act_buf_sub_len
+            self.gimbal.step_substeps(
+                y_delayed, p_delayed,
+                self.arena.ego_yaw, self.arena.ego_yaw_vel,
+                self.arena.ego_pitch_tilt, self.arena.ego_pitch_tilt_vel,
+                dt_sub=0.001, num_substeps=1,
+            )
 
         # 5. Advance real 3D flying bullets (4 substeps per 10ms) and check collisions with 4 enemy armor plates!
         ap_w, an_w, _ = self.arena.predict_armors_at(torch.tensor([0.0]))

@@ -180,10 +180,10 @@ class MockBackend : public PolicyBackend {
   }
   bool is_loaded() const override { return loaded_; }
   bool infer(const std::array<float, 78>&,
-             const std::array<float, 685>&,
+             const std::array<float, real_policy::kHiddenDim>&,
              std::array<float, 3>& action_mean,
              std::array<float, 15>& est_pred,
-             std::array<float, 685>& h_out) override {
+             std::array<float, real_policy::kHiddenDim>& h_out) override {
     action_mean = {{0.02f, -0.01f, 0.1f}};
     est_pred.fill(0.0f);
     h_out.fill(0.05f);

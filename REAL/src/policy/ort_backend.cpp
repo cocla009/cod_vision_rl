@@ -18,10 +18,8 @@ namespace real_policy {
 namespace {
 
 constexpr int64_t kObsShape[2] = {1, kObsDim};
-constexpr int64_t kHiddenInputShape[3] = {1, 1, kHiddenDim};
 constexpr int64_t kActionShape[2] = {1, kActionDim};
 constexpr int64_t kEstShape[2] = {1, kEstPredDim};
-constexpr int64_t kHiddenOutputShape[3] = {1, 1, kHiddenDim};
 constexpr int64_t kAuxFfShape[2] = {1, kAuxFfDim};
 
 constexpr const char* kObsName = "obs";
@@ -58,6 +56,7 @@ struct OnnxRuntimeBackend::Impl {
   std::unique_ptr<Ort::Session> session;
   bool loaded = false;
   bool has_aux_ff = false;
+  int64_t hidden_dim = kHiddenDim;
 
   // Preallocated buffers bound to Ort::Value each call; no heap allocation in
   // the hot inference path.
@@ -69,16 +68,19 @@ struct OnnxRuntimeBackend::Impl {
   std::array<float, kAuxFfDim> aux_ff_buf{};
 
   bool run_once() {
+    const int64_t h_shape[3] = {1, 1, hidden_dim};
+    const std::size_t h_elems = static_cast<std::size_t>(hidden_dim);
+    h_out_buf.fill(0.0f);
     Ort::Value input_tensors[2] = {
         Ort::Value::CreateTensor<float>(memory_info, obs_buf.data(), obs_buf.size(), kObsShape, 2),
-        Ort::Value::CreateTensor<float>(memory_info, h_in_buf.data(), h_in_buf.size(), kHiddenInputShape, 3),
+        Ort::Value::CreateTensor<float>(memory_info, h_in_buf.data(), h_elems, h_shape, 3),
     };
     static const char* const kInputNames[2] = {kObsName, kHiddenInputName};
     if (has_aux_ff) {
       Ort::Value output_tensors[4] = {
           Ort::Value::CreateTensor<float>(memory_info, action_buf.data(), action_buf.size(), kActionShape, 2),
           Ort::Value::CreateTensor<float>(memory_info, est_buf.data(), est_buf.size(), kEstShape, 2),
-          Ort::Value::CreateTensor<float>(memory_info, h_out_buf.data(), h_out_buf.size(), kHiddenOutputShape, 3),
+          Ort::Value::CreateTensor<float>(memory_info, h_out_buf.data(), h_elems, h_shape, 3),
           Ort::Value::CreateTensor<float>(memory_info, aux_ff_buf.data(), aux_ff_buf.size(), kAuxFfShape, 2),
       };
       static const char* const kOutputNames4[4] = {
@@ -89,7 +91,7 @@ struct OnnxRuntimeBackend::Impl {
       Ort::Value output_tensors[3] = {
           Ort::Value::CreateTensor<float>(memory_info, action_buf.data(), action_buf.size(), kActionShape, 2),
           Ort::Value::CreateTensor<float>(memory_info, est_buf.data(), est_buf.size(), kEstShape, 2),
-          Ort::Value::CreateTensor<float>(memory_info, h_out_buf.data(), h_out_buf.size(), kHiddenOutputShape, 3),
+          Ort::Value::CreateTensor<float>(memory_info, h_out_buf.data(), h_elems, h_shape, 3),
       };
       static const char* const kOutputNames3[3] = {kActionName, kEstName, kHiddenOutputName};
       session->Run(Ort::RunOptions{nullptr}, kInputNames, input_tensors, 2,
@@ -141,6 +143,7 @@ bool OnnxRuntimeBackend::load(const real_aim::CalibConfig& config, std::string* 
     Ort::AllocatorWithDefaultOptions allocator;
     bool seen_obs = false;
     bool seen_h_in = false;
+    int64_t detected_h_dim = 0;
     for (std::size_t i = 0; i < n_inputs; ++i) {
       auto name_alloc = session->GetInputNameAllocated(i, allocator);
       const std::string name = name_alloc.get();
@@ -158,10 +161,12 @@ bool OnnxRuntimeBackend::load(const real_aim::CalibConfig& config, std::string* 
         }
         seen_obs = true;
       } else if (name == kHiddenInputName) {
-        if (!shape_matches(shape, kHiddenInputShape)) {
+        if (shape.size() != 3 || shape[0] != 1 || shape[1] != 1 ||
+            shape[2] <= 0 || shape[2] > kHiddenDim) {
           if (error_msg) *error_msg = "input h_in shape mismatch: " + shape_to_string(shape);
           return false;
         }
+        detected_h_dim = shape[2];
         seen_h_in = true;
       } else {
         if (error_msg) *error_msg = "unexpected model input: " + name;
@@ -200,7 +205,8 @@ bool OnnxRuntimeBackend::load(const real_aim::CalibConfig& config, std::string* 
         }
         seen_est = true;
       } else if (name == kHiddenOutputName) {
-        if (!shape_matches(shape, kHiddenOutputShape)) {
+        const int64_t expected_h_out[3] = {1, 1, detected_h_dim};
+        if (!shape_matches(shape, expected_h_out)) {
           if (error_msg) *error_msg = "output h_out shape mismatch: " + shape_to_string(shape);
           return false;
         }
@@ -227,6 +233,7 @@ bool OnnxRuntimeBackend::load(const real_aim::CalibConfig& config, std::string* 
 
     impl_->session = std::move(session);
     impl_->has_aux_ff = seen_aux_ff;
+    impl_->hidden_dim = detected_h_dim;
 
     // 10 warmup iterations with zero inputs.
     impl_->obs_buf.fill(0.0f);

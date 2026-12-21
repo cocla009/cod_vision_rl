@@ -50,10 +50,11 @@ class OnnxPolicy:
         obs_np = obs.detach().cpu().numpy().astype(np.float32)
         acts, ests, h_outs = [], [], []
         for i in range(obs_np.shape[0]):
-            act, est, h_out = self.sess.run(
+            outs = self.sess.run(
                 None,
                 {"obs": obs_np[i : i + 1], "h_in": h[:, i : i + 1, :]},
             )
+            act, est, h_out = outs[0], outs[1], outs[2]
             acts.append(act)
             ests.append(est)
             h_outs.append(h_out)

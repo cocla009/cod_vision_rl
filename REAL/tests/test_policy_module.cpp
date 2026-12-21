@@ -87,10 +87,10 @@ class MockPolicyBackend : public PolicyBackend {
   bool is_loaded() const override { return loaded; }
 
   bool infer(const std::array<float, 78>& obs,
-             const std::array<float, 685>& h_in,
+             const std::array<float, real_policy::kHiddenDim>& h_in,
              std::array<float, 3>& action_mean,
              std::array<float, 15>& est_pred,
-             std::array<float, 685>& h_out) override {
+             std::array<float, real_policy::kHiddenDim>& h_out) override {
     ++infer_calls;
     last_obs = obs;
     last_h_in = h_in;
@@ -116,10 +116,10 @@ class MockPolicyBackend : public PolicyBackend {
   bool has_aux_ff() const override { return provide_aux; }
 
   bool infer_with_aux(const std::array<float, 78>& obs,
-                      const std::array<float, 685>& h_in,
+                      const std::array<float, real_policy::kHiddenDim>& h_in,
                       std::array<float, 3>& action_mean,
                       std::array<float, 15>& est_pred,
-                      std::array<float, 685>& h_out,
+                      std::array<float, real_policy::kHiddenDim>& h_out,
                       std::array<float, 4>& aux_ff,
                       bool& aux_valid) override {
     const bool ok = infer(obs, h_in, action_mean, est_pred, h_out);
@@ -136,7 +136,7 @@ class MockPolicyBackend : public PolicyBackend {
   bool provide_aux = false;
   std::array<float, 4> next_aux_ff{{0.0f, 0.0f, 0.0f, 0.0f}};
   std::array<float, 78> last_obs{};
-  std::array<float, 685> last_h_in{};
+  std::array<float, real_policy::kHiddenDim> last_h_in{};
 };
 
 bool test_obs_assembly(const CalibConfig& base) {
@@ -928,12 +928,12 @@ bool test_real_onnx(const CalibConfig& base) {
   obs[73] = 1.0f;    // fire_ready
   obs[71] = 1.0f;    // cos(yaw_enc)
   obs[68] = 0.981f;  // accel z
-  std::array<float, 685> h{};
+  std::array<float, real_policy::kHiddenDim> h{};
   h.fill(0.0f);
   std::array<float, 3> action{};
   std::array<float, 15> est{};
-  std::array<float, 685> h_out{};
-  std::array<float, 685> prev_h{};
+  std::array<float, real_policy::kHiddenDim> h_out{};
+  std::array<float, real_policy::kHiddenDim> prev_h{};
   prev_h.fill(0.0f);
 
   constexpr int kIters = 200;
@@ -998,11 +998,11 @@ bool test_real_onnx(const CalibConfig& base) {
     obs0[68] = 0.981f;
     obs0[71] = 1.0f;
     obs0[73] = 1.0f;
-    std::array<float, 685> h0{};
+    std::array<float, real_policy::kHiddenDim> h0{};
     h0.fill(0.0f);
     std::array<float, 3> a3{}, a4{};
     std::array<float, 15> e3{}, e4{};
-    std::array<float, 685> ho3{}, ho4{};
+    std::array<float, real_policy::kHiddenDim> ho3{}, ho4{};
     std::array<float, 4> aux_ff{};
     bool aux_valid = false;
     CHECK(backend.infer(obs0, h0, a3, e3, ho3));

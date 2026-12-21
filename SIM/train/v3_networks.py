@@ -443,6 +443,38 @@ def _solve_4plate_ballistics_single_ff(
     }
 
 
+def compute_fire_warm_sequence(
+    obs_seq: torch.Tensor,
+    warm_rem_in: torch.Tensor,
+    fire_warm_window_s: float = 0.120,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Zero-parameter ONNX-native causal tracker for dual-state cold/warm fire delay.
+    Tracks remaining warm window time (s) initialized to 0.0 (= COLD at episode start / reset).
+    Detects executed shots identically in SIM and REAL via obs[..., 74] > 0.70 (cooldown >= 4).
+
+    Args:
+      obs_seq:     [T, B, 78]
+      warm_rem_in: [1, B, 1] remaining warm window (s)
+    Returns:
+      is_warm_seq:  [T, B] float32 (1.0 = warm burst delay, 0.0 = cold first-shot delay)
+      warm_rem_out: [1, B, 1] updated remaining warm window (s)
+    """
+    T = obs_seq.shape[0]
+    w_rem = warm_rem_in[0]  # [B, 1]
+    cd_all = obs_seq[..., 74:75]  # [T, B, 1]
+    w_win = float(max(fire_warm_window_s, 0.01))
+    w_reset = torch.full_like(w_rem, w_win)
+    is_warm_list = []
+    for t in range(T):
+        just_fired = cd_all[t] > 0.70
+        w_dec = torch.clamp(w_rem - 0.01, min=0.0)
+        w_rem = torch.where(just_fired, w_reset, w_dec)
+        is_warm_list.append((w_rem > 1e-4).to(obs_seq.dtype).squeeze(-1))
+    is_warm_seq = torch.stack(is_warm_list, dim=0)  # [T, B]
+    return is_warm_seq, w_rem.unsqueeze(0)
+
+
 def differentiable_4plate_ballistics(
     state: dict[str, torch.Tensor],
     elev_cur: torch.Tensor,
@@ -463,6 +495,8 @@ def differentiable_4plate_ballistics(
     pitch_max_rad: float = _BALLISTICS_CFG.pitch_max_rad,
     center_lock_lo_rads: float = 0.0,
     center_lock_hi_rads: float = 0.0,
+    dt_fire_est: torch.Tensor | None = None,
+    gyro_z_L: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """
     Zero-parameter ONNX-native 4-step iterative air-drag ballistic solver for all 4 plates in L(t).
@@ -657,6 +691,37 @@ def differentiable_4plate_ballistics(
         yaw_rate_center = (pc_x * state["v_rel"][..., 1] - pc_y * state["v_rel"][..., 0]) / den_c
         yaw_rate_ff = (1.0 - w_cl) * yaw_rate_ff + w_cl * yaw_rate_center
 
+    # Optional decoupled fire-timing evaluation at true projectile impact time (tof + dt_fire_est).
+    # Decouples gimbal-slew feedforward (ff_yaw, e.g. 72ms for Move) from actual bullet exit delay
+    # (dt_fire_est: 32ms warm / 70ms cold), giving FireProbHead exact zero-crossing plate alignment
+    # under high-speed center-lock spin AND cold-start first shots.
+    if dt_fire_est is not None:
+        t_imp_4 = tof + dt_fire_est.unsqueeze(-1)
+        pos_f4, norm_f4, _ = predict_4plates_in_level_frame(
+            state, t_imp_4, dt_acc_max=dt_acc_max, use_singer_acc=use_singer_acc, tau_singer=tau_singer
+        )
+        hf_4 = torch.clamp(torch.sqrt(pos_f4[..., 0] ** 2 + pos_f4[..., 1] ** 2 + 1e-10), min=0.15)
+        dz_f4 = pos_f4[..., 2] + 0.5 * GRAVITY_MS2 * tof * tof
+        raw_dy_f4 = torch.atan2(pos_f4[..., 1], pos_f4[..., 0])
+        if gyro_z_L is not None:
+            raw_dy_f4 = raw_dy_f4 - (gyro_z_L * dt_fire_est).unsqueeze(-1)
+        dyaw_fire_4 = torch.atan2(torch.sin(raw_dy_f4), torch.cos(raw_dy_f4))
+        dpitch_fire_4 = torch.clamp(torch.atan2(dz_f4, hf_4), pitch_min_rad, pitch_max_rad) - elev_cur.unsqueeze(-1)
+        pf_norm = torch.clamp(torch.linalg.norm(pos_f4, dim=-1, keepdim=True), min=1e-6)
+        cos_fire_4 = (-(pos_f4 / pf_norm) * norm_f4).sum(dim=-1)
+        valid_f4 = cos_fire_4 > _BALLISTICS_CFG.cos_inc_65
+        fire_ang_4 = torch.sqrt(dyaw_fire_4 * dyaw_fire_4 + dpitch_fire_4 * dpitch_fire_4 + 1e-10)
+        fire_cost_4 = fire_ang_4 + torch.where(valid_f4, torch.zeros_like(fire_ang_4), torch.full_like(fire_ang_4, 10.0))
+        fire_best_idx = torch.argmin(fire_cost_4, dim=-1)
+        fire_mask = (fire_best_idx.unsqueeze(-1) == idx_grid).to(dyaw_4.dtype)
+        fire_plate_dyaw = (fire_mask * dyaw_fire_4).sum(dim=-1)
+        fire_plate_dpitch = (fire_mask * dpitch_fire_4).sum(dim=-1)
+        fire_plate_cos = (fire_mask * cos_fire_4).sum(dim=-1)
+    else:
+        fire_plate_dyaw = best_plate_dyaw
+        fire_plate_dpitch = best_dpitch
+        fire_plate_cos = best_cos
+
     return {
         "dyaw_4": dyaw_4,
         "dpitch_4": dpitch_4,
@@ -667,6 +732,9 @@ def differentiable_4plate_ballistics(
         "best_idx": best_idx,
         "best_dyaw": best_dyaw,
         "best_plate_dyaw": best_plate_dyaw,
+        "fire_plate_dyaw": fire_plate_dyaw,
+        "fire_plate_dpitch": fire_plate_dpitch,
+        "fire_plate_cos": fire_plate_cos,
         "best_dpitch": best_dpitch,
         "best_cos": best_cos,
         "best_tof": best_tof,
@@ -1493,6 +1561,10 @@ class V3NeuralPhysicsPolicy(nn.Module):
         pitch_max_rad: float = _BALLISTICS_CFG.pitch_max_rad,
         center_lock_lo_rads: float = 0.0,
         center_lock_hi_rads: float = 0.0,
+        use_fire_delay_track: bool = False,
+        dt_fire_warm_s: float = 0.032,
+        dt_fire_cold_s: float = 0.070,
+        fire_warm_window_s: float = 0.120,
     ) -> None:
         super().__init__()
         self.model_type = "model_a_neural_physics"
@@ -1542,6 +1614,11 @@ class V3NeuralPhysicsPolicy(nn.Module):
         self.pitch_max_rad = float(_BALLISTICS_CFG.pitch_max_rad if pitch_max_rad is None else pitch_max_rad)
         self.center_lock_lo_rads = float(max(0.0, center_lock_lo_rads))
         self.center_lock_hi_rads = float(max(0.0, center_lock_hi_rads))
+        self.use_fire_delay_track = bool(use_fire_delay_track)
+        self.dt_fire_warm_s = float(max(0.005, dt_fire_warm_s))
+        self.dt_fire_cold_s = float(max(0.005, dt_fire_cold_s))
+        self.fire_warm_window_s = float(max(0.01, fire_warm_window_s))
+        self.fire_cache_dim = 1 if self.use_fire_delay_track else 0
 
         if self.use_v4_causal:
             if self.use_kalman_prior:
@@ -1602,7 +1679,7 @@ class V3NeuralPhysicsPolicy(nn.Module):
         )
         self.gru = ExplicitMultiLayerGRU(embed_dim, hidden_size=self.gru_hidden, num_layers=self.num_layers)
         self.gru_flat_hidden = self.gru.flat_hidden
-        self.flat_hidden = self.gru_flat_hidden + self.vis_cache_dim
+        self.flat_hidden = self.gru_flat_hidden + self.vis_cache_dim + self.fire_cache_dim
 
         # 1. Continuous 19-dim physical state head (16 state + 3 dedicated dropout dead-reckoning p_c_free)
         st_h1 = max(256, self.gru_hidden)
@@ -1685,7 +1762,13 @@ class V3NeuralPhysicsPolicy(nn.Module):
                 out["vis_diff"] = vis_f
                 out["p1_L"] = p1_L
                 out["n1_L"] = n1_L
+            if self.use_fire_delay_track:
+                w_zero = torch.zeros((1, B, 1), device=obs_f.device, dtype=torch.float32)
+                is_warm_seq, _ = compute_fire_warm_sequence(obs_f, w_zero, self.fire_warm_window_s)
+                out["is_warm"] = is_warm_seq
             else:
+                pass
+            if not self.use_v4_causal:
                 if self.use_level_geo:
                     out["geo"] = build_level_geo_features(
                         obs_f,
@@ -1744,8 +1827,15 @@ class V3NeuralPhysicsPolicy(nn.Module):
                     if self.vis_cache_dim > 0
                     else None
                 )
+                if self.use_fire_delay_track:
+                    is_warm_seq = precomp["is_warm"].float()
+                    fire_cache_out = torch.zeros((1, obs_f.shape[1], 1), device=obs_f.device, dtype=torch.float32)
+                else:
+                    is_warm_seq = None
+                    fire_cache_out = None
             elif self.use_v4_causal:
-                cache_in = h_in[..., self.gru_flat_hidden : self.flat_hidden].float()
+                vis_end = self.gru_flat_hidden + self.vis_cache_dim
+                cache_in = h_in[..., self.gru_flat_hidden : vis_end].float()
                 geo_f, vis_diff, p1_L, n1_L, cache_out = compute_v4_causal_sequence(
                     obs_f,
                     R_LB,
@@ -1765,6 +1855,14 @@ class V3NeuralPhysicsPolicy(nn.Module):
                 if self.use_level_geo:
                     in_parts.append(geo_f)
                 in_parts.append(vis_diff)
+                if self.use_fire_delay_track:
+                    fire_cache_in = h_in[..., vis_end : self.flat_hidden].float()
+                    is_warm_seq, fire_cache_out = compute_fire_warm_sequence(
+                        obs_f, fire_cache_in, self.fire_warm_window_s
+                    )
+                else:
+                    is_warm_seq = None
+                    fire_cache_out = None
             else:
                 if self.use_level_geo:
                     in_parts.append(
@@ -1776,8 +1874,9 @@ class V3NeuralPhysicsPolicy(nn.Module):
                             include_dual_geom=self.use_dual_geom,
                         )
                     )
+                vis_end = self.gru_flat_hidden + self.vis_cache_dim
                 if self.use_vis_diff:
-                    cache_in = h_in[..., self.gru_flat_hidden : self.flat_hidden].float()
+                    cache_in = h_in[..., self.gru_flat_hidden : vis_end].float()
                     vis_diff, cache_out = compute_vis_diff_sequence(
                         obs_f,
                         R_LB,
@@ -1790,6 +1889,14 @@ class V3NeuralPhysicsPolicy(nn.Module):
                     in_parts.append(vis_diff)
                 else:
                     cache_out = None
+                if self.use_fire_delay_track:
+                    fire_cache_in = h_in[..., vis_end : self.flat_hidden].float()
+                    is_warm_seq, fire_cache_out = compute_fire_warm_sequence(
+                        obs_f, fire_cache_in, self.fire_warm_window_s
+                    )
+                else:
+                    is_warm_seq = None
+                    fire_cache_out = None
                 p1_c = obs_f[..., 8:11] * 8.0 + self.cam_off
                 n1_c = obs_f[..., 11:14]
                 p1_L = torch.einsum("...ij,...j->...i", R_LB, p1_c)
@@ -1800,7 +1907,12 @@ class V3NeuralPhysicsPolicy(nn.Module):
         # Neural temporal backbone (runs in BF16 when autocast is enabled!)
         emb = self.obs_embed(x_in)
         feat, h_gru_out = self.gru(emb, h_gru_in)
-        h_out = torch.cat([h_gru_out.float(), cache_out], dim=-1) if cache_out is not None else h_gru_out.float()
+        h_out_parts = [h_gru_out.float()]
+        if cache_out is not None:
+            h_out_parts.append(cache_out)
+        if fire_cache_out is not None:
+            h_out_parts.append(fire_cache_out)
+        h_out = torch.cat(h_out_parts, dim=-1) if len(h_out_parts) > 1 else h_out_parts[0]
 
         state_raw = self.state_head(torch.cat([feat, x_in], dim=-1))
 
@@ -1820,6 +1932,15 @@ class V3NeuralPhysicsPolicy(nn.Module):
                 n1_horiz=n1_horiz,
                 use_geom_anchor=self.use_geom_anchor,
             )
+            gyro_L_full_ball = torch.einsum("...ij,...j->...i", R_LB, obs_f[..., 63:66] * 5.0)
+            if self.use_fire_delay_track and is_warm_seq is not None:
+                dt_fire_est = torch.where(
+                    is_warm_seq > 0.5,
+                    torch.full_like(is_warm_seq, self.dt_fire_warm_s),
+                    torch.full_like(is_warm_seq, self.dt_fire_cold_s),
+                )
+            else:
+                dt_fire_est = None
             ball = differentiable_4plate_ballistics(
                 state,
                 elev_cur,
@@ -1840,6 +1961,8 @@ class V3NeuralPhysicsPolicy(nn.Module):
                 pitch_max_rad=self.pitch_max_rad,
                 center_lock_lo_rads=getattr(self, "center_lock_lo_rads", 0.0),
                 center_lock_hi_rads=getattr(self, "center_lock_hi_rads", 0.0),
+                dt_fire_est=dt_fire_est,
+                gyro_z_L=gyro_L_full_ball[..., 2] if dt_fire_est is not None else None,
             )
 
             # Compact 4-plate & selected-plate feature vectors
@@ -1911,14 +2034,19 @@ class V3NeuralPhysicsPolicy(nn.Module):
                 th_h_hat = torch.clamp(0.125 / d_safe, min=0.02)
                 p_xy2 = torch.clamp(p_c_d[..., 0] * p_c_d[..., 0] + p_c_d[..., 1] * p_c_d[..., 1], min=0.16)
                 los_yaw_rate = (p_c_d[..., 0] * v_rel_d[..., 1] - p_c_d[..., 1] * v_rel_d[..., 0]) / p_xy2
-                # Use pre-center-lock best_plate_dyaw so FireProbHead always sees true
-                # angular error to the incoming armor plate (bit-identical when center_lock is off,
-                # and avoids the center-lock blind spot where final_dyaw -> 0 between plates).
-                fire_plate_dyaw = ball["best_plate_dyaw"].detach() + res_yaw
+                # When use_fire_delay_track is enabled, feed exact decoupled impact-time
+                # plate alignment (t + dt_fire_est + tof, automatically switching warm/cold).
+                # Otherwise use pre-center-lock best_plate_dyaw + res_yaw.
+                if self.use_fire_delay_track:
+                    fire_plate_dyaw = ball["fire_plate_dyaw"].detach()
+                    fire_plate_dpitch = ball["fire_plate_dpitch"].detach()
+                else:
+                    fire_plate_dyaw = ball["best_plate_dyaw"].detach() + res_yaw
+                    fire_plate_dpitch = final_dpitch.detach()
                 fire_v41_extra = torch.stack(
                     [
                         torch.clamp(fire_plate_dyaw.detach() / th_w_hat, min=-4.0, max=4.0),
-                        torch.clamp(final_dpitch.detach() / th_h_hat, min=-4.0, max=4.0),
+                        torch.clamp(fire_plate_dpitch.detach() / th_h_hat, min=-4.0, max=4.0),
                         torch.clamp(d_hat / 5.0, min=0.0, max=2.0),
                         torch.clamp((gyro_z_L - los_yaw_rate) / 6.0, min=-2.0, max=2.0),
                         torch.clamp(gyro_L_full[..., 1] / 4.0, min=-2.0, max=2.0),

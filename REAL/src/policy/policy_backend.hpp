@@ -8,7 +8,9 @@
 namespace real_policy {
 
 constexpr int kObsDim = 78;
-constexpr int kHiddenDim = 685;
+// Buffer capacity for flat recurrent hidden state (supports legacy 685-dim V4.1
+// and 686-dim Real2Sim v2.2 with in-graph dt_since_fire cold/warm fire tracker).
+constexpr int kHiddenDim = 686;
 constexpr int kActionDim = 3;
 constexpr int kEstPredDim = 15;
 constexpr int kAuxFfDim = 4;  // [yaw_rate_ff, pitch_rate_ff, best_idx, has_valid_face]

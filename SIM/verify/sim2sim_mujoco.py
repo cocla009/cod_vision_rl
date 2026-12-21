@@ -57,7 +57,8 @@ class PolicyRunner:
     def step(self, obs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         obs_in = obs.astype(np.float32).reshape(1, self.obs_dim)
         if self.use_onnx:
-            act, est, h_out = self.sess.run(None, {"obs": obs_in, "h_in": self.h})
+            outs = self.sess.run(None, {"obs": obs_in, "h_in": self.h})
+            act, est, h_out = outs[0], outs[1], outs[2]
             self.h = h_out
             return act[0], est[0]
         with torch.no_grad():

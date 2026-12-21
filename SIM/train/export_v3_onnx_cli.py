@@ -150,6 +150,12 @@ def apply_overrides(policy: V3NeuralPhysicsPolicy | V3PureNeural4PlatePolicy, ar
         policy.center_lock_lo_rads = float(max(0.0, args.center_lock_lo))
     if args.center_lock_hi is not None:
         policy.center_lock_hi_rads = float(max(0.0, args.center_lock_hi))
+    if args.dt_fire_warm_ms is not None:
+        policy.dt_fire_warm_s = float(max(0.005, args.dt_fire_warm_ms / 1000.0))
+    if args.dt_fire_cold_ms is not None:
+        policy.dt_fire_cold_s = float(max(0.005, args.dt_fire_cold_ms / 1000.0))
+    if args.fire_warm_window_ms is not None:
+        policy.fire_warm_window_s = float(max(0.01, args.fire_warm_window_ms / 1000.0))
     if not policy.pitch_min_rad < policy.pitch_max_rad:
         raise ValueError(
             f"pitch limits invalid: min={policy.pitch_min_rad:.6f} rad >= max={policy.pitch_max_rad:.6f} rad"
@@ -385,6 +391,12 @@ def dump_baked_yaml(path: str | Path, policy: V3NeuralPhysicsPolicy) -> dict:
     cl_hi = float(getattr(policy, "center_lock_hi_rads", 0.0))
     if cl_hi > cl_lo and cl_hi > 0.0:
         baked["center_lock_rads"] = [round(cl_lo, 4), round(cl_hi, 4)]
+    if bool(getattr(policy, "use_fire_delay_track", False)):
+        baked["fire_delay_track_ms"] = {
+            "warm": round(float(getattr(policy, "dt_fire_warm_s", 0.032)) * 1000.0, 3),
+            "cold": round(float(getattr(policy, "dt_fire_cold_s", 0.070)) * 1000.0, 3),
+            "warm_window": round(float(getattr(policy, "fire_warm_window_s", 0.120)) * 1000.0, 3),
+        }
 
     out_path = Path(path)
     if out_path.parent and str(out_path.parent) != "":
@@ -417,6 +429,9 @@ def compute_final_effective_scalars(policy: V3NeuralPhysicsPolicy | V3PureNeural
                 "pitch_max_deg": math.degrees(float(policy.pitch_max_rad)),
                 "center_lock_lo_rads": float(getattr(policy, "center_lock_lo_rads", 0.0)),
                 "center_lock_hi_rads": float(getattr(policy, "center_lock_hi_rads", 0.0)),
+                "use_fire_delay_track": float(int(bool(getattr(policy, "use_fire_delay_track", False)))),
+                "dt_fire_warm_ms": float(getattr(policy, "dt_fire_warm_s", 0.032)) * 1000.0,
+                "dt_fire_cold_ms": float(getattr(policy, "dt_fire_cold_s", 0.070)) * 1000.0,
             }
         )
     return out
@@ -476,6 +491,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pitch-max-deg", type=float, default=None, help="Pitch hard upper limit (deg)")
     p.add_argument("--center-lock-lo", type=float, default=None, help="ONNX-native high-spin center-lock start |omega| (rad/s)")
     p.add_argument("--center-lock-hi", type=float, default=None, help="ONNX-native high-spin center-lock end |omega| (rad/s)")
+    p.add_argument("--dt-fire-warm-ms", type=float, default=None, help="Warm burst fire delay (ms) for v2.2 decoupled fire timing")
+    p.add_argument("--dt-fire-cold-ms", type=float, default=None, help="Cold first-shot fire delay (ms) for v2.2 decoupled fire timing")
+    p.add_argument("--fire-warm-window-ms", type=float, default=None, help="Warm-to-cold fire window (ms)")
     p.add_argument("--fire-tau", type=float, default=None, help="Fire head tau_near")
     p.add_argument("--fire-tau-d0", type=float, default=None, help="Fire head distance pivot d0 (m)")
     p.add_argument("--fire-tau-slope", type=float, default=None, help="Fire head distance slope")
