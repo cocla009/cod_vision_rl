@@ -139,29 +139,25 @@ export PYTHONPATH="${SIM_DIR}:${PYTHONPATH:-}"
   --use_bf16 1 --gpu_resident "${GPU_RESIDENT}" --precompute_causal 1 \
   --seed 1024 --device cuda 2>&1 | tee -a "${OUT_BASE}/train.log"
 
-# ==================== Export Dual Deployment ONNX + 1kHz Diagnostics ====================
+# ==================== Export Deployment ONNX + 1kHz Diagnostics ====================
 for TAU in 0.60 0.65 0.70; do
   TAG="${TAU/./}"
-  "${PYTHON_BIN}" -u -m deploy.export_v3_onnx_cli \
+  ONNX_OUT="${OUT_BASE}/v3_real2sim_v23_ff72_22_cl35_50_tau${TAG}_aux.onnx"
+  "${PYTHON_BIN}" -u -m train.export_v3_onnx_cli \
     --ckpt "${OUT_B}/v3_final.pt" \
-    --out "${OUT_BASE}/v3_real2sim_v23_ff72_22_cl35_50_tau${TAG}_aux.onnx" \
-    --fire_tau "${TAU}" \
-    --fire_tau_d0 3.2 --fire_tau_slope 0.025 --fire_tau_min 0.55 --fire_tau_spin_boost 0.01 \
-    --dt_aim_ff_yaw 0.072 --dt_aim_ff_pitch 0.022 \
-    --v_bullet_nom 23.5 --slow_w_max 1.2 --hyst_gain 0.12 \
-    --center_lock_lo 3.5 --center_lock_hi 5.0 \
-    --center_lock_v_deadband 0.75 --center_lock_no_acc 1 \
-    --use_fire_delay_track 1 --dt_fire_warm_s 0.060 --dt_fire_cold_s 0.075 --fire_warm_window_s 0.120 \
-    --pitch_min_deg -24.0 --pitch_max_deg 28.0 \
-    --with_aux 1 2>&1 | tee -a "${OUT_BASE}/train.log"
+    --out "${ONNX_OUT}" \
+    --fire-tau "${TAU}" --fire-tau-slope 0.025 --fire-tau-min 0.55 \
+    --center-lock-v-deadband 0.75 --center-lock-no-acc \
+    --dt-fire-warm-ms 60.0 --dt-fire-cold-ms 75.0 --fire-warm-window-ms 120.0 \
+    --dump-baked-yaml "${OUT_BASE}/baked_scalars_v23_tau${TAG}_aux.yaml" \
+    --export-aux --parity-steps 10 2>&1 | tee -a "${OUT_BASE}/train.log"
 done
 
-"${PYTHON_BIN}" -u -m verify.eval_real2sim_diag \
-  --ckpt "${OUT_B}/v3_final.pt" \
+"${PYTHON_BIN}" -u verify/eval_real2sim_diag.py \
+  --onnx "${OUT_BASE}/v3_real2sim_v23_ff72_22_cl35_50_tau065_aux.onnx" \
   --robot_cfg configs/robot_config_real2sim_20261220.yaml \
   --train_cfg configs/train_config_real2sim_20261220.yaml \
-  --fire_tau 0.65 \
-  --episodes 32 --dist_lo 0.5 --dist_hi 5.0 --dr_scale 1.0 \
-  --device cuda 2>&1 | tee -a "${OUT_BASE}/train.log"
+  --ep-sec 3.0 \
+  --out_json "${OUT_BASE}/real2sim_diag.json" 2>&1 | tee -a "${OUT_BASE}/train.log"
 
 echo "[v2.3 Cloud] ALL DONE! Artifacts in ${OUT_BASE}"
