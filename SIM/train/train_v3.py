@@ -117,6 +117,7 @@ def collect_trajectories(
     v_bullet_nom: float = _BALLISTICS_CFG.v_bullet_nom,
     center_lock_lo_rads: float = 0.0,
     center_lock_hi_rads: float = 0.0,
+    leaving_angle_deg: float = 0.0,
 ) -> dict[str, torch.Tensor]:
     """
     Collect full unbroken trajectories of shape [T, N_total, ...] stored on CPU RAM.
@@ -260,6 +261,7 @@ def collect_trajectories(
                 v_bullet_nom=v_bullet_nom,
                 center_lock_lo_rads=center_lock_lo_rads,
                 center_lock_hi_rads=center_lock_hi_rads,
+                leaving_angle_deg=leaving_angle_deg,
             )
             if use_replay_phit:
                 R_wb_t = env.gimbal.get_rotmat_world(env.arena.ego_roll_tilt)
@@ -1208,6 +1210,7 @@ def main() -> None:
             v_bullet_nom=float(getattr(policy, "v_bullet_nom", _BALLISTICS_CFG.v_bullet_nom)),
             center_lock_lo_rads=float(getattr(policy, "center_lock_lo_rads", 0.0)),
             center_lock_hi_rads=float(getattr(policy, "center_lock_hi_rads", 0.0)),
+            leaving_angle_deg=float(getattr(policy, "leaving_angle_deg", 0.0)),
         )
         n_traj = new_ds["obs"].shape[1]
         print(f"[Collect R{r}] {n_traj} trajs x {args.seq_len} steps ({n_traj*args.seq_len:,} frames) in {time.time()-t0:.1f}s", flush=True)

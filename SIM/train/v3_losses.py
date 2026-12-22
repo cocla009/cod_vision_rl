@@ -255,6 +255,7 @@ def extract_step_gt_labels(
     v_bullet_nom: float = _BALLISTICS_CFG.v_bullet_nom,
     center_lock_lo_rads: float = 0.0,
     center_lock_hi_rads: float = 0.0,
+    leaving_angle_deg: float = 0.0,
 ) -> dict[str, torch.Tensor]:
     """
     Snapshot exact privileged ground-truth labels at current policy step t (BEFORE env.step).
@@ -392,6 +393,19 @@ def extract_step_gt_labels(
         cos_score = gt_cos_4
 
     ang_err_4 = torch.sqrt(gt_dyaw_4 * gt_dyaw_4 + gt_dpitch_4 * gt_dpitch_4 + 1e-10)
+    if leaving_angle_deg > 0.0:
+        d_cos_dt_gt = omega_gt.unsqueeze(-1) * (
+            in_dir[..., 0] * an_w[..., 1] - in_dir[..., 1] * an_w[..., 0]
+        )
+        spin_asym_gt = torch.clamp((omega_gt.abs() - 0.8) / 1.0, 0.0, 1.0).unsqueeze(-1)
+        leaving_cos_min = math.cos(math.radians(float(leaving_angle_deg)))
+        leaving_pen_gt = torch.where(
+            (d_cos_dt_gt < 0.0) & (gt_cos_4 < leaving_cos_min),
+            spin_asym_gt * (1.2 + 3.0 * (leaving_cos_min - gt_cos_4)),
+            torch.zeros_like(cos_score),
+        )
+    else:
+        leaving_pen_gt = torch.zeros_like(cos_score)
     if use_plate_hyst:
         slow_w = torch.clamp(1.0 - omega_gt.abs() / slow_w_max, 0.0, 1.0).unsqueeze(-1)
         if use_front_gate:
@@ -405,9 +419,9 @@ def extract_step_gt_labels(
             )
         else:
             hyst_bonus = 0.09 * slow_w * torch.exp(-((ang_err_4 / 0.045) ** 2))
-        cost_4 = -cos_score + 0.04 * ang_err_4 - hyst_bonus + torch.where(valid_face, 0.0, 10.0)
+        cost_4 = -cos_score + 0.04 * ang_err_4 - hyst_bonus + torch.where(valid_face, 0.0, 10.0) + leaving_pen_gt
     else:
-        cost_4 = -cos_score + 0.04 * ang_err_4 + torch.where(valid_face, 0.0, 10.0)
+        cost_4 = -cos_score + 0.04 * ang_err_4 + torch.where(valid_face, 0.0, 10.0) + leaving_pen_gt
     gt_best_idx = torch.argmin(cost_4, dim=-1)
     ar = torch.arange(N, device=dev)
     gt_best_dyaw = gt_dyaw_4[ar, gt_best_idx]

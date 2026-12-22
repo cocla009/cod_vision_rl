@@ -39,16 +39,17 @@ if [ "${VRAM_MB}" -ge 35000 ]; then
   EP_B=18
   LR_B=1.2e-4
 elif [ "${VRAM_MB}" -ge 20000 ]; then
+  # RTX 4090 (24 GB) Deep Overnight Edition (~3.5-4.0h total: 44M Stage A frames + 15M Stage B frames)
   NUM_ENVS=2048
-  COLLECT_BATCHES=4
+  COLLECT_BATCHES=6
   BATCH_SEQS=256
   CHUNK_LEN=150
   GPU_RESIDENT=0
-  ROUNDS_A=6
-  EP_A=16
-  LR_A=1.8e-4
-  ROUNDS_B=2
-  EP_B=18
+  ROUNDS_A=12
+  EP_A=18
+  LR_A=2.0e-4
+  ROUNDS_B=4
+  EP_B=20
   LR_B=1.0e-4
 else
   NUM_ENVS=1024
@@ -89,18 +90,18 @@ export PYTHONPATH="${SIM_DIR}:${PYTHONPATH:-}"
   --tau_target_nonspin_hps 12.5 --tau_target_min_spin_hps 5.0 \
   --pitch_min_deg -24.0 --pitch_max_deg 28.0 \
   --fire_tau 0.65 --fire_tau_d0 3.2 --fire_tau_slope 0.025 --fire_tau_min 0.55 --fire_tau_spin_boost 0.01 \
-  --sharp_turn_frac 0.45 --mode_switch_frac 0.35 \
-  --ego_move_frac 0.50 --spin_move_tgt_frac 0.35 \
+  --sharp_turn_frac 0.50 --mode_switch_frac 0.40 \
+  --ego_move_frac 0.50 --spin_move_tgt_frac 0.40 \
   --use_plate_hyst 1 --use_front_gate 1 --use_singer_acc 1 \
   --use_tgt_acc_only 1 --use_replay_phit 1 \
   --use_ball_lead_loss 1 --use_fire_v41 1 \
   --dagger_rounds "${ROUNDS_A}" --epochs_dagger "${EP_A}" \
-  --num_envs "${NUM_ENVS}" --collect_batches "${COLLECT_BATCHES}" --seq_len 300 --k_mc_fire 24 \
+  --num_envs "${NUM_ENVS}" --collect_batches "${COLLECT_BATCHES}" --seq_len 300 --k_mc_fire 32 \
   --batch_seqs "${BATCH_SEQS}" --chunk_len "${CHUNK_LEN}" \
-  --lr "${LR_A}" --lr_round_decay 0.80 --weight_decay 3.0e-4 --ema_decay 0.992 \
-  --aim_noise 0.02 --aim_noise_final 0.004 \
-  --oracle_mix 0.10 --oracle_mix_final 0.0 \
-  --keep_old_frac 0.25 \
+  --lr "${LR_A}" --lr_round_decay 0.85 --weight_decay 3.0e-4 --ema_decay 0.993 \
+  --aim_noise 0.025 --aim_noise_final 0.003 \
+  --oracle_mix 0.12 --oracle_mix_final 0.0 \
+  --keep_old_frac 0.30 \
   --use_bf16 1 --gpu_resident "${GPU_RESIDENT}" --precompute_causal 1 \
   --seed 42 --device cuda 2>&1 | tee "${OUT_BASE}/train.log"
 
@@ -123,21 +124,21 @@ export PYTHONPATH="${SIM_DIR}:${PYTHONPATH:-}"
   --tau_target_nonspin_hps 12.5 --tau_target_min_spin_hps 5.0 \
   --pitch_min_deg -24.0 --pitch_max_deg 28.0 \
   --fire_tau 0.65 --fire_tau_d0 3.2 --fire_tau_slope 0.025 --fire_tau_min 0.55 --fire_tau_spin_boost 0.01 \
-  --sharp_turn_frac 0.45 --mode_switch_frac 0.35 \
-  --ego_move_frac 0.50 --spin_move_tgt_frac 0.35 \
+  --sharp_turn_frac 0.50 --mode_switch_frac 0.40 \
+  --ego_move_frac 0.50 --spin_move_tgt_frac 0.40 \
   --use_plate_hyst 1 --use_front_gate 1 --use_singer_acc 1 \
   --use_tgt_acc_only 1 --use_replay_phit 1 \
   --use_ball_lead_loss 1 --use_fire_v41 1 \
   --dagger_rounds "${ROUNDS_B}" --epochs_dagger "${EP_B}" \
-  --num_envs "${NUM_ENVS}" --collect_batches "${COLLECT_BATCHES}" --seq_len 300 --k_mc_fire 32 \
+  --num_envs "${NUM_ENVS}" --collect_batches "${COLLECT_BATCHES}" --seq_len 300 --k_mc_fire 40 \
   --batch_seqs "${BATCH_SEQS}" --chunk_len "${CHUNK_LEN}" \
-  --lr "${LR_B}" --lr_round_decay 0.70 --weight_decay 2.0e-4 --ema_decay 0.992 \
+  --lr "${LR_B}" --lr_round_decay 0.75 --weight_decay 2.0e-4 --ema_decay 0.993 \
   --aim_noise 0.0 --oracle_mix 0.0 --keep_old_frac 0.0 \
   --use_bf16 1 --gpu_resident "${GPU_RESIDENT}" --precompute_causal 1 \
   --seed 1024 --device cuda 2>&1 | tee -a "${OUT_BASE}/train.log"
 
 # ==================== Export Deployment ONNX + 1kHz Diagnostics ====================
-for TAU in 0.60 0.65 0.70; do
+for TAU in 0.60 0.65 0.70 0.75; do
   TAG="${TAU/./}"
   ONNX_OUT="${OUT_BASE}/v3_real2sim_v24_ff50_22_cl26_40_lv30_tau${TAG}_aux.onnx"
   "${PYTHON_BIN}" -u -m train.export_v3_onnx_cli \
