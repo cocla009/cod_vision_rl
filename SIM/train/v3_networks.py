@@ -729,6 +729,10 @@ def differentiable_4plate_ballistics(
         fire_plate_dyaw = (fire_mask * dyaw_fire_4).sum(dim=-1)
         fire_plate_dpitch = (fire_mask * dpitch_fire_4).sum(dim=-1)
         fire_plate_cos = (fire_mask * cos_fire_4).sum(dim=-1)
+        # During high-spin center-lock, align pitch aim to the incoming impact-time plate
+        # (fixes high/low dual-height rectangular targets where current plate != impact plate).
+        if center_lock_hi_rads > center_lock_lo_rads and center_lock_hi_rads > 0.0 and center_lock_no_acc:
+            best_dpitch = (1.0 - w_cl) * best_dpitch + w_cl * fire_plate_dpitch
     else:
         fire_plate_dyaw = best_plate_dyaw
         fire_plate_dpitch = best_dpitch
@@ -2031,6 +2035,18 @@ class V3NeuralPhysicsPolicy(nn.Module):
             )
             motion_gate = torch.clamp((motion_speed - 0.25) / 0.75, 0.0, 1.0)
             res_yaw = motion_gate * res_raw[..., 0] * self.res_max_yaw_rad
+            if (
+                getattr(self, "center_lock_no_acc", False)
+                and self.center_lock_hi_rads > self.center_lock_lo_rads
+                and self.center_lock_hi_rads > 0.0
+            ):
+                w_cl_res = torch.clamp(
+                    (state["omega"].detach().abs() - self.center_lock_lo_rads)
+                    / (self.center_lock_hi_rads - self.center_lock_lo_rads),
+                    0.0,
+                    1.0,
+                )
+                res_yaw = res_yaw * (1.0 - w_cl_res)
             res_pitch = motion_gate * res_raw[..., 1] * self.res_max_pitch_rad
 
             final_dyaw = ball["best_dyaw"].detach() + res_yaw
