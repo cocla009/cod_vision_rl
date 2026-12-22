@@ -446,16 +446,35 @@ bool ArmorSolver::solve(Armor& armor, const Eigen::Vector3f& g_body,
     }
 
     double err = 0.0;
+    std::array<Eigen::Vector2d, 4> proj_px{};
+    std::array<Eigen::Vector2d, 4> det_px{};
     for (std::size_t k = 0; k < 4; ++k) {
       const Eigen::Vector3d P_cv = R_cv * obj_pts[k] + t_cv_fixed;
       if (P_cv.z() <= 1e-6) {
         return std::numeric_limits<double>::infinity();
       }
-      const double dx = static_cast<double>(intr.fx) *
-                        (P_cv.x() / P_cv.z() - pts_norm[k].x());
-      const double dy = static_cast<double>(intr.fy) *
-                        (P_cv.y() / P_cv.z() - pts_norm[k].y());
-      err += std::hypot(dx, dy);
+      const double pu = static_cast<double>(intr.fx) * (P_cv.x() / P_cv.z());
+      const double pv = static_cast<double>(intr.fy) * (P_cv.y() / P_cv.z());
+      const double du = static_cast<double>(intr.fx) * pts_norm[k].x();
+      const double dv = static_cast<double>(intr.fy) * pts_norm[k].y();
+      proj_px[k] = Eigen::Vector2d(pu, pv);
+      det_px[k] = Eigen::Vector2d(du, dv);
+      err += std::hypot(pu - du, pv - dv);
+    }
+    // P1 SJTU-style hybrid reprojection cost: add smooth quadratic edge-orientation
+    // residual 2*(1 - cos_a) ~= dtheta^2 (C-infinity at 0 so sub-degree parabolic
+    // refinement stays exact) scaled by edge length.
+    constexpr double kEdgeAngleWeight = 0.25;
+    for (std::size_t k = 0; k < 4; ++k) {
+      const std::size_t kn = (k + 1) & 3;
+      const Eigen::Vector2d ep = proj_px[kn] - proj_px[k];
+      const Eigen::Vector2d ed = det_px[kn] - det_px[k];
+      const double np = ep.norm();
+      const double nd = ed.norm();
+      if (np > 1e-4 && nd > 1e-4) {
+        const double cos_a = std::clamp(ep.dot(ed) / (np * nd), -1.0, 1.0);
+        err += kEdgeAngleWeight * nd * (2.0 * (1.0 - cos_a));
+      }
     }
     if (!std::isfinite(err)) {
       return std::numeric_limits<double>::infinity();

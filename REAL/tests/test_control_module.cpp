@@ -744,6 +744,49 @@ bool test_independent_fire_gates(const CalibConfig& base) {
   return true;
 }
 
+bool test_saturated_slew_boost(const CalibConfig& base) {
+  CalibConfig cfg = base;
+  cfg.tunables.aim_trim.yaw_bias_rad = 0.0;
+  SafetyGuard guard(cfg);
+  int64_t now = 1'000'000'000LL;
+  RobotState st = make_state(now);
+  st.yaw_imu_rad = 0.0f;
+
+  // 1. Small angle (cam_yaw = 5 deg): even if a0 is saturated, stays at normal yaw_scale_rad
+  {
+    VisionPacket vis = make_vision(now);
+    const float d = 2.5f;
+    const float ang = static_cast<float>(deg2rad(5.0));
+    vis.plates[0].pnp_pos_norm = {{d * std::cos(ang) / 8.0f, d * std::sin(ang) / 8.0f, 0.0f}};
+    PolicyOutput out = make_output(1.0f, 0.0f, 0.0f);
+    GimbalCommand cmd = guard.compute_command(out, st, vis, now);
+    CHECK(nearf(cmd.yaw_cmd_rad, static_cast<float>(cfg.model_contract.action_decode.yaw_scale_rad)));
+  }
+
+  // 2. Large sudden jump (cam_yaw = 20 deg) with saturated a0 = +1.0: boosts to 20 deg!
+  {
+    VisionPacket vis = make_vision(now + 10'000'000LL, 2);
+    const float d = 2.5f;
+    const float ang = static_cast<float>(deg2rad(20.0));
+    vis.plates[0].pnp_pos_norm = {{d * std::cos(ang) / 8.0f, d * std::sin(ang) / 8.0f, 0.0f}};
+    PolicyOutput out = make_output(1.0f, 0.0f, 0.0f);
+    GimbalCommand cmd = guard.compute_command(out, st, vis, now + 10'000'000LL);
+    CHECK(nearf(cmd.yaw_cmd_rad, ang, 1e-3f));
+  }
+
+  // 3. Very large jump (cam_yaw = -35 deg) with saturated a0 = -1.0: clamped safely at -25 deg!
+  {
+    VisionPacket vis = make_vision(now + 20'000'000LL, 3);
+    const float d = 2.5f;
+    const float ang = static_cast<float>(deg2rad(-35.0));
+    vis.plates[0].pnp_pos_norm = {{d * std::cos(ang) / 8.0f, d * std::sin(ang) / 8.0f, 0.0f}};
+    PolicyOutput out = make_output(-1.0f, 0.0f, 0.0f);
+    GimbalCommand cmd = guard.compute_command(out, st, vis, now + 20'000'000LL);
+    CHECK(nearf(cmd.yaw_cmd_rad, static_cast<float>(deg2rad(-25.0)), 1e-3f));
+  }
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -767,6 +810,7 @@ int main(int argc, char** argv) {
       {"degradation_paths", test_degradation_paths},
       {"vision_loss_policy", test_vision_loss_policy},
       {"independent_fire_gates", test_independent_fire_gates},
+      {"saturated_slew_boost", test_saturated_slew_boost},
   };
   int passed = 0;
   int total = 0;

@@ -159,10 +159,12 @@ class TargetAndEgoArena:
         self.tgt_r1[env_ids] = r1
         self.tgt_r2[env_ids] = r2
 
-        # Armor center height above target ground (typical RM: infantry/sentry ~0.12-0.18m, hero ~0.16-0.24m)
-        z_base = torch.where(is_hero, 0.17 + 0.06 * torch.rand(n, device=dev), 0.11 + 0.06 * torch.rand(n, device=dev))
-        dz_max = torch.where(is_hero, 0.10, 0.08)
-        has_dz = (torch.rand(n, device=dev) < 0.50).float()
+        # Armor center height above target ground (typical RM: infantry/sentry ~0.12-0.19m, hero ~0.17-0.24m)
+        # Real2Sim v2.4: higher dual-height frequency (70%) and wider dz_max (up to 11cm) so GRU
+        # learns to memorize alternating high/low plate heights even under ~10% dual-plate visibility.
+        z_base = torch.where(is_hero, 0.18 + 0.06 * torch.rand(n, device=dev), 0.13 + 0.06 * torch.rand(n, device=dev))
+        dz_max = torch.where(is_hero, 0.12, 0.11)
+        has_dz = (torch.rand(n, device=dev) < 0.70).float()
         dz = has_dz * (2.0 * torch.rand(n, device=dev) - 1.0) * dz_max
         self.tgt_z1[env_ids] = z_base
         self.tgt_z2[env_ids] = torch.clamp(z_base + dz, min=0.09)

@@ -850,6 +850,8 @@ def save_v3_checkpoint(
                 "center_lock_hi_rads": getattr(policy, "center_lock_hi_rads", 0.0),
                 "center_lock_v_deadband_ms": getattr(policy, "center_lock_v_deadband_ms", 0.0),
                 "center_lock_no_acc": getattr(policy, "center_lock_no_acc", False),
+                "leaving_angle_deg": getattr(policy, "leaving_angle_deg", 0.0),
+                "use_kf_jump_unlock": getattr(policy, "use_kf_jump_unlock", False),
                 "use_fire_delay_track": getattr(policy, "use_fire_delay_track", False),
                 "dt_fire_warm_s": getattr(policy, "dt_fire_warm_s", 0.032),
                 "dt_fire_cold_s": getattr(policy, "dt_fire_cold_s", 0.070),
@@ -956,6 +958,8 @@ def main() -> None:
     p.add_argument("--center_lock_hi", type=float, default=0.0, help="High-spin center-lock ramp end |omega| (rad/s)")
     p.add_argument("--center_lock_v_deadband", type=float, default=-1.0, help="High-spin center-lock translational velocity deadband (m/s; <0 keeps ckpt/0.0)")
     p.add_argument("--center_lock_no_acc", type=int, default=-1, help="1=disable spurious acc/spin-acc in high-spin center-lock (-1 keeps ckpt/False)")
+    p.add_argument("--leaving_angle_deg", type=float, default=-1.0, help="Asymmetric leaving-plate cutoff angle (deg; <0 keeps ckpt/0.0)")
+    p.add_argument("--use_kf_jump_unlock", type=int, default=-1, help="1=enable Real2Sim v2.4 multi-frame KF sudden-jump fast unlock (-1 keeps ckpt/False)")
     p.add_argument("--use_fire_delay_track", type=int, default=0, help="1=enable Real2Sim v2.2 in-graph cold/warm fire-delay tracker + decoupled fire timing")
     p.add_argument("--dt_fire_warm_s", type=float, default=0.032, help="Warm burst fire delay (s) for decoupled fire timing")
     p.add_argument("--dt_fire_cold_s", type=float, default=0.070, help="Cold first-shot fire delay (s) for decoupled fire timing")
@@ -1018,6 +1022,10 @@ def main() -> None:
                 policy.center_lock_v_deadband_ms = float(args.center_lock_v_deadband)
             if args.center_lock_no_acc >= 0:
                 policy.center_lock_no_acc = bool(args.center_lock_no_acc)
+            if args.leaving_angle_deg >= 0.0:
+                policy.leaving_angle_deg = float(args.leaving_angle_deg)
+            if args.use_kf_jump_unlock >= 0:
+                policy.use_kf_jump_unlock = bool(args.use_kf_jump_unlock)
             if args.use_fire_delay_track:
                 policy.use_fire_delay_track = True
                 policy.dt_fire_warm_s = float(args.dt_fire_warm_s)
@@ -1086,6 +1094,8 @@ def main() -> None:
             center_lock_hi_rads=float(args.center_lock_hi),
             center_lock_v_deadband_ms=max(0.0, float(args.center_lock_v_deadband)),
             center_lock_no_acc=bool(args.center_lock_no_acc == 1),
+            leaving_angle_deg=max(0.0, float(args.leaving_angle_deg)),
+            use_kf_jump_unlock=bool(args.use_kf_jump_unlock == 1),
             use_fire_delay_track=bool(args.use_fire_delay_track),
             dt_fire_warm_s=float(args.dt_fire_warm_s),
             dt_fire_cold_s=float(args.dt_fire_cold_s),

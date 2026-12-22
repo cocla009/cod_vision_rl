@@ -154,6 +154,10 @@ def apply_overrides(policy: V3NeuralPhysicsPolicy | V3PureNeural4PlatePolicy, ar
         policy.center_lock_v_deadband_ms = float(max(0.0, args.center_lock_v_deadband))
     if args.center_lock_no_acc:
         policy.center_lock_no_acc = True
+    if args.leaving_angle_deg is not None:
+        policy.leaving_angle_deg = float(max(0.0, args.leaving_angle_deg))
+    if args.use_kf_jump_unlock:
+        policy.use_kf_jump_unlock = True
     if args.dt_fire_warm_ms is not None:
         policy.dt_fire_warm_s = float(max(0.005, args.dt_fire_warm_ms / 1000.0))
     if args.dt_fire_cold_ms is not None:
@@ -503,6 +507,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--center-lock-hi", type=float, default=None, help="ONNX-native high-spin center-lock end |omega| (rad/s)")
     p.add_argument("--center-lock-v-deadband", type=float, default=None, help="Soft deadband on |v_rel| (m/s) during high-spin center-lock to suppress PnP drift oscillation")
     p.add_argument("--center-lock-no-acc", action="store_true", default=False, help="Disable a_rel_xy extrapolation during high-spin center-lock")
+    p.add_argument("--leaving-angle-deg", type=float, default=None, help="Asymmetric leaving-plate cutoff angle (deg; 0=disabled)")
+    p.add_argument("--use-kf-jump-unlock", action="store_true", default=False, help="Enable Real2Sim v2.4 multi-frame KF sudden-jump fast unlock")
     p.add_argument("--dt-fire-warm-ms", type=float, default=None, help="Warm burst fire delay (ms) for v2.2 decoupled fire timing")
     p.add_argument("--dt-fire-cold-ms", type=float, default=None, help="Cold first-shot fire delay (ms) for v2.2 decoupled fire timing")
     p.add_argument("--fire-warm-window-ms", type=float, default=None, help="Warm-to-cold fire window (ms)")

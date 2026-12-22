@@ -501,6 +501,7 @@ def differentiable_4plate_ballistics(
     center_lock_hi_rads: float = 0.0,
     center_lock_v_deadband_ms: float = 0.0,
     center_lock_no_acc: bool = False,
+    leaving_angle_deg: float = 0.0,
     dt_fire_est: torch.Tensor | None = None,
     gyro_z_L: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
@@ -608,6 +609,26 @@ def differentiable_4plate_ballistics(
 
     ang_err_4 = torch.sqrt(dyaw_4 * dyaw_4 + dpitch_4 * dpitch_4 + 1e-10)
     invalid_pen = torch.where(valid_face, torch.zeros_like(cos_score), torch.full_like(cos_score, 10.0))
+    # Optional asymmetric coming/leaving angle gate (inspired by sp_vision_25):
+    # d(cos_inc)/dt = omega * (u_view_x * norm_y - u_view_y * norm_x);
+    # < 0 means the plate is rotating AWAY from the barrel (leaving). Penalize leaving
+    # plates once they pass leaving_angle_deg so slow/mid-spin switches cleanly to the
+    # incoming plate instead of chasing the leaving edge into the inter-plate gap.
+    if leaving_angle_deg > 0.0:
+        u_view_4 = pos_4 / torch.clamp(torch.linalg.norm(pos_4, dim=-1, keepdim=True), min=1e-6)
+        d_cos_dt = state["omega"].unsqueeze(-1) * (
+            u_view_4[..., 0] * norm_4[..., 1] - u_view_4[..., 1] * norm_4[..., 0]
+        )
+        spin_asym_gate = torch.clamp((state["omega"].abs() - 0.8) / 1.0, 0.0, 1.0).unsqueeze(-1)
+        leaving_cos_min = math.cos(math.radians(float(leaving_angle_deg)))
+        is_leaving_past = (d_cos_dt < 0.0) & (cos_inc_4 < leaving_cos_min)
+        leaving_pen = torch.where(
+            is_leaving_past,
+            spin_asym_gate * (1.2 + 3.0 * (leaving_cos_min - cos_inc_4)),
+            torch.zeros_like(cos_score),
+        )
+    else:
+        leaving_pen = torch.zeros_like(cos_score)
     if use_plate_hyst:
         # V3.4 M1 + V3.5 M3: low-speed & frontality-gated hysteresis (defaults: 0.26 lock, releases >=61.3 deg)
         slow_w = torch.clamp(1.0 - state["omega"].abs() / slow_w_max, 0.0, 1.0).unsqueeze(-1)
@@ -622,9 +643,9 @@ def differentiable_4plate_ballistics(
         hyst_bonus = hyst_gain * slow_w * front_gate * torch.exp(
             -((ang_err_4 / _BALLISTICS_CFG.hyst_ang_sigma) ** 2)
         )
-        cost_4 = -cos_score + 0.04 * ang_err_4 - hyst_bonus + invalid_pen
+        cost_4 = -cos_score + 0.04 * ang_err_4 - hyst_bonus + invalid_pen + leaving_pen
     else:
-        cost_4 = -cos_score + 0.04 * ang_err_4 + invalid_pen
+        cost_4 = -cos_score + 0.04 * ang_err_4 + invalid_pen + leaving_pen
 
     best_idx = torch.argmin(cost_4, dim=-1)  # [...]
     # ONNX-clean one-hot selection (avoids GatherND quirks on arbitrary leading dims)
@@ -990,6 +1011,7 @@ def compute_v4_causal_sequence(
     include_dual_geom: bool = True,
     include_kin_prior: bool = True,
     include_kalman_prior: bool = False,
+    use_kf_jump_unlock: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     V4.0 P1a + P1b zero-parameter causal exposure-aligned geometric & kinematic observer.
@@ -1331,7 +1353,18 @@ def compute_v4_causal_sequence(
             innov_p_raw = p_anc_t - p_pred_obs
             innov_p_norm = torch.sqrt((innov_p_raw * innov_p_raw).sum(dim=-1, keepdim=True) + 1e-8)
             maha_p = torch.where(upd_ok, innov_p_norm / torch.sqrt(3.0 * S_p + 1e-6), zeros_1)
-            gate_p = torch.clamp(3.0 / torch.clamp(maha_p, min=3.0), min=0.25, max=1.0)
+            if use_kf_jump_unlock:
+                # Real2Sim v2.4: keep 1-frame outlier damping (min=0.35), but once a real
+                # target jump persists into frame 2+ (P_pos_p > 0.020), unlock gate_p to 0.75
+                # so K_p snaps to 0.72 within 20-40ms instead of lagging 150-300ms.
+                gate_floor = torch.where(
+                    P_pos_p > 0.020,
+                    torch.full_like(maha_p, 0.75),
+                    torch.full_like(maha_p, 0.35),
+                )
+                gate_p = torch.maximum(torch.clamp(3.0 / torch.clamp(maha_p, min=3.0), min=0.25, max=1.0), gate_floor)
+            else:
+                gate_p = torch.clamp(3.0 / torch.clamp(maha_p, min=3.0), min=0.25, max=1.0)
 
             # Exact Kalata coupled steady-state Kalman gains (dimensionally consistent across all distances!):
             #   alpha = K_p, beta = alpha^2 / (2 - alpha), gamma = beta^2 / (2 * alpha)
@@ -1351,7 +1384,14 @@ def compute_v4_causal_sequence(
             )
 
             # Adaptive variance inflation on true sharp maneuvers (maha_p > 2.2)
-            maneuver_boost = torch.where(upd_ok & (maha_p > 2.2), torch.full_like(P_pos_p, 1.6), ones_1)
+            if use_kf_jump_unlock:
+                maneuver_boost = torch.where(
+                    upd_ok & (maha_p > 3.2),
+                    torch.full_like(P_pos_p, 3.5),
+                    torch.where(upd_ok & (maha_p > 2.2), torch.full_like(P_pos_p, 1.8), ones_1),
+                )
+            else:
+                maneuver_boost = torch.where(upd_ok & (maha_p > 2.2), torch.full_like(P_pos_p, 1.6), ones_1)
             P_pos_u = torch.clamp((1.0 - K_p) * P_pos_p * maneuver_boost, min=1e-4, max=4.0)
             P_vel_u = torch.clamp(P_vel_p * (1.0 - 0.50 * K_v) * maneuver_boost, min=1e-3, max=16.0)
             P_acc_u = torch.clamp(P_acc_p * (1.0 - 0.50 * K_a) * maneuver_boost, min=1e-2, max=25.0)
@@ -1588,6 +1628,8 @@ class V3NeuralPhysicsPolicy(nn.Module):
         center_lock_hi_rads: float = 0.0,
         center_lock_v_deadband_ms: float = 0.0,
         center_lock_no_acc: bool = False,
+        leaving_angle_deg: float = 0.0,
+        use_kf_jump_unlock: bool = False,
         use_fire_delay_track: bool = False,
         dt_fire_warm_s: float = 0.032,
         dt_fire_cold_s: float = 0.070,
@@ -1643,6 +1685,8 @@ class V3NeuralPhysicsPolicy(nn.Module):
         self.center_lock_hi_rads = float(max(0.0, center_lock_hi_rads))
         self.center_lock_v_deadband_ms = float(max(0.0, center_lock_v_deadband_ms))
         self.center_lock_no_acc = bool(center_lock_no_acc)
+        self.leaving_angle_deg = float(max(0.0, leaving_angle_deg))
+        self.use_kf_jump_unlock = bool(use_kf_jump_unlock)
         self.use_fire_delay_track = bool(use_fire_delay_track)
         self.dt_fire_warm_s = float(max(0.005, dt_fire_warm_s))
         self.dt_fire_cold_s = float(max(0.005, dt_fire_cold_s))
@@ -1785,6 +1829,7 @@ class V3NeuralPhysicsPolicy(nn.Module):
                     include_dual_geom=self.use_dual_geom,
                     include_kin_prior=self.use_kin_prior,
                     include_kalman_prior=self.use_kalman_prior,
+                    use_kf_jump_unlock=bool(getattr(self, "use_kf_jump_unlock", False)),
                 )
                 if self.use_level_geo:
                     out["geo"] = geo_f
@@ -1880,6 +1925,7 @@ class V3NeuralPhysicsPolicy(nn.Module):
                     include_dual_geom=self.use_dual_geom,
                     include_kin_prior=self.use_kin_prior,
                     include_kalman_prior=self.use_kalman_prior,
+                    use_kf_jump_unlock=bool(getattr(self, "use_kf_jump_unlock", False)),
                 )
                 if self.use_level_geo:
                     in_parts.append(geo_f)
@@ -1992,6 +2038,7 @@ class V3NeuralPhysicsPolicy(nn.Module):
                 center_lock_hi_rads=getattr(self, "center_lock_hi_rads", 0.0),
                 center_lock_v_deadband_ms=getattr(self, "center_lock_v_deadband_ms", 0.0),
                 center_lock_no_acc=bool(getattr(self, "center_lock_no_acc", False)),
+                leaving_angle_deg=float(getattr(self, "leaving_angle_deg", 0.0)),
                 dt_fire_est=dt_fire_est,
                 gyro_z_L=gyro_L_full_ball[..., 2] if dt_fire_est is not None else None,
             )

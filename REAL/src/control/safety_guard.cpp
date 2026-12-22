@@ -224,9 +224,29 @@ real_aim::GimbalCommand SafetyGuard::compute_command(const real_aim::PolicyOutpu
       deg_to_rad(config_.safety.action.max_cmd_step_deg.yaw));
   const float pitch_step_limit = static_cast<float>(
       deg_to_rad(config_.safety.action.max_cmd_step_deg.pitch));
-  const float dyaw = std::clamp(
+  float dyaw = std::clamp(
       static_cast<float>(config_.model_contract.action_decode.yaw_scale_rad) * a0 + bias_yaw,
       -yaw_step_limit, yaw_step_limit);
+  // P0 Saturated Slew Boost: preserve 100% pure neural smoothness for normal tracking
+  // (|a0| < 0.92 or |cam_yaw| <= 10 deg), but when the policy saturates on a sudden large
+  // yaw jump, release the single-step cap up to 25 deg toward the raw visible plate so the
+  // MCU position loop delivers full slew torque immediately.
+  if (std::fabs(a0) >= 0.92f && vis.has_valid_target && vis.plates[0].is_valid()) {
+    const float pnp_div = static_cast<float>(config_.model_contract.obs_scaling.pnp_pos_div_m);
+    const float px = vis.plates[0].pnp_pos_norm[0] * (pnp_div > 0.0f ? pnp_div : 8.0f);
+    const float py = vis.plates[0].pnp_pos_norm[1] * (pnp_div > 0.0f ? pnp_div : 8.0f);
+    if (std::isfinite(px) && std::isfinite(py) && px > 0.25f) {
+      const float cam_yaw_rad = std::atan2(py, px);
+      const float boost_thresh = static_cast<float>(deg_to_rad(10.0));
+      if (std::fabs(cam_yaw_rad) > boost_thresh && (cam_yaw_rad * a0) > 0.0f) {
+        const float boost_limit = static_cast<float>(deg_to_rad(25.0));
+        const float boosted = std::clamp(cam_yaw_rad + bias_yaw, -boost_limit, boost_limit);
+        if (std::fabs(boosted) > std::fabs(dyaw)) {
+          dyaw = boosted;
+        }
+      }
+    }
+  }
   const float dpitch = std::clamp(
       static_cast<float>(config_.model_contract.action_decode.pitch_scale_rad) * a1 + bias_pitch,
       -pitch_step_limit, pitch_step_limit);

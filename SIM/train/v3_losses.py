@@ -705,7 +705,7 @@ def _compute_model_a_loss_fp32(
             2.0 * _masked_mean(F.huber_loss(r_pred, r_gt, delta=0.02, reduction="none"), valid_mask)
             + 0.5 * _masked_mean(F.huber_loss(u4_pred, u4_gt, delta=0.20, reduction="none"), valid_mask)
             + 4.0 * _masked_mean(F.huber_loss(du2_pred, du2_gt, delta=0.02, reduction="none"), valid_mask)
-            + 4.0 * _masked_mean(F.huber_loss(bu2_pred, bu2_gt, delta=0.01, reduction="none"), valid_mask)
+            + 8.0 * _masked_mean(F.huber_loss(bu2_pred, bu2_gt, delta=0.01, reduction="none"), valid_mask)
         )
         geom_w = 3.0
     elif getattr(policy, "use_dual_geom", False):
