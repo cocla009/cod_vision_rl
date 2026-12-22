@@ -36,8 +36,8 @@ int main(int argc, char** argv) {
       std::cerr << "[FAIL] active_model() returned null\n";
       return 1;
     }
-    if (cfg.meta.active_model != "real2sim_v22_tau75_aux" ||
-        active->onnx_path != "model/real2sim_v22/v3_real2sim_v22_ff72_22_cl35_50_tau075_aux.onnx") {
+    if (cfg.meta.active_model != "real2sim_v22_tau70_aux" ||
+        active->onnx_path != "model/real2sim_v22/v3_real2sim_v22_ff72_22_cl35_50_tau070_aux.onnx") {
       std::cerr << "[FAIL] unexpected meta.active_model / onnx_path\n";
       return 1;
     }
@@ -109,7 +109,7 @@ int main(int argc, char** argv) {
         std::abs(vcfg.camera.exposure_us - 2000.0) > 1e-9 ||
         std::abs(vcfg.camera.gain_db - 12.0) > 1e-9 ||
         vcfg.detector.yolo.use_traditional_refine != true ||
-        vcfg.active_model_name != "real2sim_v22_tau75_aux" ||
+        vcfg.active_model_name != "real2sim_v22_tau70_aux" ||
         std::abs(vcfg.pnp_pos_div_m - 8.0) > 1e-9) {
       std::cerr << "[FAIL] load_vision_config convenience wrapper mismatch\n";
       return 1;

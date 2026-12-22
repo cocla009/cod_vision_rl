@@ -150,6 +150,10 @@ def apply_overrides(policy: V3NeuralPhysicsPolicy | V3PureNeural4PlatePolicy, ar
         policy.center_lock_lo_rads = float(max(0.0, args.center_lock_lo))
     if args.center_lock_hi is not None:
         policy.center_lock_hi_rads = float(max(0.0, args.center_lock_hi))
+    if args.center_lock_v_deadband is not None:
+        policy.center_lock_v_deadband_ms = float(max(0.0, args.center_lock_v_deadband))
+    if args.center_lock_no_acc:
+        policy.center_lock_no_acc = True
     if args.dt_fire_warm_ms is not None:
         policy.dt_fire_warm_s = float(max(0.005, args.dt_fire_warm_ms / 1000.0))
     if args.dt_fire_cold_ms is not None:
@@ -391,6 +395,12 @@ def dump_baked_yaml(path: str | Path, policy: V3NeuralPhysicsPolicy) -> dict:
     cl_hi = float(getattr(policy, "center_lock_hi_rads", 0.0))
     if cl_hi > cl_lo and cl_hi > 0.0:
         baked["center_lock_rads"] = [round(cl_lo, 4), round(cl_hi, 4)]
+        cl_db = float(getattr(policy, "center_lock_v_deadband_ms", 0.0))
+        if cl_db > 0.0 or bool(getattr(policy, "center_lock_no_acc", False)):
+            baked["center_lock_damping"] = {
+                "v_deadband_ms": round(cl_db, 4),
+                "no_acc": bool(getattr(policy, "center_lock_no_acc", False)),
+            }
     if bool(getattr(policy, "use_fire_delay_track", False)):
         baked["fire_delay_track_ms"] = {
             "warm": round(float(getattr(policy, "dt_fire_warm_s", 0.032)) * 1000.0, 3),
@@ -491,6 +501,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pitch-max-deg", type=float, default=None, help="Pitch hard upper limit (deg)")
     p.add_argument("--center-lock-lo", type=float, default=None, help="ONNX-native high-spin center-lock start |omega| (rad/s)")
     p.add_argument("--center-lock-hi", type=float, default=None, help="ONNX-native high-spin center-lock end |omega| (rad/s)")
+    p.add_argument("--center-lock-v-deadband", type=float, default=None, help="Soft deadband on |v_rel| (m/s) during high-spin center-lock to suppress PnP drift oscillation")
+    p.add_argument("--center-lock-no-acc", action="store_true", default=False, help="Disable a_rel_xy extrapolation during high-spin center-lock")
     p.add_argument("--dt-fire-warm-ms", type=float, default=None, help="Warm burst fire delay (ms) for v2.2 decoupled fire timing")
     p.add_argument("--dt-fire-cold-ms", type=float, default=None, help="Cold first-shot fire delay (ms) for v2.2 decoupled fire timing")
     p.add_argument("--fire-warm-window-ms", type=float, default=None, help="Warm-to-cold fire window (ms)")

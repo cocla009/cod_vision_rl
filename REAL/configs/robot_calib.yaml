@@ -23,7 +23,7 @@ meta:
   schema_version: 2
   updated: "2026-12-22"
   robot_name: "果冻布丁总装配"           # 按实车修改
-  active_model: "real2sim_v22_tau75_aux" # 可选: "real2sim_v22_tau75_aux" | "real2sim_v22_tau70_aux" | "ff12_tuned"
+  active_model: "real2sim_v22_tau70_aux" # 可选: "real2sim_v22_tau70_aux" | "real2sim_v22_tau75_aux" | "ff12_tuned"
   models:
     real2sim_v22_tau75_aux:             # 默认主力版：Real2Sim v2.2（686维冷热双态击发追踪 + 解耦击发时间线 + cl=[3.5,5.0], Move 95.4% / Spin 90.0% / SpMove 89.1%）
       onnx_path: "model/real2sim_v22/v3_real2sim_v22_ff72_22_cl35_50_tau075_aux.onnx"

@@ -30,6 +30,9 @@ baked_scalars:
   center_lock_rads:
   - 3.5
   - 5.0
+  center_lock_damping:
+    v_deadband_ms: 0.75
+    no_acc: true
   fire_delay_track_ms:
     warm: 32.0
     cold: 70.0

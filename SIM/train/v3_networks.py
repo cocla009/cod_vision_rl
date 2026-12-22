@@ -495,6 +495,8 @@ def differentiable_4plate_ballistics(
     pitch_max_rad: float = _BALLISTICS_CFG.pitch_max_rad,
     center_lock_lo_rads: float = 0.0,
     center_lock_hi_rads: float = 0.0,
+    center_lock_v_deadband_ms: float = 0.0,
+    center_lock_no_acc: bool = False,
     dt_fire_est: torch.Tensor | None = None,
     gyro_z_L: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
@@ -675,20 +677,30 @@ def differentiable_4plate_ballistics(
             1.0,
         )
         t_c = best_tof + ff_yaw
-        pc_pred = state["p_c"] + state["v_rel"] * t_c.unsqueeze(-1)
-        if use_singer_acc:
-            acc_kc = singer_disp_coeff(torch.clamp(t_c, min=0.0, max=0.45), tau_singer=tau_singer)
-            pc_pred_xy = pc_pred[..., :2] + state["a_rel_xy"] * acc_kc.unsqueeze(-1)
+        v_cl = state["v_rel"]
+        if center_lock_v_deadband_ms > 0.0:
+            v_xy_mag = torch.sqrt(v_cl[..., 0] * v_cl[..., 0] + v_cl[..., 1] * v_cl[..., 1] + 1e-8)
+            # Smooth soft deadband: suppresses spurious center-drift velocity (< deadband)
+            # from PnP/dual-radius noise while preserving full lead on real Spin+Move (>1.4 m/s).
+            v_gate = torch.clamp((v_xy_mag - float(center_lock_v_deadband_ms)) / 0.65, 0.0, 1.0)
+            v_cl = v_cl * v_gate.unsqueeze(-1)
+        pc_pred = state["p_c"] + v_cl * t_c.unsqueeze(-1)
+        if not center_lock_no_acc:
+            if use_singer_acc:
+                acc_kc = singer_disp_coeff(torch.clamp(t_c, min=0.0, max=0.45), tau_singer=tau_singer)
+                pc_pred_xy = pc_pred[..., :2] + state["a_rel_xy"] * acc_kc.unsqueeze(-1)
+            else:
+                t_ca = torch.clamp(t_c, min=0.0, max=float(dt_acc_max))
+                pc_pred_xy = pc_pred[..., :2] + 0.5 * state["a_rel_xy"] * (t_ca * t_ca).unsqueeze(-1)
         else:
-            t_ca = torch.clamp(t_c, min=0.0, max=float(dt_acc_max))
-            pc_pred_xy = pc_pred[..., :2] + 0.5 * state["a_rel_xy"] * (t_ca * t_ca).unsqueeze(-1)
+            pc_pred_xy = pc_pred[..., :2]
         pc_x = torch.clamp(pc_pred_xy[..., 0], min=0.15)
         pc_y = pc_pred_xy[..., 1]
         dyaw_center = torch.atan2(pc_y, pc_x)
         best_dyaw = (1.0 - w_cl) * best_dyaw + w_cl * dyaw_center
 
         den_c = torch.clamp(pc_x * pc_x + pc_y * pc_y, min=1e-4)
-        yaw_rate_center = (pc_x * state["v_rel"][..., 1] - pc_y * state["v_rel"][..., 0]) / den_c
+        yaw_rate_center = (pc_x * v_cl[..., 1] - pc_y * v_cl[..., 0]) / den_c
         yaw_rate_ff = (1.0 - w_cl) * yaw_rate_ff + w_cl * yaw_rate_center
 
     # Optional decoupled fire-timing evaluation at true projectile impact time (tof + dt_fire_est).
@@ -1561,6 +1573,8 @@ class V3NeuralPhysicsPolicy(nn.Module):
         pitch_max_rad: float = _BALLISTICS_CFG.pitch_max_rad,
         center_lock_lo_rads: float = 0.0,
         center_lock_hi_rads: float = 0.0,
+        center_lock_v_deadband_ms: float = 0.0,
+        center_lock_no_acc: bool = False,
         use_fire_delay_track: bool = False,
         dt_fire_warm_s: float = 0.032,
         dt_fire_cold_s: float = 0.070,
@@ -1614,6 +1628,8 @@ class V3NeuralPhysicsPolicy(nn.Module):
         self.pitch_max_rad = float(_BALLISTICS_CFG.pitch_max_rad if pitch_max_rad is None else pitch_max_rad)
         self.center_lock_lo_rads = float(max(0.0, center_lock_lo_rads))
         self.center_lock_hi_rads = float(max(0.0, center_lock_hi_rads))
+        self.center_lock_v_deadband_ms = float(max(0.0, center_lock_v_deadband_ms))
+        self.center_lock_no_acc = bool(center_lock_no_acc)
         self.use_fire_delay_track = bool(use_fire_delay_track)
         self.dt_fire_warm_s = float(max(0.005, dt_fire_warm_s))
         self.dt_fire_cold_s = float(max(0.005, dt_fire_cold_s))
@@ -1961,6 +1977,8 @@ class V3NeuralPhysicsPolicy(nn.Module):
                 pitch_max_rad=self.pitch_max_rad,
                 center_lock_lo_rads=getattr(self, "center_lock_lo_rads", 0.0),
                 center_lock_hi_rads=getattr(self, "center_lock_hi_rads", 0.0),
+                center_lock_v_deadband_ms=getattr(self, "center_lock_v_deadband_ms", 0.0),
+                center_lock_no_acc=bool(getattr(self, "center_lock_no_acc", False)),
                 dt_fire_est=dt_fire_est,
                 gyro_z_L=gyro_L_full_ball[..., 2] if dt_fire_est is not None else None,
             )
