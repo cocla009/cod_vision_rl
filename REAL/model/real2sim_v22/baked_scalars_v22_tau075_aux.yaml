@@ -1,0 +1,36 @@
+baked_scalars:
+  cam_off_pivot_m:
+  - 0.165
+  - -0.0524
+  - -0.0097
+  r_imu_pitch_m:
+  - -0.0455
+  - 0.0
+  - 0.0031
+  dt_aim_ff_ms: 72.0
+  fire_tau:
+    tau_near: 0.75
+    d0_m: 3.2
+    slope: 0.025
+    tau_min: 0.62
+    spin_boost: 0.01
+  ballistics:
+    muzzle_fwd_m: 0.236
+    v_nom_ms: 23.5
+    air_drag_k: 0.019
+    g_ms2: 9.81
+    pitch_hard_deg:
+    - -24.0
+    - 28.0
+  residual_limits_rad:
+    yaw: 0.07
+    pitch: 0.035
+  dt_aim_ff_yaw_ms: 72.0
+  dt_aim_ff_pitch_ms: 22.0
+  center_lock_rads:
+  - 3.5
+  - 5.0
+  fire_delay_track_ms:
+    warm: 32.0
+    cold: 70.0
+    warm_window: 120.0

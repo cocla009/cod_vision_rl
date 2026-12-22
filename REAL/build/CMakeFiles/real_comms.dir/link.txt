@@ -1,2 +1,0 @@
-/usr/bin/ar qc libreal_comms.a CMakeFiles/real_comms.dir/src/comms/protocol.cpp.o CMakeFiles/real_comms.dir/src/comms/sensor_calibrator.cpp.o CMakeFiles/real_comms.dir/src/comms/serial_transport.cpp.o CMakeFiles/real_comms.dir/src/comms/comms_manager.cpp.o
-/usr/bin/ranlib libreal_comms.a

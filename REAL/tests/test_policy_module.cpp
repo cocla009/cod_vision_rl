@@ -784,7 +784,10 @@ bool test_nonfinite_protection(const CalibConfig& base) {
   CHECK(nearf(obs[69], 0.0f));
   CHECK(nearf(obs[70], 0.0f));
   CHECK(nearf(obs[71], 1.0f));
-  CHECK(nearf(obs[72], 0.0f));
+  const float expected_v_prev_norm = static_cast<float>(
+      (cfg.timing.referee.v_prev_init_ms - cfg.model_contract.obs_scaling.v_prev_center_ms) /
+      cfg.model_contract.obs_scaling.v_prev_span_ms);
+  CHECK(nearf(obs[72], expected_v_prev_norm));
   CHECK(nearf(obs[56], 0.0f));
   CHECK(nearf(obs[57], 0.0f));
   CHECK(nearf(obs[58], 1.0f));
@@ -975,20 +978,9 @@ bool test_real_onnx(const CalibConfig& base) {
             << " Max=" << max_v << "\n";
   CHECK(avg < 1.5);
 
-  // Also verify 4-output aux_ff ONNX loading and 3-out vs 4-out parity.
-  if (base.meta.models.count("real2sim_ff65_15_aux") > 0) {
-    CalibConfig aux_cfg = base;
-    aux_cfg.meta.active_model = "real2sim_ff65_15_aux";
-    real_policy::OnnxRuntimeBackend aux_backend;
-    std::string aux_err;
-    if (!aux_backend.load(aux_cfg, &aux_err)) {
-      std::cerr << "FAIL real aux ONNX load: " << aux_err << "\n";
-      return false;
-    }
-    CHECK(aux_backend.is_loaded());
-    CHECK(aux_backend.has_aux_ff());
-    CHECK(!backend.has_aux_ff());
-
+  // Verify active 686-dim 4-output aux_ff ONNX returns finite aux_ff,
+  // and verify backward compatibility with legacy 685-dim 3-output ONNX.
+  if (backend.has_aux_ff()) {
     std::array<float, 78> obs0{};
     obs0.fill(0.0f);
     obs0[17] = 1.0f;   // plate 0 valid
@@ -998,19 +990,26 @@ bool test_real_onnx(const CalibConfig& base) {
     obs0[68] = 0.981f;
     obs0[71] = 1.0f;
     obs0[73] = 1.0f;
-    std::array<float, real_policy::kHiddenDim> h0{};
-    h0.fill(0.0f);
-    std::array<float, 3> a3{}, a4{};
-    std::array<float, 15> e3{}, e4{};
-    std::array<float, real_policy::kHiddenDim> ho3{}, ho4{};
+    std::array<float, real_policy::kHiddenDim> h0{}, ho4{};
+    std::array<float, 3> a4{};
+    std::array<float, 15> e4{};
     std::array<float, 4> aux_ff{};
     bool aux_valid = false;
-    CHECK(backend.infer(obs0, h0, a3, e3, ho3));
-    CHECK(aux_backend.infer_with_aux(obs0, h0, a4, e4, ho4, aux_ff, aux_valid));
+    CHECK(backend.infer_with_aux(obs0, h0, a4, e4, ho4, aux_ff, aux_valid));
     CHECK(aux_valid);
     for (float v : aux_ff) CHECK(std::isfinite(v));
-    for (std::size_t i = 0; i < a3.size(); ++i) CHECK(nearf(a3[i], a4[i], 1e-5f));
-    for (std::size_t i = 0; i < e3.size(); ++i) CHECK(nearf(e3[i], e4[i], 1e-5f));
+  }
+  if (base.meta.models.count("ff12_tuned") > 0) {
+    CalibConfig leg_cfg = base;
+    leg_cfg.meta.active_model = "ff12_tuned";
+    real_policy::OnnxRuntimeBackend leg_backend;
+    std::string leg_err;
+    if (!leg_backend.load(leg_cfg, &leg_err)) {
+      std::cerr << "FAIL legacy 685-dim ONNX load: " << leg_err << "\n";
+      return false;
+    }
+    CHECK(leg_backend.is_loaded());
+    CHECK(!leg_backend.has_aux_ff());
   }
   return true;
 }

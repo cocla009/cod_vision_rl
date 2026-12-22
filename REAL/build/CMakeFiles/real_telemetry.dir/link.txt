@@ -1,2 +1,0 @@
-/usr/bin/ar qc libreal_telemetry.a CMakeFiles/real_telemetry.dir/src/telemetry/blackbox_logger.cpp.o CMakeFiles/real_telemetry.dir/src/telemetry/rerun_bridge.cpp.o
-/usr/bin/ranlib libreal_telemetry.a

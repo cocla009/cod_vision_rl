@@ -1,6 +1,6 @@
 # ==============================================================================
 # REAL/configs/robot_calib.yaml
-# 实机部署标定与运行配置（Model A v4.1-fix，78 维观测 / 685 维隐状态）
+# 实机部署标定与运行配置（Real2Sim v2.2，78 维观测 / 686 维隐状态 + 4 输出 aux_ff）
 #
 # 路径约定：相对路径均相对 REAL/ 根目录解析。
 # 归属标记：
@@ -21,83 +21,35 @@
 # ------------------------------------------------------------------------------
 meta:
   schema_version: 2
-  updated: "2026-12-19"
+  updated: "2026-12-22"
   robot_name: "果冻布丁总装配"           # 按实车修改
-  active_model: "real2sim_ff65_15"      # 可选: "real2sim_ff65_15" | "real2sim_ff65_22_spin_aux" | "real2sim_ff38_22_spin_aux" | "real2sim_ff18_22_spin_aux" | "real2sim_ff38_22_aux" | "real2sim_ff65_15_aux" | "ff12_tuned" | "raw_ff25"
+  active_model: "real2sim_v22_tau75_aux" # 可选: "real2sim_v22_tau75_aux" | "real2sim_v22_tau70_aux" | "ff12_tuned"
   models:
-    real2sim_ff65_15:                   # 默认 v1 兼容版：Real2Sim 181723 动力学 + 双态发弹延迟(76/30ms)微调版
-      onnx_path: "model/v4_real2sim_20261219_ft_fire/v3_real2sim_ff65_15.onnx"
-      pt_path: "model/v4_real2sim_20261219_ft_fire/v3_final.pt"
+    real2sim_v22_tau75_aux:             # 默认主力版：Real2Sim v2.2（686维冷热双态击发追踪 + 解耦击发时间线 + cl=[3.5,5.0], Move 95.4% / Spin 90.0% / SpMove 89.1%）
+      onnx_path: "model/real2sim_v22/v3_real2sim_v22_ff72_22_cl35_50_tau075_aux.onnx"
+      pt_path: "model/real2sim_v22/v3_final.pt"
       baked_scalars:                    # [reexport] 与该 ONNX 图内常量严格绑定
         cam_off_pivot_m: [0.1650, -0.0524, -0.0097]
         r_imu_pitch_m: [-0.0455, 0.0, 0.0031]
-        dt_aim_ff_ms: 65.0
-        dt_aim_ff_yaw_ms: 65.0
-        dt_aim_ff_pitch_ms: 15.0
-        fire_tau: { tau_near: 0.65, d0_m: 3.2, slope: 0.06, tau_min: 0.50, spin_boost: 0.01 }
-        ballistics: { muzzle_fwd_m: 0.236, v_nom_ms: 24.5, air_drag_k: 0.019, g_ms2: 9.81, pitch_hard_deg: [-24.0, 28.0] }
-        residual_limits_rad: { yaw: 0.05, pitch: 0.035 }
-    real2sim_ff65_22_spin_aux:          # v2 实测65ms平移滞后补齐+小陀螺提前换板版（slow_w=0.8/hyst=0.05/slew=120ms/beta=0.60, Yaw 65ms / Pitch 22ms + aux_ff）
-      onnx_path: "model/v4_real2sim_20261219_ft_fire/v3_real2sim_ff65_22_spin_aux.onnx"
-      pt_path: "model/v4_real2sim_20261219_ft_fire/v3_final.pt"
-      baked_scalars:                    # [reexport] 与该 ONNX 图内常量严格绑定
-        cam_off_pivot_m: [0.1650, -0.0524, -0.0097]
-        r_imu_pitch_m: [-0.0455, 0.0, 0.0031]
-        dt_aim_ff_ms: 65.0
-        dt_aim_ff_yaw_ms: 65.0
+        dt_aim_ff_ms: 72.0
+        dt_aim_ff_yaw_ms: 72.0
         dt_aim_ff_pitch_ms: 22.0
-        fire_tau: { tau_near: 0.65, d0_m: 3.2, slope: 0.06, tau_min: 0.50, spin_boost: 0.01 }
-        ballistics: { muzzle_fwd_m: 0.236, v_nom_ms: 24.5, air_drag_k: 0.019, g_ms2: 9.81, pitch_hard_deg: [-24.0, 28.0] }
-        residual_limits_rad: { yaw: 0.05, pitch: 0.035 }
-    real2sim_ff38_22_spin_aux:          # v2 选板+小陀螺优化+横向滞后修复版（slow_w=0.8/hyst=0.05/slew=120ms/beta=0.60, Yaw 38ms / Pitch 22ms + aux_ff）
-      onnx_path: "model/v4_real2sim_20261219_ft_fire/v3_real2sim_ff38_22_spin_aux.onnx"
-      pt_path: "model/v4_real2sim_20261219_ft_fire/v3_final.pt"
+        fire_tau: { tau_near: 0.75, d0_m: 3.2, slope: 0.025, tau_min: 0.62, spin_boost: 0.01 }
+        ballistics: { muzzle_fwd_m: 0.236, v_nom_ms: 23.5, air_drag_k: 0.019, g_ms2: 9.81, pitch_hard_deg: [-24.0, 28.0] }
+        residual_limits_rad: { yaw: 0.07, pitch: 0.035 }
+    real2sim_v22_tau70_aux:             # 高射速均衡版：Real2Sim v2.2（tau=0.70, AllHit 89.74% / AllHPS 10.17）
+      onnx_path: "model/real2sim_v22/v3_real2sim_v22_ff72_22_cl35_50_tau070_aux.onnx"
+      pt_path: "model/real2sim_v22/v3_final.pt"
       baked_scalars:                    # [reexport] 与该 ONNX 图内常量严格绑定
         cam_off_pivot_m: [0.1650, -0.0524, -0.0097]
         r_imu_pitch_m: [-0.0455, 0.0, 0.0031]
-        dt_aim_ff_ms: 38.0
-        dt_aim_ff_yaw_ms: 38.0
+        dt_aim_ff_ms: 72.0
+        dt_aim_ff_yaw_ms: 72.0
         dt_aim_ff_pitch_ms: 22.0
-        fire_tau: { tau_near: 0.65, d0_m: 3.2, slope: 0.06, tau_min: 0.50, spin_boost: 0.01 }
-        ballistics: { muzzle_fwd_m: 0.236, v_nom_ms: 24.5, air_drag_k: 0.019, g_ms2: 9.81, pitch_hard_deg: [-24.0, 28.0] }
-        residual_limits_rad: { yaw: 0.05, pitch: 0.035 }
-    real2sim_ff18_22_spin_aux:          # v2 选板+小陀螺优化版（slow_w=0.8/hyst=0.05/slew=120ms/beta=0.60, Yaw 18ms / Pitch 22ms + aux_ff）
-      onnx_path: "model/v4_real2sim_20261219_ft_fire/v3_real2sim_ff18_22_spin_aux.onnx"
-      pt_path: "model/v4_real2sim_20261219_ft_fire/v3_final.pt"
-      baked_scalars:                    # [reexport] 与该 ONNX 图内常量严格绑定
-        cam_off_pivot_m: [0.1650, -0.0524, -0.0097]
-        r_imu_pitch_m: [-0.0455, 0.0, 0.0031]
-        dt_aim_ff_ms: 18.0
-        dt_aim_ff_yaw_ms: 18.0
-        dt_aim_ff_pitch_ms: 22.0
-        fire_tau: { tau_near: 0.65, d0_m: 3.2, slope: 0.06, tau_min: 0.50, spin_boost: 0.01 }
-        ballistics: { muzzle_fwd_m: 0.236, v_nom_ms: 24.5, air_drag_k: 0.019, g_ms2: 9.81, pitch_hard_deg: [-24.0, 28.0] }
-        residual_limits_rad: { yaw: 0.05, pitch: 0.035 }
-    real2sim_ff38_22_aux:               # v2 速度前馈实测残余滞后标定版（2026-12-20 sysid_v2_ff_on: Yaw 38ms / Pitch 22ms + aux_ff [1,4]）
-      onnx_path: "model/v4_real2sim_20261219_ft_fire/v3_real2sim_ff38_22_aux.onnx"
-      pt_path: "model/v4_real2sim_20261219_ft_fire/v3_final.pt"
-      baked_scalars:                    # [reexport] 与该 ONNX 图内常量严格绑定
-        cam_off_pivot_m: [0.1650, -0.0524, -0.0097]
-        r_imu_pitch_m: [-0.0455, 0.0, 0.0031]
-        dt_aim_ff_ms: 38.0
-        dt_aim_ff_yaw_ms: 38.0
-        dt_aim_ff_pitch_ms: 22.0
-        fire_tau: { tau_near: 0.65, d0_m: 3.2, slope: 0.06, tau_min: 0.50, spin_boost: 0.01 }
-        ballistics: { muzzle_fwd_m: 0.236, v_nom_ms: 24.5, air_drag_k: 0.019, g_ms2: 9.81, pitch_hard_deg: [-24.0, 28.0] }
-        residual_limits_rad: { yaw: 0.05, pitch: 0.035 }
-    real2sim_ff65_15_aux:               # v2 速度前馈过渡版（旧 v1 65/15ms 前瞻，保留备查）
-      onnx_path: "model/v4_real2sim_20261219_ft_fire/v3_real2sim_ff65_15_aux.onnx"
-      pt_path: "model/v4_real2sim_20261219_ft_fire/v3_final.pt"
-      baked_scalars:                    # [reexport] 与该 ONNX 图内常量严格绑定
-        cam_off_pivot_m: [0.1650, -0.0524, -0.0097]
-        r_imu_pitch_m: [-0.0455, 0.0, 0.0031]
-        dt_aim_ff_ms: 65.0
-        dt_aim_ff_yaw_ms: 65.0
-        dt_aim_ff_pitch_ms: 15.0
-        fire_tau: { tau_near: 0.65, d0_m: 3.2, slope: 0.06, tau_min: 0.50, spin_boost: 0.01 }
-        ballistics: { muzzle_fwd_m: 0.236, v_nom_ms: 24.5, air_drag_k: 0.019, g_ms2: 9.81, pitch_hard_deg: [-24.0, 28.0] }
-        residual_limits_rad: { yaw: 0.05, pitch: 0.035 }
-    ff12_tuned:                         # 备用：上一版零重训闭环校准版
+        fire_tau: { tau_near: 0.70, d0_m: 3.2, slope: 0.025, tau_min: 0.62, spin_boost: 0.01 }
+        ballistics: { muzzle_fwd_m: 0.236, v_nom_ms: 23.5, air_drag_k: 0.019, g_ms2: 9.81, pitch_hard_deg: [-24.0, 28.0] }
+        residual_limits_rad: { yaw: 0.07, pitch: 0.035 }
+    ff12_tuned:                         # 备用：历史 v4.1 685维兼容版
       onnx_path: "model/v4_model_a_v41_fix/v3_final_ff12_tuned.onnx"
       pt_path: "model/v4_model_a_v41_fix/v3_final.pt"
       baked_scalars:                    # [reexport] 与该 ONNX 图内常量严格绑定
@@ -105,16 +57,6 @@ meta:
         r_imu_pitch_m: [-0.0455, 0.0, 0.0031]
         dt_aim_ff_ms: 12.0
         fire_tau: { tau_near: 0.73, d0_m: 3.2, slope: 0.06, tau_min: 0.50, spin_boost: 0.01 }
-        ballistics: { muzzle_fwd_m: 0.236, v_nom_ms: 24.5, air_drag_k: 0.019, g_ms2: 9.81, pitch_hard_deg: [-10.0, 45.0] }
-        residual_limits_rad: { yaw: 0.05, pitch: 0.035 }
-    raw_ff25:                           # 备用：原版训练导出
-      onnx_path: "model/v4_model_a_v41_fix/v3_final.onnx"
-      pt_path: "model/v4_model_a_v41_fix/v3_final.pt"
-      baked_scalars:                    # [reexport]
-        cam_off_pivot_m: [0.1650, -0.0524, -0.0097]
-        r_imu_pitch_m: [-0.0455, 0.0, 0.0031]
-        dt_aim_ff_ms: 25.0
-        fire_tau: { tau_near: 0.75, d0_m: 3.5, slope: 0.06, tau_min: 0.48, spin_boost: 0.06 }
         ballistics: { muzzle_fwd_m: 0.236, v_nom_ms: 24.5, air_drag_k: 0.019, g_ms2: 9.81, pitch_hard_deg: [-10.0, 45.0] }
         residual_limits_rad: { yaw: 0.05, pitch: 0.035 }
 
@@ -139,15 +81,15 @@ model_contract:
     opset: 17
     inputs:
       obs:  { shape: [1, 78],     dtype: "float32" }
-      h_in: { shape: [1, 1, 685], dtype: "float32" }
+      h_in: { shape: [1, 1, 686], dtype: "float32" }
     outputs:
       action_mean: { shape: [1, 3],     dtype: "float32" }
       est_pred:    { shape: [1, 15],    dtype: "float32" }
-      h_out:       { shape: [1, 1, 685], dtype: "float32" }
+      h_out:       { shape: [1, 1, 686], dtype: "float32" }
     obs_normalizer_in_graph: true       # RunningObsNormalizer 已烘焙在 ONNX 内，外部勿再归一化
 
   hidden_state:
-    flat_hidden: 685                    # [0:640] 2x320 GRU + [640:685] P1a/m4/Kalata-KF 缓存
+    flat_hidden: 686                    # [0:640] 2x320 GRU + [640:685] P1a/m4/KF + [685] warm_rem_s 冷热击发缓存
     usage: "首拍全零；每拍将 h_out 原样回灌 h_in；仅在目标切换或视觉超时重置"
 
   # 完整 78 维 obs 布局（写入前按 obs_scaling 缩放）：
@@ -341,7 +283,7 @@ timing:
     trigger_to_exit_delay_ms: 35.0      # 训练 DR: 28~42 ms
 
   referee:
-    v_prev_init_ms: 24.5
+    v_prev_init_ms: 23.5
     v_prev_valid_range_ms: [15.0, 30.0] # 过滤裁判系统偶发 0 或异常跳变
     heat_protection:
       enabled: true
@@ -353,7 +295,7 @@ timing:
 # ------------------------------------------------------------------------------
 ballistics_measured:
   calibrated: false
-  bullet_speed_range_ms: [24.0, 25.0]
+  bullet_speed_range_ms: [22.5, 24.8]
   air_drag_k_1_per_m: 0.019             # 训练 DR ±15%
 
 

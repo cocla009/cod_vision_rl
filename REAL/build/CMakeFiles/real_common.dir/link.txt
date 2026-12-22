@@ -1,2 +1,0 @@
-/usr/bin/ar qc libreal_common.a CMakeFiles/real_common.dir/src/common/calib_config.cpp.o
-/usr/bin/ranlib libreal_common.a

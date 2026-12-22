@@ -44,7 +44,7 @@ GIMBAL_CMD_STRUCT = struct.Struct("<B3x2fB3x")
 # PolicyOutput: 3f action, 15f est_pred, f infer_ms, B fire_ready, 3 pad, i cd.
 POLICY_OUT_STRUCT = struct.Struct("<3f15ffB3xi")
 OBS_DIM = 78
-HIDDEN_DIM = 685
+HIDDEN_DIM = 686
 DT_NS = 10_000_000
 DT_S = 0.01
 BASE_NOW_NS = 10_000_000_000

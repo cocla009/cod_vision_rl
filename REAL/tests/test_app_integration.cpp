@@ -787,8 +787,6 @@ bool test_v2_aux_dry_run(const std::string& cfg_path,
     s.replace(pos, from.size(), to);
     return true;
   };
-  CHECK(replace_once(yaml_text, "active_model: \"real2sim_ff65_15\"",
-                     "active_model: \"real2sim_ff65_15_aux\""));
   CHECK(replace_once(yaml_text, "protocol_version: 1", "protocol_version: 2"));
   const std::filesystem::path v2_cfg = tmp / "robot_calib_v2_aux.yaml";
   {

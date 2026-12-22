@@ -1,2 +1,0 @@
-/usr/bin/ar qc libreal_vision.a CMakeFiles/real_vision.dir/src/vision/camera_driver.cpp.o CMakeFiles/real_vision.dir/src/vision/classifier.cpp.o CMakeFiles/real_vision.dir/src/vision/traditional_detector.cpp.o CMakeFiles/real_vision.dir/src/vision/yolo_detector.cpp.o CMakeFiles/real_vision.dir/src/vision/armor_solver.cpp.o CMakeFiles/real_vision.dir/src/vision/target_selector.cpp.o CMakeFiles/real_vision.dir/src/vision/vision_pipeline.cpp.o
-/usr/bin/ranlib libreal_vision.a

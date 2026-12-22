@@ -36,12 +36,12 @@ int main(int argc, char** argv) {
       std::cerr << "[FAIL] active_model() returned null\n";
       return 1;
     }
-    if (cfg.meta.active_model != "real2sim_ff65_15" ||
-        active->onnx_path != "model/v4_real2sim_20261219_ft_fire/v3_real2sim_ff65_15.onnx") {
+    if (cfg.meta.active_model != "real2sim_v22_tau75_aux" ||
+        active->onnx_path != "model/real2sim_v22/v3_real2sim_v22_ff72_22_cl35_50_tau075_aux.onnx") {
       std::cerr << "[FAIL] unexpected meta.active_model / onnx_path\n";
       return 1;
     }
-    if (cfg.model_contract.obs_dim != 78 || cfg.model_contract.hidden_dim != 685 ||
+    if (cfg.model_contract.obs_dim != 78 || cfg.model_contract.hidden_dim != 686 ||
         cfg.model_contract.action_dim != 3 || cfg.model_contract.est_pred_dim != 15) {
       std::cerr << "[FAIL] model_contract shape parse mismatch\n";
       return 1;
@@ -109,7 +109,7 @@ int main(int argc, char** argv) {
         std::abs(vcfg.camera.exposure_us - 2000.0) > 1e-9 ||
         std::abs(vcfg.camera.gain_db - 12.0) > 1e-9 ||
         vcfg.detector.yolo.use_traditional_refine != true ||
-        vcfg.active_model_name != "real2sim_ff65_15" ||
+        vcfg.active_model_name != "real2sim_v22_tau75_aux" ||
         std::abs(vcfg.pnp_pos_div_m - 8.0) > 1e-9) {
       std::cerr << "[FAIL] load_vision_config convenience wrapper mismatch\n";
       return 1;

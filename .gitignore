@@ -4,6 +4,7 @@ __pycache__/
 *$py.class
 *.so
 .pytest_cache/
+REAL/build/
 
 # Local IDE / runtime / scratch outputs
 .vscode/
@@ -11,3 +12,5 @@ MUJOCO_LOG.TXT
 *.log
 *.mp4
 *.jsonl
+REAL/logs/blackbox/*.bbx
+REAL/logs/sysid/
