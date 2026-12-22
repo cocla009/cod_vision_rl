@@ -330,6 +330,7 @@ def predict_4plates_in_level_frame(
     dt_acc_max: float = 0.25,
     use_singer_acc: bool = False,
     tau_singer: float = 0.18,
+    no_spin_acc: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Differentiably extrapolate all 4 armor plates in L(t) at future time t + dt.
@@ -353,11 +354,14 @@ def predict_4plates_in_level_frame(
         dt_acc = torch.clamp(dt, min=0.0, max=float(dt_acc_max))
         acc_coeff = 0.5 * dt_acc * dt_acc
 
-    dtheta = (
-        state["omega"].unsqueeze(-1) * dt
-        + state["omega_dot"].unsqueeze(-1) * dt2
-        + state["omega_ddot"].unsqueeze(-1) * dt3
-    )
+    if no_spin_acc:
+        dtheta = state["omega"].unsqueeze(-1) * dt
+    else:
+        dtheta = (
+            state["omega"].unsqueeze(-1) * dt
+            + state["omega_dot"].unsqueeze(-1) * dt2
+            + state["omega_ddot"].unsqueeze(-1) * dt3
+        )
 
     offsets = dt.new_tensor([0.0, 0.5 * math.pi, math.pi, 1.5 * math.pi])
     theta = state["phi"].unsqueeze(-1) + offsets + dtheta  # [..., 4]
@@ -710,7 +714,12 @@ def differentiable_4plate_ballistics(
     if dt_fire_est is not None:
         t_imp_4 = tof + dt_fire_est.unsqueeze(-1)
         pos_f4, norm_f4, _ = predict_4plates_in_level_frame(
-            state, t_imp_4, dt_acc_max=dt_acc_max, use_singer_acc=use_singer_acc, tau_singer=tau_singer
+            state,
+            t_imp_4,
+            dt_acc_max=dt_acc_max,
+            use_singer_acc=use_singer_acc,
+            tau_singer=tau_singer,
+            no_spin_acc=bool(center_lock_no_acc),
         )
         hf_4 = torch.clamp(torch.sqrt(pos_f4[..., 0] ** 2 + pos_f4[..., 1] ** 2 + 1e-10), min=0.15)
         dz_f4 = pos_f4[..., 2] + 0.5 * GRAVITY_MS2 * tof * tof

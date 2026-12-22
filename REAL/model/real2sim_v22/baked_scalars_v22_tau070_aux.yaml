@@ -9,10 +9,10 @@ baked_scalars:
   - 0.0031
   dt_aim_ff_ms: 72.0
   fire_tau:
-    tau_near: 0.7
+    tau_near: 0.58
     d0_m: 3.2
     slope: 0.025
-    tau_min: 0.62
+    tau_min: 0.54
     spin_boost: 0.01
   ballistics:
     muzzle_fwd_m: 0.236
@@ -34,6 +34,6 @@ baked_scalars:
     v_deadband_ms: 0.75
     no_acc: true
   fire_delay_track_ms:
-    warm: 32.0
-    cold: 70.0
+    warm: 60.0
+    cold: 75.0
     warm_window: 120.0
