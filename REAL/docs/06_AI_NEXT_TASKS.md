@@ -1,6 +1,6 @@
 # 06. 交给下一个 AI 执行的任务清单
 
-> 更新日期：2026-12-20  
+> 更新日期：2026-12-22  
 > **给下一位 AI 的入口提示**：开始任何修改前，请先读 [REAL/AGENTS.md](../AGENTS.md) 与 [REAL/project/agent/HANDOFF.md](../project/agent/HANDOFF.md)；若任务涉及 `SIM/` 目录，请同时遵守 `SIM/AGENTS.md` 并在两侧分别记录结果。
 
 ---
@@ -95,6 +95,31 @@
   1. 在 `SIM/sim/virtual_vision.py` 中引入与实车黑盒匹配的**单板斜角 PnP 法向非线性畸变与长宽比半径遮挡分布 DR**（模拟单板进场/离场角速度畸变与低双板率）；
   2. 在 `SIM/train/v3_networks.py` 的 `kalman_prior` / 状态估计分支中收紧 `omega` 过程噪声 `Q_w`（或增加高速一阶因果低通），压制单板锯齿震荡，目标实车恒速靶 `est_omega` 稳死在 `±0.2 rad/s` 内（对齐并超越同济 EKF 稳定性）；
   3. 同步增强双半径长方形低双板率下的 `r_A / r_B` 单板运动辨识与实测冷/热击发延迟标定，在 4090 上做 30–60 分钟 Real2Sim v2.3 精调并用实车 `.bbx` 回放闭环验收。
+
+### AI-TASK-7（待执行）：Real2Sim v2.4 整体精度优化（消除旋转超前偏置、慢旋换板脱靶、Yaw 突变滞后与高低板 Pitch 劈裂）
+- **背景与实测证据（2026-12-22 v2.3 实车黑匣子 `blackbox_1112757070844.bbx` & `blackbox_1368922652637.bbx` + 实测视频诊断）**：
+  - 静止/平移已达 `|dy|<=1.6°: 97.3%~97.7%`（17.7 Hz），高速旋转实车锁心 `act_yaw std = 0.33°`、`est_omega std = 0.449 rad/s`、`Pitch |dp|<=1.6° = 97.2%`；当前最佳模型已归档至 `REAL/model/best/`。
+  - **4 个待消除核心瓶颈**：
+    1. **全转速段系统性旋转前沿超前（Over-Lead）**：静止基准 `-0.40°`，但旋转后全转速段均向旋转前方边缘偏移 `+0.7°~+1.0°`（由 `ff_yaw=72ms` 叠加 v2 `aux_ff`、`dt_fire_warm/cold=60/75ms` 偏早 ~10ms、烘焙弹速 `23.5` 低于实测中位数 `24.0 m/s` 三者同向叠加引起）；
+    2. **慢/中旋（`1.0~4.0 rad/s`）换板追离场板太晚**：`SlowSpin PLATE-SWITCH` 均值偏 `+2.14°~+3.30°`，`|dy|<=1.6°` 骤降至 `23.4%~33.3%`（因有效选板角 `cos_inc_65` 放宽至 65° 且 `center_lock=[3.5, 5.0]` 偏高）；
+    3. **Yaw 突变/换目标响应偏慢**：KF 马氏距离门控 `gate_p = clamp(3.0 / maha_p, 0.25, 1.0)` 把真实大跳变误当离群点压制 100~200ms，且主机侧 `yaw_scale_rad=0.20`（`11.46°`）在 >15° 跳变时饱和限速；
+    4. **高低装甲板 `1.12°` Pitch 劈裂**：10% 低双板率下 `est_dz` 塌缩近 0（实测 `-0.011` vs 真实 `7.4cm`），导致高板偏低 `-0.30°`、低板偏高 `+0.82°`。
+- **5 阶段执行计划**：
+  1. **Stage 1（零重训离线摸底）**：基于 `REAL/model/best/v3_final.pt` 对齐实测弹速 `v_nom=24.0 m/s`，在 `bbx_1112` + `bbx_1368` 上离线扫参 `ff_yaw`（`45/52/60ms`）、`dt_fire`（`warm 48~55ms / cold 63~70ms`）与 `center_lock`（`[2.5, 3.8]` vs `[3.0, 4.5]`），锁定使慢/中/高速旋均值归零的最优物理标量组合。
+  2. **Stage 2（Yaw 突变响应加速）**：
+     - `REAL/src/control/safety_guard.cpp`：新增大角度饱和快速拉枪（Slew Boost）——小角度（`<10°`）完全不变以保留丝滑平移，仅当 `|act[0]| >= 0.92` 且原始视觉偏角同向 `>10°` 时平滑放开单拍拉枪步长至 `25°`（同步补单测）；
+     - `SIM/train/v3_networks.py`：在 `compute_v4_causal_sequence` 中新增连续 2 帧同向大创新（`maha_p > 3.5`）快速解锁，放宽 `gate_p` 并拉升 `P_pos`，将突变收敛压至 `<80ms`。
+  3. **Stage 3（慢/中旋切板 + 高低板高度差记忆强化）**：
+     - `SIM/train/v3_networks.py`：收紧有效选板/开火斜角（`65° → 48°~50°`）并应用 Stage 1 最优 `center_lock` 与延迟/弹速参数；
+     - `SIM/sim/target_arena.py` & `SIM/train/v3_losses.py`：提高双高度长方形靶占比（`50% → 65%`）与 `dz_max`（`0.08 → 0.11m`），强化 `dz_half_12` 监督权重，使 GRU 在 10% 低双板率下也能通过单板交替记住高低板差。
+  4. **Stage 4（Real2Sim v2.4 云端精调）**：新建 `SIM/train/launch_real2sim_v24_cloud.sh`，从 `REAL/model/best/v3_final.pt` 热启动，在 RTX 4090 上执行 Stage A（6 轮全模块，加密 `1.5~4.0 rad/s` 慢中旋）+ Stage B（2 轮纯 on-policy `fire_residual`），导出 `tau=0.60 / 0.65` 两个 `*_aux.onnx`（保持 `flat_h=686` 零协议改动）。
+  5. **Stage 5（实车黑匣子量化验收与部署）**：在 `bbx_1112` + `bbx_1368` 上离线对比 `best (v2.3)` vs `v2.4`，满足全部验收门槛后再推送 `origin/main` 与 `cod2`（严禁覆盖 `cod2` 现场标定 `aim_trim`）。
+- **验收标准**：
+  - `SlowSpin |dy|<=1.6°` 从 `56%` 提升至 `>= 72%`（`|dy|<=2.2° >= 80%`）；
+  - `HighSpin |dy|<=2.2°` 从 `75%` 提升至 `>= 83%`，均值回归中心（`|mean| < 0.25°`）；
+  - 高低板 Pitch 劈裂从 `1.12°` 收窄至 `< 0.50°`；
+  - `|cam_yaw| > 10°` 大跳变收敛时间 `< 80ms`，且小角度平移保持 97%+ 精度与丝滑感；
+  - `ctest` 8/8 PASS、`SIM` 全量单测 + ONNX 10 步 parity `< 1e-5`。
 
 ---
 
