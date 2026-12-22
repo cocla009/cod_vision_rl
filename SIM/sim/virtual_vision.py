@@ -58,6 +58,10 @@ class VirtualVisionPipeline:
         self.pnp_flip_prob_max = float(dr_cfg.get("pnp_flip_prob_max", 0.28))
         self.vis_cos_thresh = torch.full((self.N,), math.cos(math.radians(70.0)), device=device)
         self.dropout_prob = torch.full((self.N,), 0.03, device=device)
+        # Real2Sim v2.3: oblique single-plate IPPE PnP normal distortion + low dual-plate visibility DR
+        self.pnp_oblique_yaw_scale = torch.ones((self.N,), device=device)
+        self.pnp_oblique_asym_rad = torch.zeros((self.N,), device=device)
+        self.pnp_secondary_drop_prob = torch.zeros((self.N,), device=device)
 
         # Asynchronous camera FPS & delay ring buffer (max 6 steps = 60 ms)
         self.buf_len = 6
@@ -125,6 +129,26 @@ class VirtualVisionPipeline:
             vis_ang_deg = self._rand_range(env_ids, dr["visible_angle_limit_deg"], dr_scale)
             self.vis_cos_thresh[env_ids] = torch.cos(torch.deg2rad(vis_ang_deg))
             self.dropout_prob[env_ids] = self._rand_range(env_ids, dr["vision_dropout_prob"], dr_scale, mid=0.0).abs()
+            if "pnp_oblique_yaw_scale" in dr:
+                self.pnp_oblique_yaw_scale[env_ids] = self._rand_range(
+                    env_ids, dr["pnp_oblique_yaw_scale"], dr_scale
+                )
+            else:
+                self.pnp_oblique_yaw_scale[env_ids] = 1.0
+            if "pnp_oblique_asym_rad" in dr:
+                self.pnp_oblique_asym_rad[env_ids] = self._rand_range(
+                    env_ids, dr["pnp_oblique_asym_rad"], dr_scale, mid=0.0
+                )
+            else:
+                self.pnp_oblique_asym_rad[env_ids] = 0.0
+            if "pnp_secondary_drop_prob" in dr:
+                self.pnp_secondary_drop_prob[env_ids] = torch.clamp(
+                    self._rand_range(env_ids, dr["pnp_secondary_drop_prob"], dr_scale),
+                    min=0.0,
+                    max=0.95,
+                )
+            else:
+                self.pnp_secondary_drop_prob[env_ids] = 0.0
 
             fps = self._rand_range(env_ids, dr["vision_fps_range"], dr_scale)
             self.cam_period_s[env_ids] = 1.0 / torch.clamp(fps, min=30.0)
@@ -145,6 +169,9 @@ class VirtualVisionPipeline:
             self.corner_noise_base[env_ids] = 0.5
             self.vis_cos_thresh[env_ids] = math.cos(math.radians(70.0))
             self.dropout_prob[env_ids] = 0.0
+            self.pnp_oblique_yaw_scale[env_ids] = 1.0
+            self.pnp_oblique_asym_rad[env_ids] = 0.0
+            self.pnp_secondary_drop_prob[env_ids] = 0.0
             self.cam_period_s[env_ids] = 1.0 / 100.0
             self.cam_accum_s[env_ids] = 0.0
             self.vis_delay_steps[env_ids] = 1
@@ -228,8 +255,8 @@ class VirtualVisionPipeline:
         sel2_idx = top3_idx[:, 1]
         sel3_idx = top3_idx[:, 2]
         valid1_now = top3_vals[:, 0] < 1e11
-        valid2_now = top3_vals[:, 1] < 1e11
-        valid3_now = top3_vals[:, 2] < 1e11
+        valid2_now = (top3_vals[:, 1] < 1e11) & (torch.rand(N, device=dev) >= self.pnp_secondary_drop_prob)
+        valid3_now = (top3_vals[:, 2] < 1e11) & (torch.rand(N, device=dev) >= self.pnp_secondary_drop_prob)
 
         self.selected_plate_idx = sel1_idx
         self.selected_plate2_idx = sel2_idx
@@ -286,6 +313,17 @@ class VirtualVisionPipeline:
             do_flip = torch.rand(N, device=dev) < (flip_excess * self.pnp_flip_prob_max)
 
             norm_noisy = sel_norm_c.clone()
+            # Real2Sim v2.3: oblique single-plate IPPE PnP nonlinear yaw compression + enter/leave asymmetry
+            alpha_pnp = torch.atan2(norm_noisy[:, 1], torch.clamp(-norm_noisy[:, 0], min=1e-4))
+            sin_a = torch.sin(alpha_pnp)
+            alpha_dist = alpha_pnp * self.pnp_oblique_yaw_scale + self.pnp_oblique_asym_rad * (sin_a * sin_a)
+            d_alpha = torch.clamp(alpha_dist - alpha_pnp, min=-0.55, max=0.55)
+            cd_a = torch.cos(d_alpha)
+            sd_a = torch.sin(d_alpha)
+            nx_rot = norm_noisy[:, 0] * cd_a + norm_noisy[:, 1] * sd_a
+            ny_rot = -norm_noisy[:, 0] * sd_a + norm_noisy[:, 1] * cd_a
+            norm_noisy[:, 0] = nx_rot
+            norm_noisy[:, 1] = ny_rot
             norm_noisy[:, 1] = torch.where(do_flip, -norm_noisy[:, 1], norm_noisy[:, 1])
             rot_jitter = 0.03 + 0.025 * (d_true / 4.0)
             norm_noisy = norm_noisy + torch.randn_like(norm_noisy) * rot_jitter.unsqueeze(-1)

@@ -848,6 +848,8 @@ def save_v3_checkpoint(
                 "pitch_max_rad": getattr(policy, "pitch_max_rad", _BALLISTICS_CFG.pitch_max_rad),
                 "center_lock_lo_rads": getattr(policy, "center_lock_lo_rads", 0.0),
                 "center_lock_hi_rads": getattr(policy, "center_lock_hi_rads", 0.0),
+                "center_lock_v_deadband_ms": getattr(policy, "center_lock_v_deadband_ms", 0.0),
+                "center_lock_no_acc": getattr(policy, "center_lock_no_acc", False),
                 "use_fire_delay_track": getattr(policy, "use_fire_delay_track", False),
                 "dt_fire_warm_s": getattr(policy, "dt_fire_warm_s", 0.032),
                 "dt_fire_cold_s": getattr(policy, "dt_fire_cold_s", 0.070),
@@ -952,6 +954,8 @@ def main() -> None:
     p.add_argument("--hyst_gain", type=float, default=-1.0, help="Optional override for plate-selection hyst_gain")
     p.add_argument("--center_lock_lo", type=float, default=0.0, help="High-spin center-lock ramp start |omega| (rad/s)")
     p.add_argument("--center_lock_hi", type=float, default=0.0, help="High-spin center-lock ramp end |omega| (rad/s)")
+    p.add_argument("--center_lock_v_deadband", type=float, default=-1.0, help="High-spin center-lock translational velocity deadband (m/s; <0 keeps ckpt/0.0)")
+    p.add_argument("--center_lock_no_acc", type=int, default=-1, help="1=disable spurious acc/spin-acc in high-spin center-lock (-1 keeps ckpt/False)")
     p.add_argument("--use_fire_delay_track", type=int, default=0, help="1=enable Real2Sim v2.2 in-graph cold/warm fire-delay tracker + decoupled fire timing")
     p.add_argument("--dt_fire_warm_s", type=float, default=0.032, help="Warm burst fire delay (s) for decoupled fire timing")
     p.add_argument("--dt_fire_cold_s", type=float, default=0.070, help="Cold first-shot fire delay (s) for decoupled fire timing")
@@ -1010,6 +1014,10 @@ def main() -> None:
             if args.center_lock_hi > args.center_lock_lo and args.center_lock_hi > 0.0:
                 policy.center_lock_lo_rads = float(args.center_lock_lo)
                 policy.center_lock_hi_rads = float(args.center_lock_hi)
+            if args.center_lock_v_deadband >= 0.0:
+                policy.center_lock_v_deadband_ms = float(args.center_lock_v_deadband)
+            if args.center_lock_no_acc >= 0:
+                policy.center_lock_no_acc = bool(args.center_lock_no_acc)
             if args.use_fire_delay_track:
                 policy.use_fire_delay_track = True
                 policy.dt_fire_warm_s = float(args.dt_fire_warm_s)
@@ -1031,6 +1039,7 @@ def main() -> None:
             f"[V3 Resume] Loaded {args.resume} | fire_tau={float(policy.fire_tau.item()):.2f} | "
             f"ff_yaw={getattr(policy, 'dt_aim_ff_yaw', 0.0)*1000:.1f}ms ff_pitch={getattr(policy, 'dt_aim_ff_pitch', 0.0)*1000:.1f}ms | "
             f"v_nom={getattr(policy, 'v_bullet_nom', 24.5):.2f}m/s cl=[{getattr(policy, 'center_lock_lo_rads', 0.0):.1f},{getattr(policy, 'center_lock_hi_rads', 0.0):.1f}] "
+            f"cl_db={getattr(policy, 'center_lock_v_deadband_ms', 0.0):.2f} cl_noacc={int(getattr(policy, 'center_lock_no_acc', False))} "
             f"fire_trk={int(getattr(policy, 'use_fire_delay_track', False))}({getattr(policy, 'dt_fire_warm_s', 0.032)*1000:.0f}/{getattr(policy, 'dt_fire_cold_s', 0.070)*1000:.0f}ms) "
             f"res_y={math.degrees(getattr(policy, 'res_max_yaw_rad', 0.05)):.2f}deg | "
             f"ball_e2e={int(getattr(policy, 'use_ball_lead_loss', False))} fire41={int(getattr(policy, 'use_fire_v41', False))} | "
@@ -1073,6 +1082,10 @@ def main() -> None:
             use_fire_v41=bool(args.use_fire_v41),
             head_dropout=float(args.head_dropout),
             dt_aim_ff=float(args.dt_aim_ff),
+            center_lock_lo_rads=float(args.center_lock_lo),
+            center_lock_hi_rads=float(args.center_lock_hi),
+            center_lock_v_deadband_ms=max(0.0, float(args.center_lock_v_deadband)),
+            center_lock_no_acc=bool(args.center_lock_no_acc == 1),
             use_fire_delay_track=bool(args.use_fire_delay_track),
             dt_fire_warm_s=float(args.dt_fire_warm_s),
             dt_fire_cold_s=float(args.dt_fire_cold_s),
