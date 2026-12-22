@@ -314,8 +314,8 @@ tunables:
   aim_trim:
     calibrated: false
     # 小幅静态残差微调 (rad)：+yaw 向左，+pitch 向上；大偏差请先查外参/PnP
-    yaw_bias_rad: 0.013963
-    pitch_bias_rad: 0.01
+    yaw_bias_rad: -0.008
+    pitch_bias_rad: 0.005
     max_abs_bias_deg: 2.0
 
   latency_trim:
@@ -338,7 +338,7 @@ runtime:                                # [host]
     device: "/dev/ttyACM0"
     baudrate: 921600
     rx_timeout_ms: 20.0
-    protocol_version: 1                 # 1 = v1 legacy (default, 100% MCU compatible) | 2 = CRC16 v2
+    protocol_version: 2                 # 1 = v1 legacy (default, 100% MCU compatible) | 2 = CRC16 v2
   state_machine:
     h_reset_on_target_switch: true
     occlusion_hold_ms: 50.0             # 0~50 ms 持帧（沿用 ONNX hold_latched 路径）

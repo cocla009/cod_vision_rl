@@ -71,8 +71,8 @@ int main(int argc, char** argv) {
     }
     if (cfg.tunables.fire_control.enabled != true ||
         std::abs(cfg.tunables.fire_control.fire_logit_threshold) > 1e-9 ||
-        std::abs(cfg.tunables.aim_trim.yaw_bias_rad - 0.013963) > 1e-9 ||
-        std::abs(cfg.tunables.aim_trim.pitch_bias_rad - 0.01) > 1e-9 ||
+        std::abs(cfg.tunables.aim_trim.yaw_bias_rad + 0.008) > 1e-9 ||
+        std::abs(cfg.tunables.aim_trim.pitch_bias_rad - 0.005) > 1e-9 ||
         cfg.tunables.latency_trim.calibrated != true ||
         std::abs(cfg.tunables.latency_trim.vision_age_bias_ms - 7.206) > 1e-9) {
       std::cerr << "[FAIL] tunables parse mismatch\n";

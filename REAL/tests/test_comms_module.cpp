@@ -565,6 +565,7 @@ bool test_calibrator_enemy_color_mapping(const CalibConfig& base) {
 
 bool test_comms_manager_loopback(const CalibConfig& base) {
   CalibConfig cfg = base;
+  cfg.runtime.comms.protocol_version = 1;
   cfg.runtime.comms.rx_timeout_ms = 5.0;
   auto mock = std::make_unique<MockTransport>();
   MockTransport* raw = mock.get();

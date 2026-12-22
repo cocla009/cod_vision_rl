@@ -3,8 +3,9 @@
 #include <chrono>
 #include <cmath>
 
-#ifdef REAL_ENABLE_HIK_CAMERA
 #include <opencv2/imgproc.hpp>
+
+#ifdef REAL_ENABLE_HIK_CAMERA
 #include "MvCameraControl.h"
 #endif
 
@@ -55,7 +56,9 @@ bool CameraDriver::open(const VisionConfig& config) {
   close();
   impl_->timing = config.timing_vision;
 #ifdef REAL_ENABLE_HIK_CAMERA
+#ifdef REAL_MVS_HAS_INITIALIZE
   MV_CC_Initialize();
+#endif
   MV_CC_DEVICE_INFO_LIST device_list{};
   const unsigned int transport = MV_GIGE_DEVICE | MV_USB_DEVICE;
   if (MV_CC_EnumDevices(transport, &device_list) != MV_OK || device_list.nDeviceNum == 0) {
@@ -79,7 +82,8 @@ bool CameraDriver::open(const VisionConfig& config) {
   if (hardware_trigger) {
     MV_CC_SetEnumValue(handle, "TriggerSource", 0u);  // Line0
   }
-  MV_CC_SetBoolValue(handle, "AcquisitionAutoExposure", config.camera.auto_exposure);
+  // GenICam enum node: 0=Off, 1=Once, 2=Continuous.
+  MV_CC_SetEnumValue(handle, "ExposureAuto", config.camera.auto_exposure ? 2u : 0u);
   MV_CC_SetFloatValue(handle, "ExposureTime", static_cast<float>(config.camera.exposure_us));
   MV_CC_SetFloatValue(handle, "Gain", static_cast<float>(config.camera.gain_db));
   MV_CC_SetEnumValue(handle, "PixelFormat", PixelType_Gvsp_RGB8_Packed);
@@ -135,6 +139,17 @@ bool CameraDriver::grab(cv::Mat& bgr, int64_t& exposure_ts_ns) {
   if (info.enPixelType == PixelType_Gvsp_RGB8_Packed) {
     cv::Mat rgb(height, width, CV_8UC3, frame_out.pBufAddr);
     cv::cvtColor(rgb, bgr, cv::COLOR_RGB2BGR);
+  } else if (info.enPixelType == PixelType_Gvsp_BGR8_Packed) {
+    cv::Mat tmp(height, width, CV_8UC3, frame_out.pBufAddr);
+    bgr = tmp.clone();
+  } else if (info.enPixelType == PixelType_Gvsp_BayerRG8) {
+    // MV-CS016-10UC streams BayerRG8 only; demosaic on host with OpenCV.
+    // Avoids MVS libMediaProcess.so, whose dlopen can fail when the process
+    // also loads a system libswscale.so.7 (symbol version LIBSWSCALE_6/7 clash).
+    const cv::Mat raw(height, width, CV_8UC1, frame_out.pBufAddr);
+    // GenICam BayerRG8 = RGGB; OpenCV names Bayer constants from row 2, cols 2-3,
+    // so RGGB maps to COLOR_BayerBG2BGR (COLOR_BayerRG2BGR would swap R/B).
+    cv::cvtColor(raw, bgr, cv::COLOR_BayerBG2BGR);
   } else {
     // Convert via MVS to RGB8_Packed, then RGB->BGR via OpenCV to avoid MVS
     // BGR8 channel-order quirks across Hikrobot camera models/SDK versions.

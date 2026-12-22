@@ -278,6 +278,7 @@ bool test_full_chain_integration(const CalibConfig& base) {
   cfg.runtime.blackbox_log.output_dir = tmp.string();
   cfg.runtime.blackbox_log.flush_interval_steps = 5;
 
+  cfg.runtime.comms.protocol_version = 1;
   auto mock = std::make_unique<MockTransport>();
   MockTransport* raw = mock.get();
   CommsManager comms(cfg, std::move(mock));
@@ -442,6 +443,7 @@ bool test_full_chain_integration(const CalibConfig& base) {
 
 bool test_mode_switch_clears_state_and_blocks_unauthorized(const CalibConfig& base) {
   CalibConfig cfg = base;
+  cfg.runtime.comms.protocol_version = 1;
   cfg.runtime.comms.rx_timeout_ms = 5.0;
   cfg.runtime.blackbox_log.enabled = false;
 
@@ -787,7 +789,9 @@ bool test_v2_aux_dry_run(const std::string& cfg_path,
     s.replace(pos, from.size(), to);
     return true;
   };
-  CHECK(replace_once(yaml_text, "protocol_version: 1", "protocol_version: 2"));
+  if (yaml_text.find("protocol_version: 2") == std::string::npos) {
+    CHECK(replace_once(yaml_text, "protocol_version: 1", "protocol_version: 2"));
+  }
   const std::filesystem::path v2_cfg = tmp / "robot_calib_v2_aux.yaml";
   {
     std::ofstream out(v2_cfg);

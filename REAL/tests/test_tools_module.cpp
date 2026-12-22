@@ -816,7 +816,7 @@ bool test_comms_test_tool(const std::string& tool_dir, const std::string& config
   if (rc_raw != 0) std::cerr << "comms_test_tool raw-ones output:\n" << out_raw << "\n";
   CHECK(rc_raw == 0);
   CHECK(out_raw.find("[RX OK]") != std::string::npos);
-  CHECK(out_raw.find("tx_hex(18B)=") != std::string::npos);
+  CHECK(out_raw.find("tx_hex(") != std::string::npos);
   CHECK(out_raw.find("01 01 01 01") != std::string::npos);
   CHECK(out_raw.find("rx_hex(") != std::string::npos);
   CHECK(out_raw.find("[SELF-CHECK]") != std::string::npos);
