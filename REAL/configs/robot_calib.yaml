@@ -23,9 +23,33 @@ meta:
   schema_version: 2
   updated: "2026-12-22"
   robot_name: "果冻布丁总装配"           # 按实车修改
-  active_model: "real2sim_v23_tau60_aux" # 可选: "real2sim_v23_tau60_aux" | "real2sim_v23_tau65_aux" | "real2sim_v22_tau70_aux" | "real2sim_v22_tau75_aux" | "ff12_tuned"
+  active_model: "real2sim_v24_tau65_aux" # 可选: "real2sim_v24_tau65_aux" | "real2sim_v24_tau60_aux" | "real2sim_v23_tau60_aux" | "real2sim_v22_tau70_aux" | "ff12_tuned"
   models:
-    real2sim_v23_tau60_aux:             # 默认主力版：Real2Sim v2.3（斜角 PnP 畸变 + 低双板率脱敏微调，实车高速旋转 est_omega std 1.00->0.295 rad/s，60/75ms 击发延迟）
+    real2sim_v24_tau65_aux:             # 默认主力版：Real2Sim v2.4（59M帧深度精训 + 非对称leaving_angle=30° + cl=[2.6,4.0] + KF突变快解锁 + 双高度dz强化，实车 SlowSpin 86.4% / MidSpin 88.9% / HighSpin 78.5% / Static 98.5%）
+      onnx_path: "model/real2sim_v24/v3_real2sim_v24_ff50_22_cl26_40_lv30_tau065_aux.onnx"
+      pt_path: "model/real2sim_v24/v3_final.pt"
+      baked_scalars:                    # [reexport] 与该 ONNX 图内常量严格绑定
+        cam_off_pivot_m: [0.1650, -0.0524, -0.0097]
+        r_imu_pitch_m: [-0.0455, 0.0, 0.0031]
+        dt_aim_ff_ms: 50.0
+        dt_aim_ff_yaw_ms: 50.0
+        dt_aim_ff_pitch_ms: 22.0
+        fire_tau: { tau_near: 0.65, d0_m: 3.2, slope: 0.025, tau_min: 0.55, spin_boost: 0.01 }
+        ballistics: { muzzle_fwd_m: 0.236, v_nom_ms: 24.0, air_drag_k: 0.019, g_ms2: 9.81, pitch_hard_deg: [-24.0, 28.0] }
+        residual_limits_rad: { yaw: 0.07, pitch: 0.035 }
+    real2sim_v24_tau60_aux:             # 高射速版：Real2Sim v2.4（tau=0.60，更激进开火）
+      onnx_path: "model/real2sim_v24/v3_real2sim_v24_ff50_22_cl26_40_lv30_tau060_aux.onnx"
+      pt_path: "model/real2sim_v24/v3_final.pt"
+      baked_scalars:                    # [reexport] 与该 ONNX 图内常量严格绑定
+        cam_off_pivot_m: [0.1650, -0.0524, -0.0097]
+        r_imu_pitch_m: [-0.0455, 0.0, 0.0031]
+        dt_aim_ff_ms: 50.0
+        dt_aim_ff_yaw_ms: 50.0
+        dt_aim_ff_pitch_ms: 22.0
+        fire_tau: { tau_near: 0.60, d0_m: 3.2, slope: 0.025, tau_min: 0.55, spin_boost: 0.01 }
+        ballistics: { muzzle_fwd_m: 0.236, v_nom_ms: 24.0, air_drag_k: 0.019, g_ms2: 9.81, pitch_hard_deg: [-24.0, 28.0] }
+        residual_limits_rad: { yaw: 0.07, pitch: 0.035 }
+    real2sim_v23_tau60_aux:             # 备用：Real2Sim v2.3（斜角 PnP 畸变 + 低双板率脱敏微调，实车高速旋转 est_omega std 1.00->0.295 rad/s，60/75ms 击发延迟）
       onnx_path: "model/real2sim_v23/v3_real2sim_v23_ff72_22_cl35_50_tau060_aux.onnx"
       pt_path: "model/real2sim_v23/v3_final.pt"
       baked_scalars:                    # [reexport] 与该 ONNX 图内常量严格绑定
