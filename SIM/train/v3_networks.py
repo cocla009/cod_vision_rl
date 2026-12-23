@@ -733,7 +733,14 @@ def differentiable_4plate_ballistics(
     # (dt_fire_est: 32ms warm / 70ms cold), giving FireProbHead exact zero-crossing plate alignment
     # under high-speed center-lock spin AND cold-start first shots.
     if dt_fire_est is not None:
-        t_imp_4 = tof + dt_fire_est.unsqueeze(-1)
+        if center_lock_hi_rads > center_lock_lo_rads and center_lock_hi_rads > 0.0:
+            # AI-TASK-9: during tracking (w_cl=0) the gimbal moves with the plate toward
+            # (tof + ff_yaw), so align fire evaluation with ff_yaw; smoothly blend to
+            # dt_fire_est only as center-lock engages (w_cl->1, stationary gimbal).
+            dt_fire_eff = (1.0 - w_cl) * float(ff_yaw) + w_cl * dt_fire_est
+        else:
+            dt_fire_eff = dt_fire_est
+        t_imp_4 = tof + dt_fire_eff.unsqueeze(-1)
         pos_f4, norm_f4, _ = predict_4plates_in_level_frame(
             state,
             t_imp_4,
@@ -746,7 +753,7 @@ def differentiable_4plate_ballistics(
         dz_f4 = pos_f4[..., 2] + 0.5 * GRAVITY_MS2 * tof * tof
         raw_dy_f4 = torch.atan2(pos_f4[..., 1], pos_f4[..., 0])
         if gyro_z_L is not None:
-            raw_dy_f4 = raw_dy_f4 - (gyro_z_L * dt_fire_est).unsqueeze(-1)
+            raw_dy_f4 = raw_dy_f4 - (gyro_z_L * dt_fire_eff).unsqueeze(-1)
         dyaw_fire_4 = torch.atan2(torch.sin(raw_dy_f4), torch.cos(raw_dy_f4))
         dpitch_fire_4 = torch.clamp(torch.atan2(dz_f4, hf_4), pitch_min_rad, pitch_max_rad) - elev_cur.unsqueeze(-1)
         pf_norm = torch.clamp(torch.linalg.norm(pos_f4, dim=-1, keepdim=True), min=1e-6)
