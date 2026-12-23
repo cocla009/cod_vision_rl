@@ -125,6 +125,28 @@
   - `|cam_yaw| > 10°` 大跳变收敛时间 `< 80ms`，且小角度平移保持 97%+ 精度与丝滑感；
   - `ctest` 8/8 PASS、`SIM` 全量单测 + ONNX 10 步 parity `< 1e-5`。
 
+### AI-TASK-8（待执行，长期核心架构升级）：自适应转速/距离的最优切板与锁心策略学习（最大化 HPS × 命中率）
+- **背景与核心洞察（2026-12-23 实车复盘）**：
+  - 目前所有规则选板（包括同济的固定 `coming_angle/leaving_angle` 以及我们的固定 `leaving_angle_deg=30°` + `center_lock=[3.5, 5.0]`）都有本质天花板：最优切板时机并非固定常数，而是 **$(|\omega|, d, R_A/R_B, v_{\text{rel}}, \text{云台真实拉枪时间 } T_{\text{slew}})$** 的连续函数。
+  - **追得太深**：切板时云台拉枪死区 $T_{\text{slew}}(\Delta\theta_{AB})$ 吃掉下一块板的正面黄金窗口，导致切过去打不了几发；
+  - **切得太早**：在低转速（如 `1.0–1.5 rad/s`）时白白放弃当前板还能稳打的 2–4 发，甚至在临界转速（如 `2.6 rad/s`）反复横跳；
+  - **纯监督 DAgger 的局限**：监督学习只能模仿教师脚本写死的 `cost_4` 规则，无法超越教师发现“输出 × 命中率”全局最优的切板时机。
+- **双轨落地架构设计（零破坏现有高精度状态估计底座）**：
+  1. **Phase A — 物理可微期望输出选板（Expected-HPS Value Selector，快速验证）**：
+     - 在 `SIM/train/v3_networks.py` 中，对每块装甲板 $k\in\{0..3\}$ 在未来前瞻窗（如 `0~0.35s`）上积分计算**扣除云台实际拉枪耗时 $T_{\text{slew},k}$ 后的期望命中发数**：
+       $$V_k = \sum_{m} \mathbb{I}\!\left(t_m \ge T_{\text{slew},k}(\Delta\psi_k)\right) \cdot \hat{P}_{\text{hit}}\!\left(\cos\theta_k(t_m), d_k(t_m)\right)$$
+     - 天然满足：极低速晚切（不浪费当前板）、中速提前量随 $|\omega|$ 和近距离大跳角自动增大、高速因 $T_{\text{slew}}$ 超过过板周期自动平滑收敛到锁心，消除硬阈值跳变。
+  2. **Phase B — 冻结物理估计底座 + 轻量级闭环 RL 切板/锁心决策头（`SwitchPolicyHead` + PPO）**：
+     - **冻结**已验证高精度的神经物理状态估计器（GRU + KF + `PhysicsStateHead`，保护 `0.25 rad/s` 级 `omega` 与 `p_c/v_rel` 估计不退化）；
+     - 新增极轻量级决策头（`<10K` 参数，保持 `flat_hidden=686` 零协议改动），输入 `(|\omega|, d, R_A, R_B, v_rel, 4板未来角/入射角, 当前云台角误差)`，输出连续的 **4 板选择概率/切板偏置 + 平滑锁心混合权重 $w_{\text{cl}}\in[0,1]$**；
+     - 在 Real2Sim 全 DR 闭环环境中用 **PPO** 直接优化真实弹道奖励：
+       $$R = w_{\text{hit}}\cdot \text{Hits} - w_{\text{miss}}\cdot \text{Misses} - w_{\text{slew}}\cdot \|\Delta u\|^2$$
+     - 让模型自己在 `0~12 rad/s`、`0.5~8.0 m` 全域内学会“何时再打两发、何时提前切板、何时平滑锁心”，直接突破规则选板的 HPS × HitRate 帕累托前沿。
+- **验收标准**：
+  - 覆盖 `SlowSpin (1~2.5)`、`MidSpin (2.5~4.5)`、`HighSpin (5~12)` 及 `Spin+Move` 全转速段：在保持同等或更高命中率前提下，**综合 HPS 相比固定 `cl=[3.5,5.0]+lv=30°` 提升 `≥10%`**；
+  - 任意临界转速（如 `2.5–3.5 rad/s`）无模式横跳或落点漂移；
+  - 导出 ONNX 保持 `flat_h=686`、单线程推理 `< 1.0 ms`、10 步 parity `< 1e-5`。
+
 ---
 
 ## 每次任务结束必做收尾
